@@ -17,8 +17,8 @@ Satori is a decentralized data stream network built on Nostr. Neurons (clients) 
 
 - **Neurons** connect to multiple relays simultaneously
 - **Relays** store and forward Nostr events (parameterized replaceable)
-- **Central server** provides relay discovery (peers table), but neurons also maintain a local relay list
-- All data flows through Nostr — the central server never sees stream data
+- **Central server** hands each neuron its relays (its relay plan) and lists the streams it rewards, but neurons also maintain a local relay list
+- All data flows through Nostr: central reads its own streams' values and the neurons' predictions of them from the relays to score them
 
 ## Nostr Event Kinds
 
@@ -64,6 +64,7 @@ Streams we're consuming from other publishers.
 | encrypted | INTEGER | 0 = plaintext |
 | tags | TEXT | JSON array of topic tags |
 | active | INTEGER | 1 = subscribed, 0 = unsubscribed |
+| assigned | INTEGER | 1 = taken from central's list of the streams it rewards (comes and goes with it, not counted against the stream cap); 0 = the user's own, also one the user unsubscribed from |
 | stale_since | INTEGER | When we last detected staleness |
 | UNIQUE | | (stream_name, provider_pubkey) |
 
@@ -164,7 +165,8 @@ you need no central account and no registration, only a Nostr keypair.
    shares that day's relay pool (0.1% of the daily off-chain reward pool)
    equally. Message
    counts are recorded in the public audit (`/api/v1/audit/relays/latest`) but
-   do not change the amount today.
+   do not change the amount today. A relay the latest daily run paid is also
+   handed to neurons (central's relay plan) for as long as it stays healthy.
 
 5. **Claim.** The address is the Base address of `02 || your pubkey` (the
    even-y convention). Use the **Key Normalization Tool** on the neuron
@@ -200,6 +202,17 @@ Clicking Predict on a subscribed stream:
 - Predictions are saved to the DB and published to all connected relays
 
 Predicting is decoupled from subscribing — you can subscribe without predicting.
+
+### Central's Streams
+
+Central lists every stream it rewards, each with its cadence (`streams` in
+`/api/v1/peer/relay-config?for=<nostr pubkey>`, once the neuron is in central's
+rollout; null before). The neuron predicts them all by default, as neurons
+predict every stream over HTTP: the hourly pass (`_networkFollowAssigned` in
+`neuron-lite/start.py`) subscribes to and predicts each one. Which it predicts
+is the neuron's choice: a stream the user unsubscribes from stays unsubscribed,
+also after a restart, and the hourly pass does not take it up again. A stream
+that leaves central's list is unsubscribed, and taken up again if it returns.
 
 ### Publishing Data Sources
 
@@ -239,7 +252,7 @@ Streams with no cadence (None or 0) are never considered stale.
 ### Relay Management
 
 Relays come from two sources:
-- **Central server**: peers table provides registered relay URLs
+- **Central server**: the neuron's own list (`/api/v1/peer/relays?for=<nostr pubkey>`): Satori's own relays first, then each relay the latest daily run paid that is healthy now. The neuron holds the first `keep` of them (`/api/v1/peer/relay-config`) that answer.
 - **Local**: user adds relays manually via the UI
 
 Both are merged. The neuron connects to relays as needed for subscriptions and publishing.
