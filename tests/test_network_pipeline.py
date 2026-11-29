@@ -1423,6 +1423,30 @@ class TestAssignedStreams:
         self._pass(planned)
         assert self._subs(planned) == ['bitcoin', 'crypto_fear_greed', 'gold']     # neither is unsubscribed
 
+    def test_stop_predicting_one_of_centrals_streams_stays_so_also_after_a_restart(self, planned):
+        self._central_lists(planned, 'bitcoin', 'gold', 'safetrade_sat')
+        self._pass(planned)
+        planned.networkDB.set_stopped_predicting('gold', True)     # Stop Predicting on the page (web/routes.py)
+        planned.networkDB.remove_publication('gold_pred')
+        self._pass(planned)
+        assert self._subs(planned) == ['bitcoin', 'gold', 'safetrade_sat']   # still subscribed
+        assert self._predicted(planned) == ['bitcoin', 'safetrade_sat']
+        # A restart: what is kept is the database.
+        planned.networkDB = NetworkDB(planned.networkDB._db_path)
+        planned._networkPlan = {}
+        self._pass(planned)
+        assert self._predicted(planned) == ['bitcoin', 'safetrade_sat']
+        # It leaves central's list and comes back: still not predicted.
+        self._central_lists(planned, 'bitcoin', 'safetrade_sat')
+        self._pass(planned)
+        self._central_lists(planned, 'bitcoin', 'gold', 'safetrade_sat')
+        self._pass(planned)
+        assert self._predicted(planned) == ['bitcoin', 'safetrade_sat']
+        # Start Predicting: the user's choice again.
+        planned.networkDB.set_stopped_predicting('gold', False)
+        self._pass(planned)
+        assert self._predicted(planned) == ['bitcoin', 'gold', 'safetrade_sat']
+
     def test_a_stream_the_user_unsubscribed_from_stays_so_also_after_a_restart(self, planned):
         self._central_lists(planned, 'bitcoin', 'gold', 'safetrade_sat')
         self._pass(planned)

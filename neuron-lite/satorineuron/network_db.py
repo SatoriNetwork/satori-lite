@@ -141,6 +141,13 @@ class NetworkDB:
                 "INTEGER NOT NULL DEFAULT 0")
         except Exception:
             pass  # column already exists
+        # Migration: the user's Stop Predicting, kept so central's list does not undo it
+        try:
+            conn.execute(
+                "ALTER TABLE subscriptions ADD COLUMN stopped_predicting "
+                "INTEGER NOT NULL DEFAULT 0")
+        except Exception:
+            pass  # column already exists
         # Migration: add user_added column if missing (existing DBs)
         try:
             conn.execute(
@@ -523,6 +530,15 @@ class NetworkDB:
             UPDATE subscriptions SET active = 0, unsubscribed_at = ?, assigned = ?
             WHERE stream_name = ? AND provider_pubkey = ?
         """, (int(time.time()), 1 if assigned else 0, stream_name, provider_pubkey))
+        conn.commit()
+
+    def set_stopped_predicting(self, stream_name: str, stopped: bool):
+        """The user's Stop Predicting (True) or Start Predicting (False) on a
+        subscribed stream: central's list does not predict a stopped one."""
+        conn = self._get_conn()
+        conn.execute(
+            "UPDATE subscriptions SET stopped_predicting = ? WHERE stream_name = ?",
+            (1 if stopped else 0, stream_name))
         conn.commit()
 
     def get_active(self) -> list[dict]:

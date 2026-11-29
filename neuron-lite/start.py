@@ -466,7 +466,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         choice (prime, 11-29). By default it predicts them all, as neurons
         predict every stream over HTTP: each is subscribed with its
         prediction stream. One the user unsubscribed from stays so (its row
-        is kept, no longer central's) and is not taken up again here. One
+        is kept, no longer central's) and is not taken up again here; one
+        the user stopped predicting stays subscribed and unpredicted. One
         that left central's list is unsubscribed (its model stays on disk)
         and taken up again if central lists it again. A subscription the
         user made by hand is the user's: it is never unsubscribed here, only
@@ -497,6 +498,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 }, plan[0], True)
                 if sub is None or not sub['active']:
                     added.append(name)
+            if sub is not None and sub.get('stopped_predicting'):
+                continue  # the user stopped predicting it
             if not await asyncio.to_thread(db.is_predicting, name, publisher):
                 await asyncio.to_thread(
                     db.add_publication,

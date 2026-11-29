@@ -2775,6 +2775,7 @@ def register_routes(app):
                      if s['stream_name'] == stream_name
                      and s['provider_pubkey'] == provider_pubkey), None)
         pred_name = stream_name + '_pred'
+        startup.networkDB.set_stopped_predicting(stream_name, False)
         startup.networkDB.add_publication(
             stream_name=pred_name,
             name=f"Predictions for {sub.get('name') or stream_name}" if sub else f"Predictions for {stream_name}",
@@ -2797,6 +2798,7 @@ def register_routes(app):
         if not data or 'stream_name' not in data:
             return jsonify({'error': 'Missing stream_name'}), 400
         pred_name = data['stream_name'] + '_pred'
+        startup.networkDB.set_stopped_predicting(data['stream_name'], True)
         startup.networkDB.remove_publication(pred_name)
         startup.tombstonePublicationSync(pred_name)
         return jsonify({'success': True})
