@@ -1347,7 +1347,8 @@ class TestSending:
 
 
 class TestAssignedStreams:
-    """Central decides which of its streams a neuron predicts; the neuron makes its subscriptions match."""
+    """Central lists every stream it rewards; the neuron predicts them all by default, and which it
+    predicts is its own choice (prime, 11-29)."""
 
     def _central_lists(self, h, *names, cadence=3600):
         h.server.config = {'max_streams': 60, 'stream_publisher_pubkey': CENTRAL, 'keep': 2,
@@ -1421,6 +1422,30 @@ class TestAssignedStreams:
         self._central_lists(planned, 'bitcoin')
         self._pass(planned)
         assert self._subs(planned) == ['bitcoin', 'crypto_fear_greed', 'gold']     # neither is unsubscribed
+
+    def test_a_stream_the_user_unsubscribed_from_stays_so_also_after_a_restart(self, planned):
+        self._central_lists(planned, 'bitcoin', 'gold', 'safetrade_sat')
+        self._pass(planned)
+        planned.networkDB.unsubscribe('gold', CENTRAL)          # Unsubscribe on the page (web/routes.py)
+        planned.networkDB.remove_publication('gold_pred')
+        self._pass(planned)
+        assert self._subs(planned) == ['bitcoin', 'safetrade_sat'] == self._predicted(planned)
+        # A restart: what is kept is the database.
+        planned.networkDB = NetworkDB(planned.networkDB._db_path)
+        planned._networkPlan = {}
+        self._pass(planned)
+        assert self._subs(planned) == ['bitcoin', 'safetrade_sat'] == self._predicted(planned)
+        # It leaves central's list and comes back: still the user's choice.
+        self._central_lists(planned, 'bitcoin', 'safetrade_sat')
+        self._pass(planned)
+        self._central_lists(planned, 'bitcoin', 'gold', 'safetrade_sat')
+        self._pass(planned)
+        assert self._subs(planned) == ['bitcoin', 'safetrade_sat']
+        # Subscribed again by hand, it is the user's, and predicted while central lists it.
+        planned.networkDB.subscribe({'stream_name': 'gold', 'nostr_pubkey': CENTRAL,
+                                     'name': 'gold', 'cadence_seconds': 3600}, 'ws://relay-a')
+        self._pass(planned)
+        assert self._subs(planned) == ['bitcoin', 'gold', 'safetrade_sat'] == self._predicted(planned)
 
     def test_assigned_streams_do_not_count_against_the_stream_cap(self, planned):
         self._central_lists(planned, *[f'coin{i}' for i in range(12)])

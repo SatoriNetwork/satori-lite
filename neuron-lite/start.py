@@ -459,15 +459,19 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             self.networkDB.set_meta, self.PLAN_META_KEY, json.dumps(plan))
 
     async def _networkFollowAssigned(self) -> None:
-        """Make the subscriptions to central's streams match central's list.
+        """Subscribe to and predict the streams central rewards.
 
-        Central decides which of its streams this neuron predicts
-        (`streams` in /peer/relay-config). Each is subscribed with its
-        prediction stream; one that left the list is unsubscribed (its model
-        stays on disk). A subscription the user made by hand is the user's:
-        it is never unsubscribed here, only predicted if central lists it.
-        With no list from central, or no relay plan to receive the streams
-        on, nothing is touched.
+        Central lists every stream it rewards (`streams` in
+        /peer/relay-config); which of them this neuron predicts is its own
+        choice (prime, 11-29). By default it predicts them all, as neurons
+        predict every stream over HTTP: each is subscribed with its
+        prediction stream. One the user unsubscribed from stays so (its row
+        is kept, no longer central's) and is not taken up again here. One
+        that left central's list is unsubscribed (its model stays on disk)
+        and taken up again if central lists it again. A subscription the
+        user made by hand is the user's: it is never unsubscribed here, only
+        predicted if central lists it. With no list from central, or no
+        relay plan to receive the streams on, nothing is touched.
         """
         streams = self._networkPlan.get('streams')
         publisher = self._networkPlan.get('publisher')
@@ -478,18 +482,20 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                   if isinstance(s, dict) and s.get('name')}
         db = self.networkDB
         mine = {s['stream_name']: s
-                for s in await asyncio.to_thread(db.get_active)
+                for s in await asyncio.to_thread(db.get_all)
                 if s['provider_pubkey'] == publisher}
         added, left = [], []
         for name, cadence in wanted.items():
             sub = mine.get(name)
-            if sub is None or (sub.get('assigned')
-                               and sub.get('cadence_seconds') != cadence):
+            if sub is not None and not sub['active'] and not sub.get('assigned'):
+                continue  # the user unsubscribed
+            if sub is None or not sub['active'] or (
+                    sub.get('assigned') and sub.get('cadence_seconds') != cadence):
                 await asyncio.to_thread(db.subscribe, {
                     'stream_name': name, 'nostr_pubkey': publisher,
                     'name': name, 'cadence_seconds': cadence,
                 }, plan[0], True)
-                if sub is None:
+                if sub is None or not sub['active']:
                     added.append(name)
             if not await asyncio.to_thread(db.is_predicting, name, publisher):
                 await asyncio.to_thread(
@@ -500,8 +506,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                     source_stream_name=name,
                     source_provider_pubkey=publisher)
         for name, sub in mine.items():
-            if sub.get('assigned') and name not in wanted:
-                await asyncio.to_thread(db.unsubscribe, name, publisher)
+            if sub['active'] and sub.get('assigned') and name not in wanted:
+                await asyncio.to_thread(db.unsubscribe, name, publisher, True)
                 await asyncio.to_thread(db.remove_publication, name + '_pred')
                 left.append(name)
         if added or left:

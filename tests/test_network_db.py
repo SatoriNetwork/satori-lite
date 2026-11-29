@@ -111,6 +111,14 @@ class TestSubscriptions:
         assert sub['active'] == 0
         assert sub['unsubscribed_at'] is not None
 
+    def test_unsubscribing_by_hand_makes_it_the_users_choice(self, db, sample_stream):
+        db.subscribe(sample_stream, 'wss://relay1.example.com', True)   # one of central's streams
+        db.unsubscribe('btc-price', 'abc123', assigned=True)          # it left central's list
+        assert db.get_all()[0]['assigned'] == 1
+        db.subscribe(sample_stream, 'wss://relay1.example.com', True)
+        db.unsubscribe('btc-price', 'abc123')                         # the user unsubscribed
+        assert (db.get_all()[0]['active'], db.get_all()[0]['assigned']) == (0, 0)
+
     def test_resubscribe_after_unsubscribe(self, db, sample_stream):
         db.subscribe(sample_stream, 'wss://relay1.example.com')
         db.unsubscribe('btc-price', 'abc123')

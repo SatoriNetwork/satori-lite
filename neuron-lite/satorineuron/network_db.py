@@ -134,7 +134,7 @@ class NetworkDB:
                 user_added INTEGER NOT NULL DEFAULT 0
             )
         """)
-        # Migration: subscriptions central assigned (existing DBs)
+        # Migration: subscriptions taken from central's list (existing DBs)
         try:
             conn.execute(
                 "ALTER TABLE subscriptions ADD COLUMN assigned "
@@ -461,10 +461,10 @@ class NetworkDB:
                   assigned: bool = False) -> int:
         """Subscribe to a stream. Returns row id.
 
-        assigned: central told this neuron to predict the stream. Such a
-        subscription comes and goes with central's list and does not count
-        against the neuron's stream cap. Subscribing by hand makes it the
-        user's own."""
+        assigned: one of the streams central rewards, taken from its list
+        (`streams` in /peer/relay-config). Such a subscription comes and goes
+        with central's list and does not count against the neuron's stream
+        cap. Subscribing by hand makes it the user's own."""
         conn = self._get_conn()
         tags = ','.join(stream.get('tags', []))
         alias_pubkey = announcedAliasPubkey(stream.get('metadata'))
@@ -510,13 +510,19 @@ class NetworkDB:
             (stream['stream_name'], stream['nostr_pubkey'])
         ).fetchone()[0]
 
-    def unsubscribe(self, stream_name: str, provider_pubkey: str):
-        """Soft-delete a subscription."""
+    def unsubscribe(self, stream_name: str, provider_pubkey: str,
+                    assigned: bool = False):
+        """Soft-delete a subscription.
+
+        assigned: the stream left central's list, which takes it up again if
+        it lists it again. Unsubscribing by hand (the default) is the user's
+        choice: the row stays, no longer central's, and central's list leaves
+        it alone."""
         conn = self._get_conn()
         conn.execute("""
-            UPDATE subscriptions SET active = 0, unsubscribed_at = ?
+            UPDATE subscriptions SET active = 0, unsubscribed_at = ?, assigned = ?
             WHERE stream_name = ? AND provider_pubkey = ?
-        """, (int(time.time()), stream_name, provider_pubkey))
+        """, (int(time.time()), 1 if assigned else 0, stream_name, provider_pubkey))
         conn.commit()
 
     def get_active(self) -> list[dict]:
@@ -528,8 +534,8 @@ class NetworkDB:
         return [dict(r) for r in rows]
 
     def count_active_subscriptions(self) -> int:
-        """Active subscriptions the user made; those central assigned do not
-        count against the stream cap."""
+        """Active subscriptions the user made; those taken from central's list
+        do not count against the stream cap."""
         conn = self._get_conn()
         row = conn.execute(
             "SELECT COUNT(*) AS c FROM subscriptions "
