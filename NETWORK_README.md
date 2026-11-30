@@ -17,7 +17,7 @@ Satori is a decentralized data stream network built on Nostr. Neurons (clients) 
 
 - **Neurons** connect to multiple relays simultaneously
 - **Relays** store and forward Nostr events (parameterized replaceable)
-- **Central server** hands each neuron its relays (its relay plan) and lists the streams it rewards, but neurons also maintain a local relay list
+- **Central server** hands each neuron its relays (its relay plan), lists the streams it rewards and says how many a neuron predicts (`streams_a_day`, 10: central counts a peer's first 10 predictions a day); the neuron picks that many in an order its own key fixes, the user's own subscriptions first. Neurons also maintain a local relay list
 - All data flows through Nostr: central reads its own streams' values and the neurons' predictions of them from the relays to score them
 
 ## Nostr Event Kinds

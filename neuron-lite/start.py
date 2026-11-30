@@ -443,6 +443,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             # The streams of central's to predict; None when central has no
             # list for this neuron (an older central, or not in the rollout).
             plan['streams'] = cfg.get('streams')
+            # How many of them to predict; None from an older central: all.
+            plan['streams_a_day'] = cfg.get('streams_a_day')
         try:
             rows = await asyncio.to_thread(
                 self.server.getRelays, self.nostrPubkey)
@@ -458,38 +460,70 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         await asyncio.to_thread(
             self.networkDB.set_meta, self.PLAN_META_KEY, json.dumps(plan))
 
+    def _networkChooseStreams(self, listed, mine: dict, count) -> list:
+        """Which of central's listed streams this neuron predicts: `count` of
+        them (`streams_a_day`: central counts a peer's first that many a
+        day, prime 11-30), all when central gives no count. Not one the user
+        unsubscribed from or stopped predicting; first those the user
+        subscribed to by hand, then the rest in this neuron's own order, its
+        key's (rendezvous hashing: sha256 of key and name), so the network
+        spreads evenly over the streams, the choice stays the same from day
+        to day while the models learn, and a stream joining or leaving the
+        list moves few neurons."""
+        import hashlib
+
+        def given_up(name):
+            sub = mine.get(name)
+            return sub is not None and (
+                (not sub['active'] and not sub.get('assigned'))
+                or bool(sub.get('stopped_predicting')))
+
+        def order(name):
+            sub = mine.get(name)
+            hand = sub is not None and sub['active'] and not sub.get('assigned')
+            return (not hand, hashlib.sha256(
+                f'predict-stream|{self.nostrPubkey}|{name}'.encode()).digest())
+
+        chosen = sorted((n for n in listed if not given_up(n)), key=order)
+        if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+            chosen = chosen[:count]
+        return chosen
+
     async def _networkFollowAssigned(self) -> None:
-        """Subscribe to and predict the streams central rewards.
+        """Subscribe to and predict the streams central rewards that this
+        neuron chooses.
 
         Central lists every stream it rewards (`streams` in
-        /peer/relay-config); which of them this neuron predicts is its own
-        choice (prime, 11-29). By default it predicts them all, as neurons
-        predict every stream over HTTP: each is subscribed with its
+        /peer/relay-config) and how many a neuron predicts (`streams_a_day`);
+        which of them is the neuron's own choice (prime, 11-29;
+        _networkChooseStreams). Each chosen is subscribed with its
         prediction stream. One the user unsubscribed from stays so (its row
         is kept, no longer central's) and is not taken up again here; one
-        the user stopped predicting stays subscribed and unpredicted. One
-        that left central's list is unsubscribed (its model stays on disk)
-        and taken up again if central lists it again. A subscription the
-        user made by hand is the user's: it is never unsubscribed here, only
-        predicted if central lists it. With no list from central, or no
-        relay plan to receive the streams on, nothing is touched.
+        the user stopped predicting stays subscribed and unpredicted; either
+        lets the next stream in. One that left central's list or is no longer
+        chosen is unsubscribed (its model stays on disk) and taken up again
+        when chosen again. A subscription the user made by hand is the
+        user's: it is never unsubscribed here, and predicted first while
+        central lists it. With no list from central, or no relay plan to
+        receive the streams on, nothing is touched.
         """
         streams = self._networkPlan.get('streams')
         publisher = self._networkPlan.get('publisher')
         plan = self._networkPlanRelays()
         if not isinstance(streams, list) or not publisher or not plan:
             return
-        wanted = {s['name']: s.get('cadence_seconds') for s in streams
+        listed = {s['name']: s.get('cadence_seconds') for s in streams
                   if isinstance(s, dict) and s.get('name')}
         db = self.networkDB
         mine = {s['stream_name']: s
                 for s in await asyncio.to_thread(db.get_all)
                 if s['provider_pubkey'] == publisher}
+        chosen = self._networkChooseStreams(
+            listed, mine, self._networkPlan.get('streams_a_day'))
         added, left = [], []
-        for name, cadence in wanted.items():
+        for name in chosen:
+            cadence = listed[name]
             sub = mine.get(name)
-            if sub is not None and not sub['active'] and not sub.get('assigned'):
-                continue  # the user unsubscribed
             if sub is None or not sub['active'] or (
                     sub.get('assigned') and sub.get('cadence_seconds') != cadence):
                 await asyncio.to_thread(db.subscribe, {
@@ -498,8 +532,6 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 }, plan[0], True)
                 if sub is None or not sub['active']:
                     added.append(name)
-            if sub is not None and sub.get('stopped_predicting'):
-                continue  # the user stopped predicting it
             if not await asyncio.to_thread(db.is_predicting, name, publisher):
                 await asyncio.to_thread(
                     db.add_publication,
@@ -509,13 +541,16 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                     source_stream_name=name,
                     source_provider_pubkey=publisher)
         for name, sub in mine.items():
-            if sub['active'] and sub.get('assigned') and name not in wanted:
+            if sub['active'] and sub.get('assigned') and (
+                    name not in listed
+                    or (name not in chosen and not sub.get('stopped_predicting'))):
                 await asyncio.to_thread(db.unsubscribe, name, publisher, True)
                 await asyncio.to_thread(db.remove_publication, name + '_pred')
                 left.append(name)
         if added or left:
             logging.info(
-                f"Network: central's stream list: {len(wanted)} streams"
+                f"Network: central's stream list: {len(listed)} streams, "
+                f"{len(chosen)} predicted"
                 + (f", new: {', '.join(sorted(added))}" if added else '')
                 + (f", left: {', '.join(sorted(left))}" if left else ''),
                 color='green')

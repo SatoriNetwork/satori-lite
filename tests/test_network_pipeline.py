@@ -1351,9 +1351,11 @@ class TestAssignedStreams:
     """Central lists every stream it rewards; the neuron predicts them all by default, and which it
     predicts is its own choice (prime, 11-29)."""
 
-    def _central_lists(self, h, *names, cadence=3600):
+    def _central_lists(self, h, *names, cadence=3600, a_day=None):
         h.server.config = {'max_streams': 60, 'stream_publisher_pubkey': CENTRAL, 'keep': 2,
                            'streams': [{'name': n, 'cadence_seconds': cadence} for n in names]}
+        if a_day is not None:
+            h.server.config['streams_a_day'] = a_day
 
     def _pass(self, h):
         async def run():
@@ -1471,6 +1473,61 @@ class TestAssignedStreams:
                                      'name': 'gold', 'cadence_seconds': 3600}, 'ws://relay-a')
         self._pass(planned)
         assert self._subs(planned) == ['bitcoin', 'gold', 'safetrade_sat'] == self._predicted(planned)
+
+    COINS = [f'coin{i}' for i in range(30)]
+
+    def test_it_predicts_as_many_as_central_says_its_own_and_the_same_each_pass(self, planned):
+        self._central_lists(planned, *self.COINS, a_day=10)
+        self._pass(planned)
+        mine = self._predicted(planned)
+        assert len(mine) == 10 and self._subs(planned) == mine
+        self._pass(planned)
+        planned.networkDB = NetworkDB(planned.networkDB._db_path)   # and after a restart
+        planned._networkPlan = {}
+        self._pass(planned)
+        assert self._predicted(planned) == mine
+        # Another neuron's key chooses its own ten.
+        planned.nostrPubkey = 'b' * 64
+        assert sorted(planned._networkChooseStreams(self.COINS, {}, 10)) != mine
+
+    def test_the_network_spreads_evenly_over_central_s_streams(self, planned):
+        counts = dict.fromkeys(self.COINS, 0)
+        for i in range(600):
+            planned.nostrPubkey = f'{i:064x}'
+            for name in planned._networkChooseStreams(self.COINS, {}, 10):
+                counts[name] += 1
+        assert min(counts.values()) > 140 and max(counts.values()) < 260   # 200 each on average
+
+    def test_a_stream_it_gives_up_or_that_leaves_lets_the_next_in(self, planned):
+        self._central_lists(planned, *self.COINS, a_day=10)
+        self._pass(planned)
+        first = self._predicted(planned)
+        planned.networkDB.unsubscribe(first[0], CENTRAL)               # Unsubscribe on the page
+        planned.networkDB.remove_publication(first[0] + '_pred')
+        planned.networkDB.set_stopped_predicting(first[1], True)       # Stop Predicting on the page
+        planned.networkDB.remove_publication(first[1] + '_pred')
+        self._central_lists(planned, *[c for c in self.COINS if c != first[2]], a_day=10)  # left the list
+        self._pass(planned)
+        now = self._predicted(planned)
+        assert len(now) == 10 and set(first[3:]) < set(now)
+        assert not set(now) & set(first[:3])
+        assert first[1] in self._subs(planned) and first[0] not in self._subs(planned)
+
+    def test_one_no_longer_chosen_is_unsubscribed(self, planned):
+        self._central_lists(planned, *self.COINS)                       # an older central: all
+        self._pass(planned)
+        assert len(self._predicted(planned)) == 30
+        self._central_lists(planned, *self.COINS, a_day=10)
+        self._pass(planned)
+        assert len(self._predicted(planned)) == 10 and len(self._subs(planned)) == 10
+
+    def test_the_users_own_subscription_to_one_of_centrals_streams_comes_first(self, planned):
+        last = planned._networkChooseStreams(self.COINS, {}, 30)[-1]     # its own order's last
+        planned.networkDB.subscribe({'stream_name': last, 'nostr_pubkey': CENTRAL,
+                                     'name': last, 'cadence_seconds': 3600}, 'ws://relay-a')
+        self._central_lists(planned, *self.COINS, a_day=10)
+        self._pass(planned)
+        assert last in self._predicted(planned) and len(self._predicted(planned)) == 10
 
     def test_assigned_streams_do_not_count_against_the_stream_cap(self, planned):
         self._central_lists(planned, *[f'coin{i}' for i in range(12)])
