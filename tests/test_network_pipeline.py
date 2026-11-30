@@ -1296,11 +1296,12 @@ class TestRelayWatch:
 
 class _Publishes:
     def __init__(self, takes=True, delay=0.0):
-        self.takes, self.delay, self.sent = takes, delay, []
+        self.takes, self.delay, self.sent, self.sealed_to = takes, delay, [], []
 
-    async def publish_observation(self, observation, metadata):
+    async def publish_observation(self, observation, metadata, recipient=None):
         await asyncio.sleep(self.delay)
         self.sent.append(observation.seq_num)
+        self.sealed_to.append(recipient)
         return self.takes
 
 
@@ -1331,6 +1332,23 @@ class TestSending:
         down.sent.clear()
         asyncio.run(harness._networkResendUnsent())
         assert down.sent == [2]
+
+    def test_a_prediction_of_centrals_stream_is_sealed_to_centrals_key_also_when_sent_again(self, harness):
+        harness._networkPlan = {'publisher': CENTRAL, 'prediction_pubkey': 'c' * 64}
+        harness.networkDB.add_publication('gold_pred', source_stream_name='gold', source_provider_pubkey=CENTRAL)
+        harness.networkDB.add_publication('rain_pred', source_stream_name='rain', source_provider_pubkey='e' * 64)
+        relay = harness._networkClients['ws://relay-a'] = _Publishes(takes=False)
+        self._publish(harness)
+        asyncio.run(harness._networkResendUnsent())
+        asyncio.run(harness._networkPublishObservation('rain_pred', '2.5'))   # another provider's: in the open
+        assert relay.sealed_to == ['c' * 64, 'c' * 64, None]
+
+    def test_in_the_open_while_central_gives_no_key(self, harness):
+        harness._networkPlan = {'publisher': CENTRAL, 'prediction_pubkey': None}
+        harness.networkDB.add_publication('gold_pred', source_stream_name='gold', source_provider_pubkey=CENTRAL)
+        relay = harness._networkClients['ws://relay-a'] = _Publishes()
+        self._publish(harness)
+        assert relay.sealed_to == [None]
 
     def test_one_relay_taking_it_is_enough(self, harness):
         harness.networkDB.add_publication('gold_pred')

@@ -445,6 +445,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             plan['streams'] = cfg.get('streams')
             # How many of them to predict; None from an older central: all.
             plan['streams_a_day'] = cfg.get('streams_a_day')
+            # The key its predictions of them are sealed to; None: in the open.
+            plan['prediction_pubkey'] = cfg.get('prediction_pubkey')
         try:
             rows = await asyncio.to_thread(
                 self.server.getRelays, self.nostrPubkey)
@@ -3704,13 +3706,32 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 f'(no connected relays) — seq advanced locally only')
         return delivered
 
+    def _networkSealTo(self, metadata):
+        """Whom a publication is sealed to: a prediction of one of central's
+        streams to central's prediction key (`prediction_pubkey` in
+        /peer/relay-config), so no one reads it on the relays while its
+        contest is open and places by copying it; anything else, and
+        everything while central gives no key, goes in the open (None)."""
+        plan = self._networkPlan or {}
+        to = plan.get('prediction_pubkey')
+        source = getattr(metadata, 'metadata', None) or {}
+        if (isinstance(to, str) and re.fullmatch(r'[0-9a-f]{64}', to)
+                and plan.get('publisher')
+                and source.get('source_provider_pubkey') == plan['publisher']):
+            return to
+        return None
+
     async def _networkSend(self, observation, metadata) -> int:
         """Send an observation to every connected relay at the same time, so
-        a relay that hangs does not hold back the others. Returns how many
-        took it."""
+        a relay that hangs does not hold back the others, sealed to central
+        when it is a prediction of central's (_networkSealTo). Returns how
+        many took it."""
+        to = self._networkSealTo(metadata)
+        sealed = {'recipient': to} if to else {}
+
         async def send(relay_url, client) -> int:
             try:
-                if await client.publish_observation(observation, metadata):
+                if await client.publish_observation(observation, metadata, **sealed):
                     logging.info(
                         f'Network: published {observation.stream_name} '
                         f'seq={observation.seq_num} value={observation.value} '
