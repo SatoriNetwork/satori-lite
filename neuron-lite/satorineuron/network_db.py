@@ -541,6 +541,15 @@ class NetworkDB:
             (1 if stopped else 0, stream_name))
         conn.commit()
 
+    def predicted_since(self, stream_name: str, provider_pubkey: str,
+                        since: int) -> bool:
+        """Whether this neuron predicted a value of the stream observed at or after `since`
+        (epoch): the value's own time, as central dates a contest by its value."""
+        conn = self._get_conn()
+        return conn.execute(
+            "SELECT 1 FROM predictions WHERE stream_name = ? AND provider_pubkey = ? "
+            "AND observed_at >= ? LIMIT 1", (stream_name, provider_pubkey, int(since))).fetchone() is not None
+
     def get_active(self) -> list[dict]:
         """Return all active subscriptions."""
         conn = self._get_conn()

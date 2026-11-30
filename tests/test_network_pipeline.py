@@ -16,6 +16,7 @@ import tempfile
 import time
 import types
 import unittest.mock as mock
+from datetime import datetime, timezone
 
 import pytest
 
@@ -1518,3 +1519,51 @@ class TestAssignedStreams:
         harness.networkDB.add_publication('my-stream')
         asyncio.run(harness._networkAnnouncePublications('ws://relay-a'))
         assert sorted(announced) == ['my-stream', 'weather_pred']
+
+
+class TestOncePerDay:
+    """Central scores each peer's first prediction of a stream a UTC day, so a neuron predicts each
+    of central's streams once a day, on the first value at or after its own hour (its key's, so the
+    network's predictions spread over the day); every other value still feeds the model (prime,
+    11-30: "are they going to predict multiple times a day with only the first one being counted?")."""
+
+    def _setup(self, h, publisher='pub123', hour=5):
+        h._networkPlan = {'publisher': 'central-pub'}
+        h.networkDB.subscribe({'stream_name': 'bitcoin', 'nostr_pubkey': publisher}, 'wss://relay1')
+        h.networkDB.add_publication('bitcoin_pred', source_stream_name='bitcoin',
+                                    source_provider_pubkey=publisher)
+        h._networkPredictHour = lambda: hour
+        h.calls = []
+        h._relayPredict = lambda *a, **k: h.calls.append(k.get('predict', True))
+
+    def _at(self, h, monkeypatch, day, hour, n, publisher='central-pub'):
+        now = datetime(2026, 12, day, hour, 0, 20, tzinfo=timezone.utc)
+        monkeypatch.setattr(h, '_utcNow', lambda: now)
+        obs = make_observation(stream_name='bitcoin', pubkey=publisher, value=str(60000 + n),
+                               seq_num=n, event_id=f'evt{n}', timestamp=int(now.timestamp()))
+        asyncio.run(h._networkProcessObservation(obs))
+        return len(h.networkDB.get_predictions('bitcoin', publisher))
+
+    def test_centrals_stream_is_predicted_once_a_day_from_the_neurons_hour(self, harness, monkeypatch):
+        self._setup(harness, publisher='central-pub')
+        assert self._at(harness, monkeypatch, 1, 3, 1) == 0     # before its hour: fed, not predicted
+        assert self._at(harness, monkeypatch, 1, 5, 2) == 1     # its hour: predicted
+        assert self._at(harness, monkeypatch, 1, 6, 3) == 1     # the rest of the day: fed only
+        assert self._at(harness, monkeypatch, 1, 23, 4) == 1
+        assert self._at(harness, monkeypatch, 2, 4, 5) == 1     # the next day, before its hour
+        assert self._at(harness, monkeypatch, 2, 9, 6) == 2     # the next day's one
+        assert harness.calls == [False, True, False, False, False, True]
+
+    def test_another_providers_stream_is_predicted_on_every_value(self, harness, monkeypatch):
+        self._setup(harness, publisher='someone-else')
+        assert self._at(harness, monkeypatch, 1, 3, 1, publisher='someone-else') == 1
+        assert self._at(harness, monkeypatch, 1, 4, 2, publisher='someone-else') == 2
+
+    def test_a_neurons_hour_comes_from_its_key_and_spreads(self, harness):
+        hours = set()
+        for i in range(200):
+            harness.nostrPubkey = f'{i:064x}'
+            hour = start.StartupDag._networkPredictHour(harness)
+            assert 0 <= hour < 24 and hour == start.StartupDag._networkPredictHour(harness)
+            hours.add(hour)
+        assert len(hours) == 24

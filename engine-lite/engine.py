@@ -372,6 +372,15 @@ class StreamModel:
             error(f"Relay prediction failed for stream {self.streamUuid}: {e}")
             return None
 
+    def ingestForRelay(self, data: pd.DataFrame) -> None:
+        """Relay entry point for a value the neuron does not predict on: store it
+        for training, with no forecast (predictForRelay's ingest alone)."""
+        try:
+            with self._modelLock:
+                self._ingestData(data)
+        except Exception as e:
+            error(f"Relay ingest failed for stream {self.streamUuid}: {e}")
+
     def passPredictionData(self, forecast: pd.DataFrame):
         """Store the prediction locally and leave it in _pending_prediction,
         which the neuron's collectAndSubmitPredictions batches to Central."""

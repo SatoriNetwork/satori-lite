@@ -1034,7 +1034,16 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             predicting = await asyncio.to_thread(
                 self.networkDB.is_predicting,
                 obs.stream_name, obs.nostr_pubkey)
-            if predicting:
+            if predicting and not await asyncio.to_thread(
+                    self._networkPredictionDue, obs.stream_name, obs.nostr_pubkey):
+                # One of central's streams predicted today already: the value
+                # still feeds the model, with no forecast.
+                numeric_value = self._numericObservationValue(obs.observation.value)
+                if numeric_value is not None:
+                    await asyncio.to_thread(
+                        self._relayPredict, obs.stream_name, obs.nostr_pubkey,
+                        obs.observation, numeric_value, predict=False)
+            elif predicting:
                 await self._networkRunEngine(
                     obs.stream_name,
                     obs.nostr_pubkey,
@@ -1603,8 +1612,33 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             return epoch
         return None
 
+    def _utcNow(self):
+        from datetime import datetime, timezone
+        return datetime.now(timezone.utc)
+
+    def _networkPredictHour(self) -> int:
+        """The UTC hour from which this neuron predicts central's streams each
+        day: its key's, so the network's predictions spread over the day."""
+        import hashlib
+        digest = hashlib.sha256(f'predict-hour|{self.nostrPubkey}'.encode()).digest()
+        return int.from_bytes(digest[:8], 'big') % 24
+
+    def _networkPredictionDue(self, stream_name: str, provider_pubkey: str) -> bool:
+        """Whether a value of this stream gets a forecast. Central scores a
+        peer's first prediction of each of its streams a UTC day, so one of
+        central's is predicted once a day, on the first value at or after this
+        neuron's hour; another provider's stream on every value."""
+        if provider_pubkey != (self._networkPlan or {}).get('publisher'):
+            return True
+        now = self._utcNow()
+        if now.hour < self._networkPredictHour():
+            return False
+        day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        return not self.networkDB.predicted_since(
+            stream_name, provider_pubkey, day.timestamp())
+
     def _relayPredict(self, stream_name: str, provider_pubkey: str,
-                      observation, numeric_value: float):
+                      observation, numeric_value: float, predict: bool = True):
         """Run a relay observation through the shared heavy engine (sync helper).
 
         Gets-or-creates the per-stream StreamModel (keyed by a deterministic
@@ -1643,6 +1677,9 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             'value': [numeric_value],
             'id': [str(observation.seq_num)],
         })
+        if not predict:
+            model.ingestForRelay(frame)
+            return None
         return model.predictForRelay(frame)
 
     def _createRelayModel(self, engine, stream_name: str, provider_pubkey: str,
