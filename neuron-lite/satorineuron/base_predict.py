@@ -82,10 +82,18 @@ TOKEN_ABI = [
         "inputs": [{"name": "user", "type": "address"}],
         "outputs": [{"name": "", "type": "uint24"}],
     },
+    {
+        "name": "controller",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"name": "", "type": "address"}],
+    },
 ]
 
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
-_LOCK_INDEFINITE = (1 << 24) - 1  # type(uint24).max — the "locked while delegated" sentinel
+# type(uint24).max: a staked wallet's lock where the chain locks (BasePredictor.lock_free)
+_LOCK_INDEFINITE = (1 << 24) - 1
 
 REWARDS_ABI = [
     {
@@ -320,8 +328,9 @@ class BasePredictor:
 
     def undelegate(self, wallet_key: str) -> str:
         """Undelegate (delegate to address(0)). Frees the wallet's prediction
-        power and switches the token lock from indefinite to the end of the next round
-        (tokens free at 00:00 UTC two days on, 24 to 48h)."""
+        power. Where the chain locks (lock_free) it also switches the token lock
+        from indefinite to the end of the next round (tokens free at 00:00 UTC
+        two days on, 24 to 48h); lock-free there is no lock to switch."""
         return self.delegate_to(wallet_key, ZERO_ADDRESS)
 
     def ensure_undelegated(self, wallet_key: str, wallet_address: str) -> dict:
@@ -335,9 +344,21 @@ class BasePredictor:
         return int(self.token.functions.transferLockedUntil(
             to_checksum_address(address)).call())
 
+    def lock_free(self) -> Optional[bool]:
+        """Whether staked tokens stay free to move, asked of the chain. False
+        while the hub is the token's `controller`: staking locks the wallet's
+        tokens, and unstaking keeps them locked through the next round. True
+        once the controller is another contract (the lock-free upgrade): no
+        wallet is locked. None when the hub's address is not known."""
+        if self.hub is None:
+            return None
+        controller = self.token.functions.controller().call()
+        return controller.lower() != self.hub.address.lower()
+
     def stake_status(self, wallet_address: str) -> dict:
-        """Current staking state for the wallet: delegated?, token locked?, and
-        (when unstaking) the round/timestamp the tokens unlock."""
+        """Current staking state for the wallet: delegated?, token locked?,
+        (while a lock runs out) the round/timestamp the tokens unlock, and
+        whether the chain locks staked tokens at all (lock_free)."""
         delegate = self.current_delegate(wallet_address)
         staked = int(delegate, 16) != 0
         lock_round = self.transfer_locked_until(wallet_address)
@@ -352,4 +373,5 @@ class BasePredictor:
             "indefinite": indefinite,
             "unlock_round": None if (indefinite or not locked) else lock_round,
             "unlock_ts": None if (indefinite or not locked) else (lock_round + 1) * TIME_UNIT_SECONDS,
+            "lock_free": self.lock_free(),
         }
