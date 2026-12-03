@@ -1775,8 +1775,8 @@ def register_routes(app):
         try:
             from satorineuron import config
 
-            # Default to 10 minutes if not set
-            delay = config.get().get('training_delay', 600)
+            # No delay unless the user set one
+            delay = config.get().get('training_delay', 0)
 
             return jsonify({
                 'delay_seconds': delay
@@ -1911,6 +1911,10 @@ def register_routes(app):
                     # now (may differ from the user's preferred_adapter when a
                     # stream is too short / the node too small for that choice).
                     'active_adapter': getattr(getattr(model, 'adapter', None), '__name__', None),
+                    # The adapter whose model gives the stream's forecasts
+                    # (the default one where the chosen one has not beaten the
+                    # last value on this stream), '' when it is the last value.
+                    'forecasts_with': (model.forecastsWith() or '') if hasattr(model, 'forecastsWith') else None,
                 })
 
             predictions_24h_total = 0

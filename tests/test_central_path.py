@@ -93,7 +93,7 @@ def test_a_new_observation_leaves_a_prediction_for_the_batch(streams, storage):
     pending = m._pending_prediction
     assert pending['stream_uuid'] == sub.streamId.uuid
     assert pending['stream_name'] == 'btc'
-    assert pending['t1_value'] is not None
+    assert pending['t1_value'] is None  # one forecast, at central's horizon
     value = float(pending['value'])
     assert 100.0 <= value <= 102.0  # the starter predicts from the stream's values
     assert list(storage.getPredictions(pub.streamId.uuid)['value']) == [value]

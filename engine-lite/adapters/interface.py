@@ -1,8 +1,71 @@
+import numpy as np
 import pandas as pd
 from typing import Union, Optional, Any
 import joblib
 import os
 from satorilib.logging import error, debug, info
+
+
+def stepsAhead(data: pd.DataFrame, horizonSeconds: Optional[int]) -> int:
+    """
+    How many values ahead the horizon is, by the median time between values;
+    1 (the next value) without a horizon. For adapters that forecast by steps.
+    """
+    if horizonSeconds is None or len(data) < 2 or 'date_time' not in data.columns:
+        return 1
+    spacing = pd.to_datetime(data['date_time']).diff().median().total_seconds()
+    return max(1, round(horizonSeconds / spacing)) if spacing > 0 else 1
+
+
+# The check against the last value. A model's forecast is used on a stream
+# only if it beat repeating the last value on the stream's own past: over the
+# newest half of its answered values, in CHECK_PERIODS parts, its error is at
+# most CHECK_MAX_ERROR of the last value's, and lower in CHECK_MIN_WINS of them.
+CHECK_MIN_ROWS = 400
+CHECK_PERIODS = 5
+CHECK_MAX_ERROR = 0.90           # 0.95 let lucky models through (tasks/todo.md, 2026-12-02)
+CHECK_MIN_WINS = 4
+# For a model that does not check itself: the forecasts beatsLastValue makes,
+# and the most values one of them is made from (40 fits of ETS on 100,000
+# values took 14 s).
+CHECK_FORECASTS = 40
+CHECK_HISTORY = 5000
+
+
+def beatsLastValue(model: "ModelAdapter", data: pd.DataFrame, horizonSeconds: Optional[int]) -> bool:
+    """
+    The check for a model that does not check itself (ModelAdapter.checksItself).
+    It makes CHECK_FORECASTS forecasts on the stream's past, each from only the
+    values up to its own (the last CHECK_HISTORY of them), spread over the
+    newest half of the answered values.
+    The answer is what a forecast is judged against: the next value or, with a
+    horizon, the first value at or after the top of the clock hour plus the
+    horizon. A forecast that is not a number fails it.
+    """
+    times = pd.to_datetime(data['date_time'])
+    values = pd.to_numeric(data['value'], errors='coerce').to_numpy(dtype=float)
+    if horizonSeconds is None:
+        answer = np.arange(1, len(data) + 1)
+    else:
+        answer = np.asarray(times.searchsorted(
+            times.dt.floor('H') + pd.Timedelta(seconds=horizonSeconds)))
+    answered = np.flatnonzero(answer < len(data))
+    if len(answered) < CHECK_MIN_ROWS:
+        return False
+    picked = answered[np.linspace(
+        len(answered) // 2, len(answered) - 1, CHECK_FORECASTS).astype(int)]
+    error, lastValueError, wins = 0.0, 0.0, 0
+    for period in np.array_split(picked, CHECK_PERIODS):
+        periodError, periodLast = 0.0, 0.0
+        for row in period:
+            forecast = model.predict(
+                data=data.iloc[max(0, row + 1 - CHECK_HISTORY):row + 1], horizonSeconds=horizonSeconds)
+            periodError += abs(values[answer[row]] - float(forecast['pred'].iloc[0]))
+            periodLast += abs(values[answer[row]] - values[row])
+        error += periodError
+        lastValueError += periodLast
+        wins += periodError < periodLast
+    return bool(error <= CHECK_MAX_ERROR * lastValueError and wins >= CHECK_MIN_WINS)
 
 
 class TrainingResult:
@@ -13,6 +76,10 @@ class TrainingResult:
         self.modelError = None
 
 class ModelAdapter:
+
+    # It decides itself whether its forecast or the last value is given. The
+    # engine checks every other adapter against the last value (beatsLastValue).
+    checksItself: bool = False
 
     def __init__(self, *args, **kwargs):
         self.model = None
@@ -110,7 +177,8 @@ class ModelAdapter:
         Make predictions using the stable model
 
         Args:
-            **kwargs: Keyword arguments including datapath and stable model
+            data: the stream's history
+            horizonSeconds: how far ahead to predict; None is the next value
 
         Returns:
             Optional[pd.DataFrame]: Predictions if successful, None otherwise

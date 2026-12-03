@@ -1,9 +1,11 @@
 from typing import Union
+import os
 import time
 import copy
 import warnings
 import threading
 import hashlib
+import numpy as np
 import pandas as pd
 from satorilib.concepts import Stream
 from satorilib.logging import INFO, setup, debug, info, warning, error
@@ -11,7 +13,9 @@ from satorilib.utils.system import getProcessorCount
 from satorilib.utils.time import datetimeToUnixTimestamp, now
 from satorilib.server import SatoriServerClient
 from satoriengine.veda.data import StreamForecast
-from satoriengine.veda.adapters import ModelAdapter, StarterAdapter, XgbAdapter, XgbChronosAdapter, ETSAdapter, TimesFmAdapter
+from satoriengine.veda.adapters import (
+    ModelAdapter, StarterAdapter, XgbAdapter, XgbTreesAdapter, XgbChronosAdapter, ETSAdapter,
+    TimesFmAdapter, beatsLastValue)
 from satoriengine.veda.storage import EngineStorageManager
 
 
@@ -24,7 +28,7 @@ from satoriengine.veda.storage import EngineStorageManager
 # enable it by adding it back to the registry once torch is shipped.
 ADAPTER_REGISTRY = {
     'ets':     ETSAdapter,
-    'xgboost': XgbAdapter,
+    'xgboost': XgbTreesAdapter,
     'starter': StarterAdapter,
     'timesfm': TimesFmAdapter,
 }
@@ -39,6 +43,14 @@ AUTO_ADAPTERS = [XgbAdapter, StarterAdapter]
 # any per-adapter condition() opinion. This is the single source of truth —
 # new adapters should not duplicate this check.
 MIN_OBSERVATIONS_FOR_TRAINED_MODEL = 10
+
+# What central judges a prediction against: the stream's first value at or after
+# the top of the predicted value's clock hour plus this (central-lite
+# src/scripts/games.py, DAILY.target_delay).
+CENTRAL_HORIZON_SECONDS = 24 * 3600
+
+# A model with a horizon trains only once its history spans this many of them.
+MIN_HORIZONS_FOR_TRAINED_MODEL = 3
 
 # Only expose adapters whose dependency loaded successfully.
 VALID_ADAPTER_CHOICES = ['auto'] + [
@@ -208,6 +220,19 @@ class Engine:
 
 class StreamModel:
 
+    # How far ahead it forecasts; None is the next value. createFromServer sets it.
+    horizonSeconds: Union[int, None] = None
+    # In the training queue, which holds a model from then on (run_forever).
+    _queued: bool = False
+    # The adapter whose forecasts beat the last value on this stream's past
+    # (_checkStable). An adapter that does not check itself is used only then.
+    # Kept over a restart by a file (_passedPath).
+    _passedCheck: Union[type, None] = None
+    # The default model, for a stream whose adapter does not check itself: it
+    # forecasts until that adapter has passed (_forecaster). Trained beside
+    # the check, and it gives the last value unless it passed its own.
+    fallback: Union[XgbAdapter, None] = None
+
     @classmethod
     def createFromServer(
         cls,
@@ -217,6 +242,7 @@ class StreamModel:
         subscriptionStream: Stream,
         storage: EngineStorageManager = None,
         sink: str = 'central',
+        horizonSeconds: Union[int, None] = CENTRAL_HORIZON_SECONDS,
     ):
         """Factory method for creating StreamModel that uses Central Server directly
 
@@ -224,8 +250,12 @@ class StreamModel:
         default) means the neuron batch-submits them over HTTP; ``'relay'`` means
         the relay path reads the value back via ``predictForRelay`` and publishes
         it to Nostr itself (it never enters the central batch).
+
+        ``horizonSeconds`` is how far ahead the model forecasts; None is the
+        stream's next value.
         """
         streamModel = cls()
+        streamModel.horizonSeconds = horizonSeconds
         # Serializes onDataReceived / predictForRelay against the shared training
         # worker (which swaps self.stable/self.pilot) and against concurrent
         # same-stream observations. Reentrant because producePrediction may recurse
@@ -255,6 +285,11 @@ class StreamModel:
         self.pilot: ModelAdapter = self.adapter(uid=self.streamUuid)
         self.pilot.load(self.modelPath())
         self.stable: ModelAdapter = copy.deepcopy(self.pilot)
+        if not getattr(self.adapter, 'checksItself', False):
+            if os.path.isfile(self._passedPath(self.adapter)):
+                self._passedCheck = self.adapter
+            self.fallback = XgbAdapter(uid=self.streamUuid)
+            self.fallback.load(self._fallbackPath())
         if self.streamUuid != DEFAULT_STREAM_UUID:
             debug(f'AI Engine: stream id {self.streamUuid} using {self.adapter.__name__} (Central Server mode)', color='teal')
 
@@ -262,21 +297,21 @@ class StreamModel:
         """Load training delay from config file.
 
         Returns:
-            int: Delay in seconds (default 600 = 10 minutes)
+            int: Delay in seconds (default 0: the queue's own short wait)
         """
         try:
             from satorineuron import config
-            delay = config.get().get('training_delay', 600)
+            delay = config.get().get('training_delay', 0)
             return int(delay)
         except Exception as e:
             warning(f"Failed to load training delay from config: {e}")
-            return 600  # Default to 10 minutes
+            return 0
 
     def loadDataFromServer(self) -> pd.DataFrame:
         """Load historical data - currently loads from local SQLite only."""
         # TODO: Implement fetching from Central Server when API is ready
         # For now, load from local SQLite if available
-        localData = self.storage.getStreamDataForEngine(self.streamUuid)
+        localData = self._finite(self.storage.getStreamDataForEngine(self.streamUuid))
         if not localData.empty:
             if self.streamUuid != DEFAULT_STREAM_UUID:
                 info(f"Loaded {len(localData)} rows from local SQLite for stream {self.streamUuid}", color='green')
@@ -284,6 +319,15 @@ class StreamModel:
         if self.streamUuid != DEFAULT_STREAM_UUID:
             info(f"No local data for stream {self.streamUuid}, starting fresh", color='yellow')
         return pd.DataFrame(columns=["date_time", "value", "id"])
+
+    @staticmethod
+    def _finite(data: pd.DataFrame) -> pd.DataFrame:
+        """The rows whose value is a finite number: one nan or inf in the
+        history made every forecast after it nan or inf."""
+        if data.empty:
+            return data
+        finite = np.isfinite(pd.to_numeric(data['value'], errors='coerce').to_numpy(dtype=float))
+        return data if finite.all() else data[finite].reset_index(drop=True)
 
     def _ingestData(self, data: pd.DataFrame) -> int:
         """Store new observations, update in-memory history, (re)choose adapter.
@@ -295,6 +339,7 @@ class StreamModel:
         Args:
             data: DataFrame with columns [date_time (datetime64 UTC), value, id]
         """
+        data = self._finite(data)
         if data.empty:
             return 0
 
@@ -313,6 +358,12 @@ class StreamModel:
         new_rows = data[~data['date_time'].isin(self.data['date_time'])]
         if not new_rows.empty:
             self.data = pd.concat([self.data, new_rows], ignore_index=True)
+            # A value that arrives late is not the newest: the models read the
+            # last row as the last value (and the store returns them in order
+            # after a restart).
+            if not self.data['date_time'].is_monotonic_increasing:
+                self.data = self.data.sort_values(
+                    'date_time', kind='stable').reset_index(drop=True)
 
         # Check if adapter should be upgraded (e.g., StarterAdapter -> XgbAdapter)
         previousAdapter = self.adapter.__name__
@@ -412,72 +463,27 @@ class StreamModel:
                 'stream_uuid': self.streamUuid,
                 'stream_name': stream_name,
                 'value': predictionValue,
-                't1_value': getattr(self, '_t1_value', None),
+                't1_value': None,
                 'observed_at': observationTime,
                 'hash': observationHash
             }
         except Exception as e:
             error(f"Error publishing prediction to Central Server: {e}")
 
-    def _createAugmentedData(self, firstForecast: pd.DataFrame) -> pd.DataFrame:
-        try:
-            firstValue = StreamForecast.firstPredictionOf(firstForecast)
-            if 'date_time' in firstForecast.columns:
-                timestamp = firstForecast['date_time'].iloc[0]
-            elif 'ds' in firstForecast.columns:
-                timestamp = firstForecast['ds'].iloc[0]
-            else:
-                timestamp = now()
-
-            tempHash = hashlib.sha256(
-                f"{firstValue}{timestamp}".encode()
-            ).hexdigest()[:16]
-
-            tempRow = pd.DataFrame({
-                'date_time': [timestamp],
-                'value': [firstValue],
-                'id': [tempHash]
-            })
-            return pd.concat([self.data, tempRow], ignore_index=True)
-
-        except Exception as e:
-            error(f"Error creating augmented data for autoregression: {e}")
-            return self.data
-
     def _runForecast(self, model) -> Union[pd.DataFrame, None]:
-        """Predict + 2-step autoregression; return the final forecast DataFrame.
+        """The model's forecast at this stream's horizon, or None without one.
 
-        Returns None when the model is missing or its first prediction is not a
-        DataFrame; returns the first forecast when only the second (autoregressed)
-        prediction fails. Sets self._t1_value as a side effect, matching the prior
-        inline behavior. Shared by producePrediction (central sink) and
-        predictForRelay (returns the value). Callers hold self._modelLock.
+        Shared by producePrediction (central sink) and predictForRelay (returns
+        the value). Callers hold self._modelLock.
         """
         if model is None:
             return None
-
-        firstForecast = model.predict(data=self.data)
-
-        # Only do autoregression if the first prediction is valid
-        if not isinstance(firstForecast, pd.DataFrame):
-            warning(f"First prediction returned {type(firstForecast).__name__} instead of DataFrame (value: {str(firstForecast)[:100]}), skipping autoregression")
+        forecast = self._forecaster(model).predict(
+            data=self.data, horizonSeconds=self.horizonSeconds)
+        if not isinstance(forecast, pd.DataFrame):
+            warning(f"Prediction returned {type(forecast).__name__} instead of DataFrame (value: {str(forecast)[:100]})")
             return None
-
-        firstValue = StreamForecast.firstPredictionOf(firstForecast)
-        debug(f"[AUTOREGRESSION] First prediction: {firstValue}", color='cyan')
-        self._t1_value = str(firstValue)
-
-        augmentedData = self._createAugmentedData(firstForecast)
-        debug(f"[AUTOREGRESSION] Augmented data size: {len(augmentedData)} rows (original: {len(self.data)})", color='cyan')
-
-        secondForecast = model.predict(data=augmentedData)
-        if isinstance(secondForecast, pd.DataFrame):
-            secondValue = StreamForecast.firstPredictionOf(secondForecast)
-            debug(f"[AUTOREGRESSION] Second prediction: {secondValue}", color='cyan')
-            return secondForecast
-
-        warning(f"Second prediction returned {type(secondForecast).__name__} instead of DataFrame, using first prediction only")
-        return firstForecast
+        return forecast
 
     def producePrediction(self, updatedModel=None):
         """
@@ -525,6 +531,31 @@ class StreamModel:
             f'{self.predictionStreamUuid}/'
             f'{self.adapter.__name__}.joblib')
 
+    def _forecaster(self, model: ModelAdapter) -> ModelAdapter:
+        """The model whose forecast is given. An adapter that does not check
+        itself forecasts only once it has passed the check against the last
+        value (_checkStable); until then the default model does (fallback)."""
+        if getattr(model, 'checksItself', False) or self._passedCheck is type(model):
+            return model
+        return self.fallback or StarterAdapter()
+
+    def _fallbackPath(self) -> str:
+        """The default model's file for this stream, the one modelPath gives
+        when the default is the stream's adapter."""
+        return os.path.join(os.path.dirname(self.modelPath()), f'{XgbAdapter.__name__}.joblib')
+
+    def _passedPath(self, adapter: type) -> str:
+        """A file beside the model, there while the adapter passes the check
+        against the last value on this stream (_checkStable)."""
+        return os.path.join(os.path.dirname(self.modelPath()), f'{adapter.__name__}.passed')
+
+    def _spansEnoughHorizons(self) -> bool:
+        if self.horizonSeconds is None:
+            return True
+        times = self.data['date_time']
+        return (times.max() - times.min()).total_seconds() >= (
+            MIN_HORIZONS_FOR_TRAINED_MODEL * self.horizonSeconds)
+
     def chooseAdapter(self, inplace: bool = False) -> ModelAdapter:
         # TODO: this needs to be aultered. I think the logic is not right. we
         #       should gather a list of adapters that can be used in the
@@ -535,7 +566,10 @@ class StreamModel:
 
         # Universal threshold: too little data for any trained model.
         # See MIN_OBSERVATIONS_FOR_TRAINED_MODEL at module top.
-        if len(self.data) < MIN_OBSERVATIONS_FOR_TRAINED_MODEL:
+        if (
+            len(self.data) < MIN_OBSERVATIONS_FOR_TRAINED_MODEL
+            or not self._spansEnoughHorizons()
+        ):
             adapter = StarterAdapter
         elif False: # for testing specific adapters
             adapter = XgbChronosAdapter
@@ -560,7 +594,7 @@ class StreamModel:
         if (
             inplace and (
                 not hasattr(self, 'pilot') or
-                not isinstance(self.pilot, adapter))
+                type(self.pilot) is not adapter)
         ):
             info(
                 f'AI Engine: stream id {self.streamUuid} '
@@ -573,6 +607,64 @@ class StreamModel:
         return adapter
 
     def _single_training_iteration(self):
+        """One turn of the queue worker: train, then check against the last value."""
+        self._train()
+        self._checkStable()
+
+    def _checkStable(self):
+        """Whether the stable model's forecasts beat the last value on this
+        stream's past (beatsLastValue), for an adapter that does not check
+        itself, and a newly trained default model for where they did not
+        (fallback). On a copy and outside the lock: it takes seconds, and its
+        forecasts from the past must not change what the stable model
+        remembers of the newest values."""
+        with self._modelLock:
+            model, data = self.stable, self.data
+            if model is None or getattr(model, 'checksItself', False):
+                return
+            model = copy.deepcopy(model)
+        try:
+            passed = beatsLastValue(model, data, self.horizonSeconds)
+        except Exception as e:
+            warning(f"Check against the last value failed for {self.streamUuid[:8]}: {e}")
+            passed = False
+        fallback = XgbAdapter(uid=self.streamUuid)
+        try:
+            fallback.fit(data=data, horizonSeconds=self.horizonSeconds)
+            if fallback.model is not None:
+                fallback.save(self._fallbackPath())
+        except Exception as e:
+            warning(f"The default model did not train for {self.streamUuid[:8]}: {e}")
+            fallback = None
+        with self._modelLock:
+            self._passedCheck = type(model) if passed else None
+            self.fallback = fallback or self.fallback
+        try:
+            path = self._passedPath(type(model))
+            if passed:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                open(path, 'w').close()
+            elif os.path.isfile(path):
+                os.remove(path)
+        except OSError as e:
+            warning(f"Could not keep the check's verdict for {self.streamUuid[:8]}: {e}")
+        if self.streamUuid != DEFAULT_STREAM_UUID:
+            info(
+                f"Stream {self.streamUuid[:8]}: {type(model).__name__} "
+                + ("beat the last value on the stream's past and is used" if passed
+                   else "did not beat the last value on the stream's past, the default model is used"),
+                color='green')
+
+    def forecastsWith(self) -> Union[str, None]:
+        """The name of the adapter whose model gives this stream's forecasts,
+        None when they are the last value. For the UI."""
+        stable = getattr(self, 'stable', None)
+        model = None if stable is None else self._forecaster(stable)
+        if isinstance(model, XgbAdapter):
+            return type(model).__name__ if model.model is not None and not model.belowFloor else None
+        return None if getattr(model, 'checksItself', True) else type(model).__name__
+
+    def _train(self):
         """Execute one training iteration (called by queue worker).
 
         Held under self._modelLock for its full duration so the worker's mutation
@@ -593,7 +685,9 @@ class StreamModel:
                 return
 
             try:
-                trainingResult = self.pilot.fit(data=self.data, stable=self.stable)
+                trainingResult = self.pilot.fit(
+                    data=self.data, stable=self.stable,
+                    horizonSeconds=self.horizonSeconds)
                 if trainingResult.status == 1:
                     if self.pilot.compare(self.stable):
                         # Model improved - save with retry logic
@@ -634,10 +728,11 @@ class StreamModel:
 
     def run_forever(self):
         '''Register stream with training queue for efficient resource management'''
-        # Skip queuing for adapters that don't actually train: StarterAdapter
-        # (naive predictions) and TimesFmAdapter (zero-shot foundation model).
-        if self.adapter.__name__ in ('StarterAdapter', 'TimesFmAdapter'):
+        # StarterAdapter (the last value) has nothing to train or check.
+        # TimesFmAdapter does not train, but its turn checks it (_checkStable).
+        if self._queued or self.adapter.__name__ == 'StarterAdapter':
             return
+        self._queued = True
 
         # Import here to avoid circular dependency
         from satoriengine.veda.training.queue_manager import get_training_manager

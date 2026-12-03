@@ -1,1 +1,1 @@
-from satoriengine.veda.adapters.xgboost.xgb import XgbAdapter
+from satoriengine.veda.adapters.xgboost.xgb import XgbAdapter, XgbTreesAdapter

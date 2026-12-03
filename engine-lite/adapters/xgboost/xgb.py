@@ -5,21 +5,79 @@ import numpy as np
 import pandas as pd
 import psutil
 from xgboost import XGBRegressor
-from sklearn.metrics import mean_absolute_error
-from sklearn.model_selection import train_test_split
 from satorilib.logging import info, debug, warning, error
 from satoriengine.veda.adapters._rng import make_rng
-from satoriengine.veda.adapters.xgboost.preprocess import xgbDataPreprocess, _prepareTimeFeatures
-from satoriengine.veda.adapters.interface import ModelAdapter, TrainingResult
+from satoriengine.veda.adapters.xgboost.preprocess import XgbProcessedData, xgbDataPreprocess, _prepareTimeFeatures
+from satoriengine.veda.adapters.interface import (
+    ModelAdapter, TrainingResult,
+    CHECK_MIN_ROWS as _MIN_ROWS, CHECK_PERIODS as _PERIODS,
+    CHECK_MAX_ERROR as _MAX_ERROR, CHECK_MIN_WINS as _MIN_WINS)
 
 
-# Bumped when the on-disk model semantics change. v2 = delta target
-# (predicts value[t+1] - value[t]; predict() adds it to the last observed
-# level). v1 = legacy level target. Old files lack the marker entirely.
-_XGB_SCHEMA_VERSION = 2
+# Bumped when the on-disk model semantics change. v4 = the change over the
+# horizon in units of `scale`, from differences alone, with the verdict of its
+# check. v3 = the change itself, from the raw values too. v2 = the change to
+# the next value. v1 = legacy level target. Old files lack the marker entirely.
+_XGB_SCHEMA_VERSION = 4
+
+# The inputs are differences, the hour and the weekday: no raw value, date or
+# percentage. So they work at zero and below, and a stream moved up or down by
+# a constant gets the same forecast, moved as much.
+_LAGS = (1, 2, 3, 5, 8, 13, 21, 34, 55)
+_AVERAGES = {'day': '1D', 'week': '7D'}
+# The value less the average of the values at the same time on the days before
+# (up to _SAME_TIME_DAYS of them), by clock time, so at any cadence.
+_SAME_TIME_DAYS = 7
+_FEATURES = (
+    [f'change{lag}' for lag in _LAGS]
+    + [f'over_{name}' for name in _AVERAGES]
+    + ['over_same_time', 'hour', 'day_of_week'])
+
+# The setting of the XGBoost model, which is off (_KINDS). One fixed setting:
+# trying random ones found better test scores, not better forecasts.
+_PARAMS = {
+    'n_estimators': 100,
+    'max_depth': 2,
+    'min_child_weight': 100,
+    'learning_rate': 0.03,
+    'subsample': 0.5,
+    'colsample_bytree': 0.5,
+    'reg_lambda': 10,
+    'base_score': 0.0,          # no change: the last value
+    'tree_method': 'hist'}
+
+# A model is used only if it beats repeating the last value on the stream's own
+# past (_check, by the rule in interface.py). Of those that pass, the lower
+# error.
+# The models a stream tries. 'xgboost' is off by default: on the same checks it
+# added no gain to 'same time', all the models that passed by luck on random
+# walks, and a small net loss on crypto (tasks/todo.md, 2026-12-02). A user
+# turns it on by choosing XGBoost (XgbTreesAdapter).
+_KINDS = ('same time',)
+
+
+class _SameTime:
+    """Part of the way back to the average of the same time on the days
+    before: the change is one learned number times over_same_time. For a
+    stream with a daily cycle whose swings fade, where a tree needs more data."""
+
+    def fit(self, x: pd.DataFrame, y: np.ndarray, scale: float) -> '_SameTime':
+        distance = x['over_same_time'].to_numpy() / scale
+        known = np.isfinite(distance)
+        self.weight = (
+            float(np.dot(distance[known], y[known]) / np.dot(distance[known], distance[known]))
+            if known.any() and np.dot(distance[known], distance[known]) > 0 else 0.0)
+        self.scale = scale
+        return self
+
+    def predict(self, x: pd.DataFrame) -> np.ndarray:
+        return self.weight * np.nan_to_num(x['over_same_time'].to_numpy() / self.scale)
 
 
 class XgbAdapter(ModelAdapter):
+
+    checksItself = True     # _check
+    kinds: tuple = _KINDS
 
     @staticmethod
     def condition(*args, **kwargs) -> float:
@@ -34,31 +92,41 @@ class XgbAdapter(ModelAdapter):
 
     def __init__(self, **kwargs):
         super().__init__()
+        self.uid: str = str(kwargs.get('uid') or '')
         self.model: XGBRegressor = None
         self.modelError: float = None
-        self.hyperparameters: Union[dict, None] = None
         self.dataset: pd.DataFrame = None
-        self.trainX: pd.DataFrame = None
-        self.testX: pd.DataFrame = None
-        self.trainY: np.ndarray = None
-        self.testY: np.ndarray = None
-        self.fullX: pd.DataFrame = None
-        self.fullY: pd.Series = None
-        self.split: float = None
         self.rng = make_rng()
         # Most recent observed level — set by _manageData on every call,
         # used by predict() to convert the model's delta output back into a
         # level prediction. See _XGB_SCHEMA_VERSION above for the format.
         self._lastObservedValue: Union[float, None] = None
+        # How far ahead the model predicts; None = the next value.
+        self.horizonSeconds: Union[int, None] = None
+        # For each row of the dataset, when its value and its target were
+        # observed. NaT target: none to train on. Set by _setTarget.
+        self._rowTimes: pd.Series = None
+        self._targetTimes: pd.Series = None
+        # What one unit of the model's output is: the average size of the
+        # change in the rows it trained on.
+        self.scale: float = 1.0
+        # Which model it is (_KINDS), the one with the lower error in _check.
+        self.kind: str = self.kinds[0]
+        # It did not beat the last value (_check): it gives the last value.
+        self.belowFloor: bool = False
+        # The periods of the check in which it beat the last value.
+        self.wins: int = 0
+
+    # What is saved beside the model.
+    _SAVED = ('modelError', 'horizonSeconds', 'scale', 'kind', 'belowFloor', 'wins')
 
     def load(self, modelPath: str, **kwargs) -> Union[None, XGBRegressor]:
         """loads the model model from disk if present"""
         try:
             saved = joblib.load(modelPath)
-            # Refuse legacy level-target models. v1 models were trained on
-            # value[t+1]; the new predict() assumes the model emits a delta
-            # and adds the last observed value, so loading a v1 model would
-            # produce ~2x the true level. Force a retrain by returning None.
+            # Refuse models of another schema: predict() would give them
+            # other inputs, or read their output in other units.
+            # Force a retrain by returning None.
             if saved.get('schema_version') != _XGB_SCHEMA_VERSION:
                 warning(
                     f"Refusing to load model with incompatible schema "
@@ -66,8 +134,13 @@ class XgbAdapter(ModelAdapter):
                     f"expected={_XGB_SCHEMA_VERSION}). Will retrain. Path: {modelPath}"
                 )
                 return None
+            if saved['features'] != _FEATURES:
+                warning(f"Refusing to load model with other inputs. Will retrain. Path: {modelPath}")
+                return None
+            state = {name: saved[name] for name in self._SAVED}
             self.model = saved['stableModel']
-            self.modelError = saved['modelError']
+            for name, value in state.items():
+                setattr(self, name, value)
             info(f"Successfully loaded model from {modelPath}", color='green')
             return self.model
         except Exception as e:
@@ -95,14 +168,12 @@ class XgbAdapter(ModelAdapter):
         """saves the stable model to disk"""
         try:
             os.makedirs(os.path.dirname(modelpath), exist_ok=True)
-            self.modelError = self.score()
-            state = {
-                'stableModel': self.model,
-                'modelError': self.modelError,
-                'schema_version': _XGB_SCHEMA_VERSION,
-            }
+            state = {name: getattr(self, name) for name in self._SAVED}
+            state['stableModel'] = self.model
+            state['features'] = _FEATURES
+            state['schema_version'] = _XGB_SCHEMA_VERSION
             joblib.dump(state, modelpath)
-            info(f"Successfully saved model to {modelpath} (error: {self.modelError:.4f})", color='green')
+            debug(f"Saved model to {modelpath}")
             return True
         except Exception as e:
             error(f"Failed to save model to {modelpath}: {e}")
@@ -110,139 +181,169 @@ class XgbAdapter(ModelAdapter):
 
     def compare(self, other: Union[ModelAdapter, None] = None, **kwargs) -> bool:
         """
-        Compare other (model) and this models based on their backtest error.
-        Returns True if this model performs better than other model.
+        True with a model: the newest fit replaces the one before, as its check
+        (_check) already decided whether it is used.
         """
-        if not isinstance(other, self.__class__):
-            return True
-        thisScore = self.score()
-        try:
-            otherScore = other.score(test_x=self.testX, test_y=self.testY)
-        except Exception as e:
-            warning('unable to score properly:', e)
-            otherScore = 0.0
-        isImproved = thisScore < otherScore
-        if isImproved:
-            info(
-                'model improved!'
-                f'\n  stable score: {otherScore}'
-                f'\n  pilot  score: {thisScore}'
-                f'\n  Parameters: {self.hyperparameters}',
-                color='green')
-        else:
-            debug(
-                f'\nstable score: {otherScore}'
-                f'\npilot  score: {thisScore}')
-        return isImproved
+        return self.model is not None
 
-    def score(self, test_x=None, test_y=None, **kwargs) -> float:
-        """ Will score the model """
-        if self.model is None:
-            return np.inf
-        self.modelError = mean_absolute_error(
-            test_y if test_y is not None else self.testY,
-            self.model.predict(test_x if test_x is not None else self.testX))
-        return self.modelError
+    def score(self, **kwargs) -> float:
+        """ The error of its check over the last value's: below 1 is better. """
+        return np.inf if self.modelError is None else self.modelError
 
-    def fit(self, data: pd.DataFrame, **kwargs) -> TrainingResult:
-        """ Train a new model """
-        _, _ = self._manageData(data)
-        x = self.dataset.iloc[:-1, :-1]
-        y = self.dataset.iloc[:-1, -1]
-        # todo: get ready to combine features from different sources (merge)
-        # todo: keep a running dataset and update incrementally w/ process_data
-        # todo: linear, if not fractal, interpolation
-        self.trainX, self.testX, self.trainY, self.testY = train_test_split(
-            x,
-            y,
-            test_size=self.split or 0.2,
-            shuffle=False,
-            random_state=37)
-        self.trainX = self.trainX.reset_index(drop=True)
-        self.testX = self.testX.reset_index(drop=True)
-        self.hyperparameters = self._mutateParams(
-            prevParams=self.hyperparameters,
-            rng=self.rng)
-        if self.model is None:
-            self.model = XGBRegressor(**self.hyperparameters)
-        else:
-            self.model.set_params(**self.hyperparameters)
-        self.model.fit(
-            self.trainX,
-            self.trainY,
-            eval_set=[(self.trainX, self.trainY), (self.testX, self.testY)],
-            verbose=False)
+    def fit(self, data: pd.DataFrame, horizonSeconds: Union[int, None] = None, **kwargs) -> TrainingResult:
+        """
+        Check a new model on the stream's own past, then train it on all of it.
+        With too few answered values there is no model (compare).
+        """
+        self._manageData(data, horizonSeconds)
+        answered = self._targetTimes.notna()
+        rows = self.dataset[answered]
+        times = self._rowTimes[answered]
+        if len(rows) < _MIN_ROWS:
+            self.model = None
+            return TrainingResult(1, self)
+        x, y = rows[_FEATURES], rows['tomorrow']
+        seed = int(self.rng.integers(0, 10000))
+        checked = {
+            kind: self._check(x, y, times, self._targetTimes[answered], seed, kind)
+            for kind in self.kinds}
+        passed = [
+            kind for kind, (error, wins) in checked.items()
+            if error <= _MAX_ERROR and wins >= _MIN_WINS]
+        self.belowFloor = not passed
+        self.kind = min(passed or self.kinds, key=lambda kind: checked[kind][0])
+        self.modelError, self.wins = checked[self.kind]
+        self.model, self.scale = self._train(x, y, seed, self.kind)
+        self.horizonSeconds = horizonSeconds
+        info(
+            f"Stream {self.uid[:8]} trained on {len(rows)} values: "
+            + ", ".join(f"{kind} error {error:.3f} of the last value's, better in {wins} of {_PERIODS}"
+                        for kind, (error, wins) in checked.items())
+            + f"; uses {'the last value' if self.belowFloor else self.kind}",
+            color='green')
         return TrainingResult(1, self)
 
-    def predict(self, data: pd.DataFrame, **kwargs) -> Union[pd.DataFrame, None]:
+    @staticmethod
+    def _train(
+        x: pd.DataFrame, y: pd.Series, seed: int, kind: str,
+    ) -> tuple[Union[XGBRegressor, _SameTime], float]:
+        """
+        A model of y, and its scale. XGBoost refuses a split that gains under
+        0.000001, so it learns nothing from small changes in their own units.
+        """
+        scale = float(y.abs().mean()) or 1.0    # 0: the stream never changed
+        target = y / scale
+        if kind == 'same time':
+            return _SameTime().fit(x, target.to_numpy(), scale), scale
+        model = XGBRegressor(
+            **_PARAMS, random_state=seed,
+            # All cores: the training queue has a single worker.
+            n_jobs=psutil.cpu_count(logical=True) or -1)
+        model.fit(x, target, verbose=False)
+        return model, scale
+
+    @staticmethod
+    def _check(
+        x: pd.DataFrame,
+        y: pd.Series,
+        times: pd.Series,
+        targetTimes: pd.Series,
+        seed: int,
+        kind: str,
+    ) -> tuple[float, int]:
+        """
+        The error of forecasts made over the newest half of the rows, as a
+        share of the last value's, and in how many of the periods it was lower.
+        Each period is forecast by a model of only the rows whose targets were
+        observed by its start.
+        """
+        half = len(x) // 2
+        error, lastValueError, wins = 0.0, 0.0, 0
+        for period in np.array_split(np.arange(half, len(x)), _PERIODS):
+            known = (targetTimes <= times.iloc[period[0]]).to_numpy()
+            change = y.iloc[period].to_numpy()
+            predicted = np.zeros(len(period))
+            if known.any():
+                model, scale = XgbAdapter._train(x[known], y[known], seed, kind)
+                predicted = model.predict(x.iloc[period]) * scale
+            # The target is a change, so the last value predicts 0.
+            periodError = float(np.abs(change - predicted).sum())
+            periodLast = float(np.abs(change).sum())
+            error += periodError
+            lastValueError += periodLast
+            wins += periodError < periodLast
+        return (error / lastValueError if lastValueError > 0 else np.inf), wins
+
+    def predict(self, data: pd.DataFrame, horizonSeconds: Union[int, None] = None, **kwargs) -> Union[pd.DataFrame, None]:
         """Make predictions using the stable model.
 
-        The model emits a delta (value[t+1] - value[t]); we add the last
-        observed level to convert it back into a level forecast. See
-        _XGB_SCHEMA_VERSION for the format contract.
+        The model emits a delta (the value at the horizon less the value now)
+        in units of scale; we add the last observed level to convert it back
+        into a level forecast. See _XGB_SCHEMA_VERSION for the format
+        contract. With no model that beats it, the forecast is the last value.
         """
-        if self.model is None:
+        usable = self.model is not None and self.horizonSeconds == horizonSeconds
+        if len(data) == 0:
             return None
-        _, samplingFrequency = self._manageData(data)
+        if not usable or self.belowFloor:
+            return pd.DataFrame({
+                'date_time': [pd.Timestamp.now(tz='UTC') + pd.Timedelta(seconds=horizonSeconds or 0)],
+                'pred': [float(data['value'].iloc[-1])]})
+        _, samplingFrequency = self._manageData(data, horizonSeconds)
         if self.dataset is None or self._lastObservedValue is None:
             return None
-        featureSet = self.dataset.iloc[[-1], :-1]
-        deltaPred = float(self.model.predict(featureSet)[0])
+        featureSet = self.dataset[_FEATURES].iloc[[-1]]
+        deltaPred = float(self.model.predict(featureSet)[0]) * self.scale
         levelPred = self._lastObservedValue + deltaPred
-        futureDates = pd.date_range(
-            start=pd.Timestamp(self.dataset.index[-1]) + pd.Timedelta(samplingFrequency),
-            periods=1,
-            freq=samplingFrequency)
-        result_df = pd.DataFrame({'date_time': futureDates, 'pred': [levelPred]})
-        return result_df
+        ahead = (
+            pd.Timedelta(samplingFrequency) if horizonSeconds is None
+            else pd.Timedelta(seconds=horizonSeconds))
+        return pd.DataFrame({
+            'date_time': [pd.Timestamp(self.dataset.index[-1]) + ahead],
+            'pred': [levelPred]})
 
-    def _manageData(self, data: pd.DataFrame) -> tuple[pd.DataFrame, str]:
+    def _setTarget(self, procData: XgbProcessedData, horizonSeconds: Union[int, None]) -> None:
         '''
-        here we need to merge the chronos predictions with the data, but it
-        must be done incrementally because it takes too long to do it on the
-        whole dataset everytime so we save the processed data and
-        incrementally add to it over time.
+        Adds the target column: the change from each row's value to the value
+        predicted from it. That is the next row's or, with a horizon, what
+        central judges it against: the first value observed at or after the top
+        of the row's clock hour plus the horizon. A row that only fills a gap in
+        the observations has no target then, as no prediction is made on it.
         '''
+        value = self.dataset['value']
+        if horizonSeconds is None:
+            self._rowTimes = self.dataset.index.to_series()
+            self._targetTimes = self._rowTimes.shift(-1)
+            self.dataset['tomorrow'] = value.shift(-1) - value
+            return
+        raw, observed = procData.raw, procData.observed
+        halfStep = pd.Timedelta(procData.sampling_frequency) / 2
+        isObserved = (observed - observed.index).abs() <= halfStep
+        at = raw.index.searchsorted(
+            pd.DatetimeIndex(observed.dt.floor('H')) + pd.Timedelta(seconds=horizonSeconds))
+        known = isObserved & (at < len(raw))
+        at = np.minimum(at, len(raw) - 1)
+        self._rowTimes = observed
+        self._targetTimes = pd.Series(raw.index[at], index=observed.index).where(known)
+        self.dataset['tomorrow'] = pd.Series(
+            raw.to_numpy(dtype=float)[at], index=observed.index).where(known) - value
 
-        def updateData(data: pd.DataFrame) -> pd.DataFrame:
-            procData = xgbDataPreprocess(data)
-            procData.dataset.drop(['id'], axis=1, inplace=True)
-            # incrementally add missing processed data rows to the self.dataset
-            if self.dataset is None:
-                self.dataset = procData.dataset
-            else:
-                # Identify rows in procData.dataset not present in self.dataset
-                missingRows = procData.dataset[~procData.dataset.index.isin(self.dataset.index)]
-                # Append only the missing rows to self.dataset
-                self.dataset = pd.concat([self.dataset, missingRows])
-            return self.dataset, procData.sampling_frequency
-
-        def addPercentageChange(df: pd.DataFrame) -> pd.DataFrame:
-
-            def calculatePercentageChange(df, past):
-                return ((df['value'] - df['value'].shift(past)) / df['value'].shift(past)) * 100
-
-            for past in [1, 2, 3, 5, 8, 13, 21, 34, 55]:
-                df[f'percent{past}'] = calculatePercentageChange(df, past)
-            return df
-
-        def clearoutInfinities(df: pd.DataFrame) -> pd.DataFrame:
-            """
-            Replace positive infinity with the largest finite value in the column
-            and negative infinity with the smallest finite value in the column.
-            """
-            for col in df.columns:
-                if df[col].dtype.kind in 'bifc':  # Check if the column is numeric
-                    max_val = df[col][~df[col].isin([np.inf, -np.inf])].max()  # Largest finite value
-                    min_val = df[col][~df[col].isin([np.inf, -np.inf])].min()  # Smallest finite value
-                    df[col] = df[col].replace(np.inf, max_val)
-                    df[col] = df[col].replace(-np.inf, min_val)
-            #self.dataset = self.dataset.select_dtypes(include=[np.number])  # Ensure only numeric data
-            return df
+    def _manageData(
+        self,
+        data: pd.DataFrame,
+        horizonSeconds: Union[int, None] = None,
+    ) -> tuple[pd.DataFrame, str]:
+        '''
+        Builds self.dataset, the features and the target (last column), from
+        the observations alone. Built anew each time: rows kept from an earlier
+        call would stand in for the values observed since.
+        '''
 
         # equally spaced grid
 
-        self.dataset, samplingFrequency = updateData(data)
+        procData = xgbDataPreprocess(data)
+        samplingFrequency = procData.sampling_frequency
+        self.dataset = procData.dataset.drop(['id'], axis=1)
         # Remember the most recent observed level BEFORE adding any
         # derived columns. predict() adds the model's delta output to this
         # to produce a level forecast (see _XGB_SCHEMA_VERSION).
@@ -252,117 +353,21 @@ class XgbAdapter(ModelAdapter):
             except Exception:
                 self._lastObservedValue = None
         self.dataset = _prepareTimeFeatures(self.dataset)
-        self.dataset = addPercentageChange(self.dataset)
-        self.dataset = clearoutInfinities(self.dataset)
+        value = self.dataset['value']
+        for lag in _LAGS:
+            self.dataset[f'change{lag}'] = value - value.shift(lag)
+        for name, window in _AVERAGES.items():
+            self.dataset[f'over_{name}'] = value - value.rolling(window).mean()
+        perDay = max(1, round(pd.Timedelta('1D') / pd.Timedelta(samplingFrequency)))
+        sameTime = pd.concat(
+            [value.shift(day * perDay) for day in range(1, _SAME_TIME_DAYS + 1)], axis=1)
+        self.dataset['over_same_time'] = value - sameTime.mean(axis=1)
         # Delta target: predict the change, not the level. Far easier for a
         # tree model (target is stationary, no extrapolation past observed
         # range). Validated on real engine.db streams: 18/20 streams improved,
         # -30% pooled MAE vs the level target.
-        self.dataset['tomorrow'] = (
-            self.dataset['value'].shift(-1) - self.dataset['value']
-        )
+        self._setTarget(procData, horizonSeconds)
         return self.dataset, samplingFrequency
-
-
-    @staticmethod
-    def paramBounds() -> dict:
-        return {
-            'n_estimators': (100, 2000),
-            'max_depth': (3, 10),
-            'learning_rate': (0.005, 0.3),
-            'subsample': (0.6, 1.0),
-            'colsample_bytree': (0.6, 1.0),
-            'min_child_weight': (1, 10),
-            'gamma': (0, 1),
-            'scale_pos_weight': (0.5, 10)}
-
-    @staticmethod
-    def _prepParams(rng: Union[np.random.Generator, None] = None) -> dict:
-        """
-        Generates randomized hyperparameters for XGBoost within reasonable ranges.
-        Returns a dictionary of hyperparameters.
-        """
-        paramBounds: dict = XgbAdapter.paramBounds()
-        rng = rng or np.random.default_rng(37)
-
-        # Use all CPU cores (safe with single-worker training queue)
-        cpu_count = psutil.cpu_count(logical=True)
-        n_jobs = cpu_count if cpu_count else -1
-
-        params = {
-            'random_state': rng.integers(0, 10000),
-            'eval_metric': 'mae',
-            'n_jobs': n_jobs,  # Use all cores (no contention with queue manager)
-            'tree_method': 'hist',  # Faster CPU training algorithm
-            'learning_rate': rng.uniform(
-                paramBounds['learning_rate'][0],
-                paramBounds['learning_rate'][1]),
-            'subsample': rng.uniform(
-                paramBounds['subsample'][0],
-                paramBounds['subsample'][1]),
-            'colsample_bytree': rng.uniform(
-                paramBounds['colsample_bytree'][0],
-                paramBounds['colsample_bytree'][1]),
-            'gamma': rng.uniform(
-                paramBounds['gamma'][0],
-                paramBounds['gamma'][1]),
-            'n_estimators': rng.integers(
-                paramBounds['n_estimators'][0],
-                paramBounds['n_estimators'][1]),
-            'max_depth': rng.integers(
-                paramBounds['max_depth'][0],
-                paramBounds['max_depth'][1]),
-            'min_child_weight': rng.integers(
-                paramBounds['min_child_weight'][0],
-                paramBounds['min_child_weight'][1]),
-            'scale_pos_weight': rng.uniform(
-                paramBounds['scale_pos_weight'][0],
-                paramBounds['scale_pos_weight'][1])}
-        return params
-
-    @staticmethod
-    def _mutateParams(
-        prevParams: Union[dict, None] = None,
-        rng: Union[np.random.Generator, None] = None,
-    ) -> dict:
-        """
-        Tweaks the previous hyperparameters for XGBoost by making random adjustments
-        based on a squished normal distribution that respects both boundaries and the
-        relative position of the current value within the range.
-        Args:
-            prevParams (dict): A dictionary of previous hyperparameters.
-        Returns:
-            dict: A dictionary of tweaked hyperparameters.
-        """
-        rng = rng or np.random.default_rng(37)
-        prevParams = prevParams or XgbAdapter._prepParams(rng)
-        paramBounds: dict = XgbAdapter.paramBounds()
-        mutatedParams = {}
-        for param, (minBound, maxBound) in paramBounds.items():
-            currentValue = prevParams[param]
-            rangeSpan = maxBound - minBound
-            # Generate a symmetric tweak centered on the current value
-            stdDev = rangeSpan * 0.1  # 10% of the range as standard deviation
-            tweak = rng.normal(0, stdDev)
-            # Adjust the parameter and ensure it stays within bounds
-            newValue = currentValue + tweak
-            newValue = max(minBound, min(maxBound, newValue))
-            # Ensure integers for appropriate parameters
-            if param in ['n_estimators', 'max_depth', 'min_child_weight']:
-                newValue = int(round(newValue))
-            mutatedParams[param] = newValue
-        # to handle static parameters... we should keep random_state static
-        # because we're exploring the hyperparameter state space relative to it
-        mutatedParams['random_state'] = prevParams['random_state']
-        mutatedParams['eval_metric'] = 'mae'
-
-        # Preserve CPU optimization parameters (added by training queue manager)
-        if 'n_jobs' in prevParams:
-            mutatedParams['n_jobs'] = prevParams['n_jobs']
-        if 'tree_method' in prevParams:
-            mutatedParams['tree_method'] = prevParams['tree_method']
-
-        return mutatedParams
 
 
     @staticmethod
@@ -424,3 +429,9 @@ class XgbAdapter(ModelAdapter):
             lambda left, right:
                 pd.merge_asof(left, right, left_index=True, right_index=True),
             dfs)
+
+
+class XgbTreesAdapter(XgbAdapter):
+    """What a user gets by choosing XGBoost: the XGBoost model beside the
+    default one, under the same check."""
+    kinds = ('same time', 'xgboost')

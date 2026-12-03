@@ -148,6 +148,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self._networkSubscribed: dict = {}  # relay_url -> set of (stream_name, provider_pubkey)
         self._networkRecentSeqs: dict = {}  # (stream_name, provider_pubkey) -> seqs of the values last taken
         self._networkPlan: dict = {}  # central's relay plan for this neuron: relays (in order), keep, publisher
+        self._centralStreamUuids: dict = {}  # stream name -> central's uuid of it (_backfillCentralHistory)
         self._networkHeld: list = []  # the relays of the plan this neuron holds now
         self._networkWatch = RelayWatch()  # what each held relay delivered, and which to leave
         self._networkUnsent: dict = {}  # stream_name -> (observation, metadata) no relay took yet
@@ -1628,9 +1629,12 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         else:
             candidate = value
         try:
-            return float(candidate)
+            number = float(candidate)
         except (TypeError, ValueError):
             return None
+        # 'nan' and 'inf' read as floats: they are no value to forecast from,
+        # so such an observation echoes, like text.
+        return number if math.isfinite(number) else None
 
     @staticmethod
     def _safeEpoch(raw):
@@ -1658,12 +1662,25 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         digest = hashlib.sha256(f'predict-hour|{self.nostrPubkey}'.encode()).digest()
         return int.from_bytes(digest[:8], 'big') % 24
 
+    def _networkIsCentrals(self, provider_pubkey: str) -> bool:
+        """Whether this provider is central's stream publisher."""
+        publisher = (self._networkPlan or {}).get('publisher')
+        return bool(publisher) and provider_pubkey == publisher
+
+    def _networkHorizon(self, provider_pubkey: str):
+        """How far ahead to predict this provider's streams, in seconds. Central
+        scores its own at its horizon; None, the next value, is what bounties
+        on another provider's streams score."""
+        from satoriengine.veda.engine import CENTRAL_HORIZON_SECONDS
+        return (CENTRAL_HORIZON_SECONDS
+                if self._networkIsCentrals(provider_pubkey) else None)
+
     def _networkPredictionDue(self, stream_name: str, provider_pubkey: str) -> bool:
         """Whether a value of this stream gets a forecast. Central scores a
         peer's first prediction of each of its streams a UTC day, so one of
         central's is predicted once a day, on the first value at or after this
         neuron's hour; another provider's stream on every value."""
-        if provider_pubkey != (self._networkPlan or {}).get('publisher'):
+        if not self._networkIsCentrals(provider_pubkey):
             return True
         now = self._utcNow()
         if now.hour < self._networkPredictHour():
@@ -1704,6 +1721,9 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                     return None
                 engine.streamModels[sub_uuid] = model
 
+        # Each time: central's publisher key may have come after the model.
+        model.horizonSeconds = self._networkHorizon(provider_pubkey)
+
         epoch = self._safeEpoch(observation.timestamp)
         if epoch is None:
             return None
@@ -1735,20 +1755,66 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         except Exception as e:
             logging.warning(
                 f'Network: relay backfill failed for {stream_name}: {e}')
+        try:
+            if (self._networkIsCentrals(provider_pubkey)
+                    and engine.storage.getStreamRowCount(sub_uuid) < self.BACKFILL_BELOW):
+                self._backfillCentralHistory(stream_name, sub_uuid)
+        except Exception as e:
+            logging.warning(
+                f'Network: no history from central for {stream_name}: {e}')
 
         subscriptionStream = Stream(streamId=sub_id)
         try:
-            return StreamModel.createFromServer(
+            model = StreamModel.createFromServer(
                 streamUuid=sub_uuid,
                 predictionStreamUuid=pub_uuid,
                 server=self.server,
                 subscriptionStream=subscriptionStream,
                 storage=engine.storage,
-                sink='relay')
+                sink='relay',
+                horizonSeconds=self._networkHorizon(provider_pubkey))
+            # One that starts with enough history for a trained model: the
+            # engine queues only those that reach it later.
+            model.run_forever()
+            return model
         except Exception as e:
             logging.error(
                 f'Network: failed to create relay model for {stream_name}: {e}')
             return None
+
+    # One of central's streams with fewer values than this gets central's history
+    BACKFILL_BELOW = 200
+
+    def _backfillCentralHistory(self, stream_name: str, sub_uuid: str):
+        """Load central's history of one of its streams into the engine's
+        StreamStore, so a stream new to this neuron trains from the start.
+
+        Only what is older than the values the store holds: central's row of an
+        hour and the value the publisher sent for it can be seconds apart, and
+        both would be kept.
+        """
+        from satoriengine.data_helper import batch_to_stream_frames
+
+        if stream_name not in self._centralStreamUuids:
+            self._centralStreamUuids = {
+                o['stream']['name']: o['stream']['uuid']
+                for o in self.server.getObservationsBatch(limit=1000) or []
+                if o.get('stream')}
+        uuid = self._centralStreamUuids.get(stream_name)
+        if uuid is None:
+            return
+        frame = batch_to_stream_frames(
+            self.server.getObservationsHistory(uuid)).get(uuid)
+        if frame is None:
+            return
+        storage = self.ensureEngine().storage
+        held = storage.getStreamDataForEngine(sub_uuid)
+        if len(held) > 0:
+            frame = frame[frame['epoch'] < held['date_time'].min().timestamp()]
+        inserted = storage.storeStreamData(sub_uuid, frame)
+        logging.info(
+            f'Network: {inserted} past values from central for {stream_name}',
+            color='green')
 
     def _backfillRelayHistory(self, stream_name: str, provider_pubkey: str,
                               sub_uuid: str):

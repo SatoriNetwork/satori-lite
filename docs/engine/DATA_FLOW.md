@@ -240,44 +240,91 @@ Called by `XgbAdapter._manageData` on every `fit` / `predict`. Takes the
 - `clearoutInfinities`: clamps `±inf` to column min/max.
 - `tomorrow = value.shift(-1)` — the training target.
 
-### B.9 Autoregression — the value we ship is t+2, not t+1
+### B.9 What a forecast aims at
 
-`Engine.producePrediction` (`engine.py:1086`) runs **two-step autoregression on
-every adapter, uniformly**. The adapter is asked for a one-step forecast, that
-forecast is appended to the history as if it were a real observation, and the
-adapter is asked again — the **second** forecast is what gets stored and
-submitted.
+Central judges a prediction against the stream's **first value at or after the
+top of the predicted value's clock hour plus 24 hours** (`central-lite`
+`src/scripts/games.py`, `DAILY.target_from`), whatever the stream's cadence.
+`StreamModel.horizonSeconds` says what a model aims at:
 
-```
-firstForecast  = model.predict(self.data)
-augmentedData  = self.data + synthetic_row(value=firstValue, date_time=firstForecast.date_time)
-secondForecast = model.predict(augmentedData)
-forecast       = secondForecast if isinstance(secondForecast, DataFrame) else firstForecast
-```
-
-`_createAugmentedData` (`engine.py:1061`) builds the synthetic row:
-
-| Column | Source |
+| Model | `horizonSeconds` |
 |---|---|
-| `date_time` | `firstForecast['date_time'].iloc[0]` (or `ds`, or `now()`) |
-| `value` | `StreamForecast.firstPredictionOf(firstForecast)` — the first-step value |
-| `id` | `sha256(f"{firstValue}{timestamp}").hexdigest()[:16]` — synthetic, not a real hash-chain link |
+| HTTP path (`createFromServer`'s default) | `CENTRAL_HORIZON_SECONDS`, 24 h |
+| Relay path, central's publisher | 24 h |
+| Relay path, another provider (its bounties score the next value) | `None`, the next value |
 
-Then `pd.concat([self.data, tempRow])`. The synthetic row only lives for the
-duration of the second predict call; it is not persisted.
+`_runForecast` asks the adapter once, on the observed values alone:
+`model.predict(data, horizonSeconds=...)`; training passes the same to `fit`. A
+model with a horizon stays on `StarterAdapter` until its history spans three of
+them (`MIN_HORIZONS_FOR_TRAINED_MODEL`).
 
-**Implications:**
+**The default model** (`XgbAdapter`, the choice "Automatic") trains on central's
+rule (`XgbAdapter._setTarget`), not on a number of rows. Each value's target is
+looked up by the time it was observed:
 
-- The value queued for central is a **2-step-ahead** forecast.
-- Cost doubles: every adapter runs `predict` twice per stream per poll.
-- For `XgbAdapter`, the second call re-runs `xgbDataPreprocess` + `_manageData`
-  on a frame that is one row longer.
-- For `ETSAdapter`, the first call is a pure cache hit (`level + φ·trend`,
-  no statsmodels call). The second call walks the synthetic row through the
-  Holt-Winters update equations (manual `refit=False` equivalent, since
-  `HoltWintersResults` has no `.append()`). Both calls are O(1) — no L-BFGS-B.
-- If the second call returns anything other than a DataFrame, the engine logs a
-  warning and falls back to the first forecast.
+| Stream | Target of a value |
+|---|---|
+| Hourly | 24 rows later |
+| 10 minutes | the first value of the same clock hour the next day |
+| Daily, the weekend repeats Friday's value | the next day's: no change on Friday and Saturday |
+| Daily, no values on the weekend | Friday's is Monday's |
+
+- Rows that only fill a gap have no target. They are features, never trained on.
+- Its inputs are differences alone (no raw value, date or percentage), and its
+  target is the change over the horizon divided by its usual size. So a stream
+  at zero, below zero, tiny or huge is handled the same way.
+- The model is "same time" (`_SameTime`): the change is one learned number times
+  how far the value is from the average of the same clock time on up to 7 days
+  before. It suits a stream with a daily cycle. The XGBoost model is kept in the
+  code and off by default (`XgbAdapter.kinds`): measured, it added no gain.
+- The dataset is built anew from the observations on every call.
+- A model file holds its horizon, scale, kind and verdict (schema version 4). An
+  older file is refused and the model trained again. Until then the forecast is
+  the last value.
+
+**The check against the last value.** At a day's distance many streams hold
+little to predict, and a model can lose to repeating the last value. So a
+model's forecast is used on a stream only where it beat the last value on that
+stream's own past. One rule for every adapter (`adapters/interface.py`):
+
+- at least 400 values whose answer is known (`CHECK_MIN_ROWS`);
+- over the newest half of them, in 5 periods (`CHECK_PERIODS`), the model's
+  error is at most 0.90 of the last value's (`CHECK_MAX_ERROR`) and lower in at
+  least 4 of the 5 (`CHECK_MIN_WINS`).
+
+Otherwise the forecast is the last value. The margin is there because answers
+a day apart overlap, so a model can look better by luck. It is a safety check:
+it keeps a model from making a stream worse, it does not make a model better.
+
+| Adapter | How it is checked |
+|---|---|
+| `XgbAdapter`, `XgbTreesAdapter` | In `fit` (`_check`): each period is forecast by a model trained only on rows answered before it. The verdict (`belowFloor`) is saved with the model |
+| `StarterAdapter` | It is the last value |
+| ETS, TimesFM, any other (`checksItself` is False) | By the engine after each training turn (`StreamModel._checkStable`, `beatsLastValue`): 40 forecasts from the past, each from only the values up to its own (the last 5000 of them). It runs on a copy and outside the stream's lock, so a prediction never waits for it. The verdict (`_passedCheck`) is kept over a restart by a file beside the model (`<Adapter>.passed`) |
+
+Where such an adapter has not passed, the stream's forecast is the default
+model's (`StreamModel.fallback`, `_forecaster`): an `XgbAdapter` trained in the
+same turn and saved as the stream's `XgbAdapter.joblib`. It gives the last value
+unless it passed its own check. So no choice is worse than "Automatic" by more
+than luck.
+
+**What a user can choose** (the page "Prediction engine", `engine.preferred_adapter`):
+"Automatic" (`auto`, the default model above), "XGBoost" (`XgbTreesAdapter`: the
+XGBoost model beside the default one, the lower error of those that pass), ETS
+and TimesFM. `StreamModel.forecastsWith` tells the page which adapter's model
+gives a stream's forecasts, or that they are the last value.
+
+**The other adapters.** `StarterAdapter` gives the last value at any horizon.
+ETS and TimesFM count steps (the horizon over the median time between values),
+so they are inexact on a stream with gaps. ETS still scores its hyperparameters
+one step ahead. TimesFM does not train: it is in the training queue only for
+its check. A copy of the TimesFM adapter shares the one loaded model.
+
+**History.** One of central's streams with under 200 values
+(`StartupDag.BACKFILL_BELOW`) gets up to 1000 from central's
+`/api/v1/observations/history` when its relay model is made: only those older
+than the neuron's own, as central's row of an hour and the published value can be
+seconds apart. A relay model joins the training queue as it is made.
 
 ### B.10 Predictions — storage and submission
 
@@ -318,8 +365,8 @@ all streams are processed:
 |---|---|
 | `stream_uuid` | `StreamModel.streamUuid` |
 | `stream_name` | Pulled from `subscriptionStream.streamId.stream` |
-| `value` | **Second** (autoregressed) forecast as a string |
-| `observed_at` | The triggering **observation's** timestamp — not the prediction's t+2 timestamp |
+| `value` | The forecast at the model's horizon (B.9) as a string |
+| `observed_at` | When the prediction was made |
 | `hash` | The triggering observation's hash |
 
 Response:

@@ -25,7 +25,7 @@ import joblib
 import numpy as np
 import pandas as pd
 from satoriengine.veda.adapters._rng import make_rng
-from satoriengine.veda.adapters.interface import ModelAdapter, TrainingResult
+from satoriengine.veda.adapters.interface import ModelAdapter, TrainingResult, stepsAhead
 from satorilib.logging import info, debug
 
 
@@ -148,10 +148,11 @@ class ETSAdapter(ModelAdapter):
         }
 
     @staticmethod
-    def _forecastFromCache(cache: dict) -> float:
-        """One-step forecast from cached (level, trend, phi)."""
+    def _forecastFromCache(cache: dict, steps: int = 1) -> float:
+        """Forecast `steps` ahead from cached (level, trend, phi)."""
         if cache['trend_kind'] == 'add':
-            return cache['level'] + cache['phi'] * cache['trend']
+            damping = sum(cache['phi'] ** i for i in range(1, steps + 1))
+            return cache['level'] + damping * cache['trend']
         return cache['level']
 
     def load(self, modelPath: str = None, **kwargs) -> Union[None, "ModelAdapter"]:
@@ -192,8 +193,7 @@ class ETSAdapter(ModelAdapter):
         self._lastSeries = series
         self.modelError = self._rollingMaeCached(series, params=self._fitParams)
         # Pre-fit on the full series so producePrediction's first predict()
-        # is essentially free, and its autoregression second call only does
-        # a refit=False append.
+        # is essentially free.
         if series is not None and len(series) >= 5 and np.nanstd(series) >= 1e-12:
             _, result = self._fitFresh(series, self._fitParams)
             if result is not None:
@@ -243,19 +243,19 @@ class ETSAdapter(ModelAdapter):
                 f'\npilot  score: {thisScore}')
         return isImproved
 
-    def predict(self, data: pd.DataFrame, **kwargs) -> Union[pd.DataFrame, None]:
+    def predict(self, data: pd.DataFrame, horizonSeconds: Union[int, None] = None, **kwargs) -> Union[pd.DataFrame, None]:
         series = self._extractSeries(data)
         if series is None or len(series) == 0:
             return None
-        pred = self._forecastCached(series)
+        pred = self._forecastCached(series, stepsAhead(data, horizonSeconds))
         return self._wrapPrediction(data, pred)
 
     # ------------------------------------------------------------------
     # Cached forecasting
     # ------------------------------------------------------------------
 
-    def _forecastCached(self, series: np.ndarray) -> float:
-        """One-step forecast, extending the cached state when possible.
+    def _forecastCached(self, series: np.ndarray, steps: int = 1) -> float:
+        """Forecast `steps` ahead, extending the cached state when possible.
 
         Fast path: if structural params match and the new series extends the
         cached series by at most _MAX_APPEND_BEFORE_REFIT rows, walk the new
@@ -276,17 +276,17 @@ class ETSAdapter(ModelAdapter):
         ):
             cached_len = self._cache['series_len']
             if len(series) == cached_len:
-                pred = self._forecastFromCache(self._cache)
+                pred = self._forecastFromCache(self._cache, steps)
             else:
                 new_obs = np.asarray(series[cached_len:], dtype=float)
                 self._cache = self._extendState(self._cache, new_obs)
-                pred = self._forecastFromCache(self._cache)
+                pred = self._forecastFromCache(self._cache, steps)
             if np.isfinite(pred):
                 return float(pred)
 
         # Cold fit (warm-started if structural params still match).
         start_params = self._warmStartParams()
-        pred, result = self._fitFresh(series, self._fitParams, start_params=start_params)
+        pred, result = self._fitFresh(series, self._fitParams, start_params=start_params, steps=steps)
         if result is not None:
             cache = self._cacheFromResult(result, len(series))
             if cache is not None:
@@ -333,6 +333,7 @@ class ETSAdapter(ModelAdapter):
         series: np.ndarray,
         params: dict,
         start_params: Union[np.ndarray, None] = None,
+        steps: int = 1,
     ):
         """Cold fit on the full series; returns (forecast_value, Results) or
         (fallback_value, None) on failure. `start_params` is best-effort -
@@ -357,7 +358,7 @@ class ETSAdapter(ModelAdapter):
                     result = model.fit(start_params=start_params, **fit_kwargs)
                 except (TypeError, ValueError):
                     result = model.fit(**fit_kwargs)
-                pred = float(result.forecast(1)[0])
+                pred = float(result.forecast(steps)[-1])
             if not np.isfinite(pred):
                 return float(series[-1]), None
             return pred, result

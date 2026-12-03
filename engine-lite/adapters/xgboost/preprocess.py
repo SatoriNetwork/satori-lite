@@ -3,9 +3,14 @@ from datetime import timedelta, datetime
 import numpy as np
 
 class XgbProcessedData:
-    def __init__(self, dataset: pd.DataFrame, sampling_frequency: str):
+    def __init__(self, dataset: pd.DataFrame, sampling_frequency: str, observed: pd.Series, raw: pd.Series):
         self.dataset = dataset
         self.sampling_frequency = sampling_frequency
+        # For each row of the dataset, when its value was observed. On a row
+        # that fills a gap, that is a neighbour's time.
+        self.observed = observed
+        # The values as observed, by time: nothing rounded, averaged or filled.
+        self.raw = raw
 
 def xgbDataPreprocess(data: pd.DataFrame) -> XgbProcessedData:
 
@@ -114,6 +119,8 @@ def xgbDataPreprocess(data: pd.DataFrame) -> XgbProcessedData:
         # Fallback to default parsing if numeric conversion fails
         raw_dataset["date_time"] = pd.to_datetime(raw_dataset["date_time"], utc=True)
     raw_dataset = raw_dataset.set_index("date_time")
+    raw_dataset["observed"] = raw_dataset.index
+    raw = raw_dataset["value"].sort_index(kind="stable")
     raw_diff_dat = raw_dataset.index.to_series().diff()
     value_counts = raw_diff_dat.value_counts().sort_index()
     num_distinct_values = len(value_counts)
@@ -153,10 +160,12 @@ def xgbDataPreprocess(data: pd.DataFrame) -> XgbProcessedData:
         raise ValueError
     dataset_averaged = dataset.groupby(level=0).agg({
         "value": "mean",
-        "id": "first"})
+        "id": "first",
+        "observed": "last"})
     dataset = dataset_averaged
     dataset = dataset.asfreq(sampling_frequency, method="nearest", fill_value=np.nan)
-    return XgbProcessedData(dataset, sampling_frequency)
+    observed = dataset.pop("observed")
+    return XgbProcessedData(dataset, sampling_frequency, observed, raw)
 
 def _prepareTimeFeatures(df: pd.DataFrame) -> pd.DataFrame:
         """Convert datetime series into numeric features for XGBoost"""

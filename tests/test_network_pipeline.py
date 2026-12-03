@@ -705,6 +705,12 @@ class TestBridgeObservationValues:
         assert StartupDag._numericObservationValue('sunny') is None
         assert StartupDag._numericObservationValue(None) is None
 
+    @pytest.mark.parametrize('value', ['nan', 'NaN', 'inf', '-Infinity', float('nan'), float('inf')])
+    def test_a_value_that_is_not_finite_is_none(self, value):
+        # float() reads these, and one in a model's history made its forecasts nan or inf
+        assert StartupDag._numericObservationValue(value) is None
+        assert StartupDag._numericObservationValue({'raw': value}) is None
+
     def test_bridge_object_uses_raw(self):
         assert StartupDag._numericObservationValue(self._bridge(raw='1')) == 1.0
 

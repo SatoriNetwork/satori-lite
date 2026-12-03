@@ -132,14 +132,14 @@
                         </span>
                     </div>
                     <div class="tf-readout">
-                        <span class="tf-readout-value" id="trainingDelayLabel">10 minutes</span>
+                        <span class="tf-readout-value" id="trainingDelayLabel">Continuous</span>
                         <span class="tf-readout-cap">between runs</span>
                     </div>
                     <div class="tf-track-wrap">
                         <input type="range" class="tf-range"
                                id="trainingDelaySlider"
-                               min="0" max="100" step="1" value="50"
-                               style="--tf-fill: 50%;"
+                               min="0" max="100" step="1" value="100"
+                               style="--tf-fill: 100%;"
                                oninput="this.style.setProperty('--tf-fill', this.value + '%'); updateTrainingDelayLabel(this.value)"
                                onchange="setTrainingDelay(this.value)">
                         <div class="tf-ticks" aria-hidden="true">
@@ -192,14 +192,14 @@
                             </span>
                         </div>
                         <div class="tf-readout">
-                            <span class="tf-readout-value" id="mobileTrainingDelayLabel">10 minutes</span>
+                            <span class="tf-readout-value" id="mobileTrainingDelayLabel">Continuous</span>
                             <span class="tf-readout-cap">between runs</span>
                         </div>
                         <div class="tf-track-wrap">
                             <input type="range" class="tf-range"
                                    id="mobileTrainingDelaySlider"
-                                   min="0" max="100" step="1" value="50"
-                                   style="--tf-fill: 50%;"
+                                   min="0" max="100" step="1" value="100"
+                                   style="--tf-fill: 100%;"
                                    oninput="this.style.setProperty('--tf-fill', this.value + '%'); updateTrainingDelayLabel(this.value)"
                                    onchange="setTrainingDelay(this.value)">
                             <div class="tf-ticks" aria-hidden="true">

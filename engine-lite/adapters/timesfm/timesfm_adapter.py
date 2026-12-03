@@ -1,11 +1,12 @@
 from typing import Union
+import copy
 import os
 import numpy as np
 import pandas as pd
 from threading import Lock
 import torch
 import timesfm
-from satoriengine.veda.adapters.interface import ModelAdapter, TrainingResult
+from satoriengine.veda.adapters.interface import ModelAdapter, TrainingResult, stepsAhead
 
 
 # Minimum history (per stream) before TimesFM is eligible. Below this the engine
@@ -13,6 +14,9 @@ from satoriengine.veda.adapters.interface import ModelAdapter, TrainingResult
 # long-context foundation model; on short series it does not beat naive, so we
 # gate it well above the universal MIN_OBSERVATIONS_FOR_TRAINED_MODEL floor.
 TIMESFM_MIN_POINTS = 350
+
+# The most steps ahead the model is compiled to forecast.
+TIMESFM_MAX_HORIZON = 128
 
 
 class TimesFmAdapter(ModelAdapter):
@@ -72,9 +76,9 @@ class TimesFmAdapter(ModelAdapter):
                     'google/timesfm-2.5-200m-pytorch')
                 model.compile(timesfm.ForecastConfig(
                     max_context=512,
-                    max_horizon=128,
+                    max_horizon=TIMESFM_MAX_HORIZON,
                     per_core_batch_size=1,   # low single-stream latency
-                    normalize_inputs=True,   # internal RevIN, no manual scaling
+                    normalize_inputs=True,   # predict() scales too (it skips a near flat series)
                     use_continuous_quantile_head=True,
                     fix_quantile_crossing=True))
                 cls._shared_model = model
@@ -82,6 +86,11 @@ class TimesFmAdapter(ModelAdapter):
                 print(f"TimesFM model initialization error: {e}")
                 cls._shared_model = None
         return cls._shared_model
+
+    def __deepcopy__(self, memo) -> "TimesFmAdapter":
+        """A copy shares the model. The engine copies its adapter for every
+        stream, and a copy of the model is about 1 GB."""
+        return copy.copy(self)
 
     def load(self, modelPath: str, *args, **kwargs) -> Union[None, "ModelAdapter"]:
         """Zero-shot: nothing to load from disk."""
@@ -104,7 +113,8 @@ class TimesFmAdapter(ModelAdapter):
     @staticmethod
     def _extractSeries(data: pd.DataFrame) -> np.ndarray:
         """Numeric univariate series from the engine's [date_time, value, id]
-        frame, NaNs dropped, as float32."""
+        frame, NaNs dropped. float64: predict() scales it before the model's
+        float32, which would lose a small move on a large value."""
         if isinstance(data, pd.DataFrame):
             if 'value' in data.columns:
                 series = pd.to_numeric(data['value'], errors='coerce')
@@ -112,8 +122,8 @@ class TimesFmAdapter(ModelAdapter):
                 series = pd.to_numeric(data.iloc[:, 1], errors='coerce')
             else:
                 series = pd.to_numeric(data.iloc[:, 0], errors='coerce')
-            return series.dropna().to_numpy(dtype=np.float32)
-        return np.asarray(data, dtype=np.float32).reshape(-1)
+            return series.dropna().to_numpy(dtype=np.float64)
+        return np.asarray(data, dtype=np.float64).reshape(-1)
 
     @staticmethod
     def _wrapPrediction(data: pd.DataFrame, pred: float) -> pd.DataFrame:
@@ -131,13 +141,26 @@ class TimesFmAdapter(ModelAdapter):
             next_ts = pd.Timestamp.now() + pd.Timedelta(hours=1)
         return pd.DataFrame({'date_time': [next_ts], 'pred': [float(pred)]})
 
-    def predict(self, data: pd.DataFrame, **kwargs) -> Union[None, pd.DataFrame]:
+    def predict(self, data: pd.DataFrame, horizonSeconds: Union[int, None] = None, **kwargs) -> Union[None, pd.DataFrame]:
         series = self._extractSeries(data)
         if self.model is None or len(series) == 0:
             # graceful fallback: last value (or 0 if empty)
             last = float(series[-1]) if len(series) else 0.0
             return self._wrapPrediction(data, last)
-        context = series[-self.contextLen:]
+        steps = stepsAhead(data, horizonSeconds)
+        # Past the model's horizon, every stride-th value, the last one kept.
+        stride = -(-steps // TIMESFM_MAX_HORIZON)
+        steps = round(steps / stride)
+        context = series[::-stride][::-1][-self.contextLen:]
+        # The model gets the series from its last value, in units of its
+        # usual step: TimesFM does not scale a series that varies by less than
+        # 0.000001, and that would be any stream of very small values. Moving
+        # or rescaling a stream then does the same to its forecast.
+        last = float(context[-1])
+        step = float(np.mean(np.abs(np.diff(context)))) if len(context) > 1 else 0.0
+        if not step > 0:
+            return self._wrapPrediction(data, last)     # flat: nothing to forecast
         with TimesFmAdapter._inference_lock:
-            point, _ = self.model.forecast(horizon=1, inputs=[context])
-        return self._wrapPrediction(data, float(point[0, 0]))
+            point, _ = self.model.forecast(
+                horizon=steps, inputs=[((context - last) / step).astype(np.float32)])
+        return self._wrapPrediction(data, last + float(point[0, steps - 1]) * step)

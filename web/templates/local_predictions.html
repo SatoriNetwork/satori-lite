@@ -565,7 +565,7 @@
     }
     .mode-grid {
         display: grid;
-        grid-template-columns: repeat(3, 1fr);
+        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
         gap: 0.85rem;
         align-items: stretch;
     }
@@ -787,42 +787,58 @@
                 <div class="card-body">
                     <label class="eng-label">Forecasting model</label>
                     <div class="mode-grid">
-                        <div class="mode-card" id="adapterCardEts" onclick="if(event.target.tagName!=='INPUT') document.getElementById('adapterEts').click()">
+                        <div class="mode-card" id="adapterCardAuto" onclick="if(event.target.tagName!=='INPUT') document.getElementById('adapterAuto').click()">
                             <div class="mode-head">
                                 <div>
-                                    <div class="mode-title">ETS</div>
-                                    <div class="mode-subtitle">Start predicting right away</div>
+                                    <div class="mode-title">Automatic <span style="font-size:0.7rem;font-weight:600;color:#5a5aff;background:rgba(90,90,255,0.12);border-radius:999px;padding:0.1rem 0.5rem;vertical-align:middle;">Recommended</span></div>
+                                    <div class="mode-subtitle">The safe default</div>
                                 </div>
                                 <span class="mode-radio"></span>
-                                <input class="form-check-input" type="radio" name="adapterChoice" id="adapterEts" value="ets">
+                                <input class="form-check-input" type="radio" name="adapterChoice" id="adapterAuto" value="auto">
                             </div>
                             <ul>
-                                <li>Accurate from the very first prediction</li>
-                                <li>No warmup time needed</li>
-                                <li>Great for streams with steady, predictable patterns</li>
-                                <li>Works well even with very little historical data</li>
+                                <li>Sends each stream's last value, which is very hard to beat on prices</li>
+                                <li>Learns a stream's daily pattern and uses it only where it has beaten the last value on that stream's own history</li>
+                                <li>Light on CPU and memory</li>
                             </ul>
                             <div style="margin-top:0.6rem;padding-top:0.6rem;border-top:1px solid var(--border-color);font-size:0.74rem;color:var(--text-muted);">
-                                <strong style="color:var(--text-secondary);">Keep in mind:</strong> Less effective on streams with sudden shifts or complex irregular behaviour.
+                                <strong style="color:var(--text-secondary);">Keep in mind:</strong> A stream needs about 400 values with known outcomes before a model can be used on it. Until then it sends the last value.
                             </div>
                         </div>
                         <div class="mode-card" id="adapterCardXgb" onclick="if(event.target.tagName!=='INPUT') document.getElementById('adapterXgb').click()">
                             <div class="mode-head">
                                 <div>
-                                    <div class="mode-title">XGBoost <span style="font-size:0.7rem;font-weight:600;color:#5a5aff;background:rgba(90,90,255,0.12);border-radius:999px;padding:0.1rem 0.5rem;vertical-align:middle;">Recommended</span></div>
-                                    <div class="mode-subtitle">Gets smarter the longer it runs</div>
+                                    <div class="mode-title">XGBoost</div>
+                                    <div class="mode-subtitle">Adds a tree model to the default</div>
                                 </div>
                                 <span class="mode-radio"></span>
                                 <input class="form-check-input" type="radio" name="adapterChoice" id="adapterXgb" value="xgboost">
                             </div>
                             <ul>
-                                <li>Learns your streams over time</li>
-                                <li>Accuracy improves with every prediction</li>
-                                <li>Handles complex and irregular patterns well</li>
-                                <li>Stronger when you have lots of historical data</li>
+                                <li>Trains an XGBoost model beside the daily pattern model</li>
+                                <li>A stream uses whichever has beaten the last value on its own history, or the last value if neither has</li>
+                                <li>In tests it was no more accurate than Automatic</li>
                             </ul>
                             <div style="margin-top:0.6rem;padding-top:0.6rem;border-top:1px solid var(--border-color);font-size:0.74rem;color:var(--text-muted);">
-                                <strong style="color:var(--text-secondary);">Keep in mind:</strong> Needs time to learn. Early predictions may be less accurate until enough data builds up.
+                                <strong style="color:var(--text-secondary);">Keep in mind:</strong> Uses more CPU while it trains.
+                            </div>
+                        </div>
+                        <div class="mode-card" id="adapterCardEts" onclick="if(event.target.tagName!=='INPUT') document.getElementById('adapterEts').click()">
+                            <div class="mode-head">
+                                <div>
+                                    <div class="mode-title">ETS</div>
+                                    <div class="mode-subtitle">Exponential smoothing</div>
+                                </div>
+                                <span class="mode-radio"></span>
+                                <input class="form-check-input" type="radio" name="adapterChoice" id="adapterEts" value="ets">
+                            </div>
+                            <ul>
+                                <li>Follows the recent level and trend of a stream</li>
+                                <li>Used on a stream only where it has beaten the last value on that stream's own history</li>
+                                <li>Everywhere else the stream runs as Automatic</li>
+                            </ul>
+                            <div style="margin-top:0.6rem;padding-top:0.6rem;border-top:1px solid var(--border-color);font-size:0.74rem;color:var(--text-muted);">
+                                <strong style="color:var(--text-secondary);">Keep in mind:</strong> In tests on prices and hourly temperature it almost never beat the last value a day ahead, so expect nearly every stream to run as Automatic.
                             </div>
                         </div>
                         <!-- Shown only when the TimesFM dependency is installed (see loadAdapter). -->
@@ -836,12 +852,12 @@
                                 <input class="form-check-input" type="radio" name="adapterChoice" id="adapterTimesfm" value="timesfm">
                             </div>
                             <ul>
-                                <li>Forecasts immediately from a large pretrained model</li>
-                                <li>No per-stream training or warmup</li>
-                                <li>Strongest on streams with long, sub-daily history</li>
+                                <li>Forecasts from a large pretrained model</li>
+                                <li>Used on a stream only where it has beaten the last value on that stream's own history. Everywhere else the stream runs as Automatic</li>
+                                <li>In tests it helped a little on some small coin streams and made no difference on large coins or hourly temperature</li>
                             </ul>
                             <div style="margin-top:0.6rem;padding-top:0.6rem;border-top:1px solid var(--border-color);font-size:0.74rem;color:var(--text-muted);">
-                                <strong style="color:var(--text-secondary);">Requirements:</strong> Needs at least 350 data points per stream and about 2 GB of RAM. Streams below that (or nodes with less RAM) automatically use XGBoost until they qualify, so you can select it safely now.
+                                <strong style="color:var(--text-secondary);">Requirements:</strong> Needs about 2 GB of free RAM and about 400 values with known outcomes per stream. Streams below that (or nodes with less RAM) use Automatic until they qualify, so you can select it safely now.
                             </div>
                         </div>
                     </div>
@@ -1228,7 +1244,14 @@ function updateStreamMeta(stream) {
         const note = (chosen === 'timesfm' && stream.active_adapter !== 'TimesFmAdapter')
             ? ' <span class="text-muted">(until 350 points / 2 GB RAM)</span>'
             : '';
-        engineLine = `<span>Engine <span class="mono">${running}</span>${note}</span>`;
+        // A model is used only where it has beaten the last value on the stream.
+        let sends = '';
+        if (stream.forecasts_with === '') {
+            sends = ' <span class="text-muted">(sending the last value: no model has beaten it on this stream yet)</span>';
+        } else if (stream.forecasts_with && stream.forecasts_with !== stream.active_adapter) {
+            sends = ` <span class="text-muted">(forecasting with ${ADAPTER_CLASS_LABELS[stream.forecasts_with] || stream.forecasts_with}: ${running} has not beaten the last value on this stream)</span>`;
+        }
+        engineLine = `<span>Engine <span class="mono">${running}</span>${note}${sends}</span>`;
     }
     meta.innerHTML = `
         <span><strong>${display}</strong></span>
@@ -1657,12 +1680,12 @@ async function loadPerformance() {
 }
 
 // ── Prediction engine adapter ────────────────────────────
-const ADAPTER_CARDS = {ets: 'adapterCardEts', xgboost: 'adapterCardXgb', timesfm: 'adapterCardTimesfm'};
-const ADAPTER_RADIOS = {ets: 'adapterEts', xgboost: 'adapterXgb', timesfm: 'adapterTimesfm'};
-const ADAPTER_LABELS = {ets: 'ETS', xgboost: 'XGBoost', timesfm: 'TimesFM'};
+const ADAPTER_CARDS = {auto: 'adapterCardAuto', ets: 'adapterCardEts', xgboost: 'adapterCardXgb', timesfm: 'adapterCardTimesfm'};
+const ADAPTER_RADIOS = {auto: 'adapterAuto', ets: 'adapterEts', xgboost: 'adapterXgb', timesfm: 'adapterTimesfm'};
+const ADAPTER_LABELS = {auto: 'Automatic', ets: 'ETS', xgboost: 'XGBoost', timesfm: 'TimesFM'};
 // Maps the engine's adapter class name (active_adapter from /api/engine/streams)
 // to a friendly label, so the per-stream meta can show what is really running.
-const ADAPTER_CLASS_LABELS = {ETSAdapter: 'ETS', XgbAdapter: 'XGBoost', TimesFmAdapter: 'TimesFM', StarterAdapter: 'Starter'};
+const ADAPTER_CLASS_LABELS = {ETSAdapter: 'ETS', XgbAdapter: 'Automatic', XgbTreesAdapter: 'XGBoost', TimesFmAdapter: 'TimesFM', StarterAdapter: 'Starter'};
 
 function syncAdapterCardActive() {
     const selected = document.querySelector('input[name="adapterChoice"]:checked');
@@ -1673,8 +1696,7 @@ function syncAdapterCardActive() {
 }
 
 function selectAdapter(value) {
-    const resolved = value === 'auto' ? 'xgboost' : value;
-    const radio = document.getElementById(ADAPTER_RADIOS[resolved]);
+    const radio = document.getElementById(ADAPTER_RADIOS[value] || ADAPTER_RADIOS.auto);
     if (radio) radio.checked = true;
     syncAdapterCardActive();
 }
@@ -1690,9 +1712,8 @@ async function loadAdapter() {
             if (tfmCard) tfmCard.style.display = '';
         }
         const current = data.adapter || 'auto';
-        const resolved = current === 'auto' ? 'xgboost' : current;
-        selectAdapter(resolved);
-        chip.textContent = `Active: ${ADAPTER_LABELS[resolved] || resolved}`;
+        selectAdapter(current);
+        chip.textContent = `Active: ${ADAPTER_LABELS[current] || current}`;
         chip.className = 'mode-chip status-public';
     } catch (err) {
         chip.textContent = 'Unavailable';
@@ -1759,7 +1780,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
 
     loadAdapter();
-    ['adapterEts', 'adapterXgb', 'adapterTimesfm'].forEach((id) => {
+    Object.values(ADAPTER_RADIOS).forEach((id) => {
         const radio = document.getElementById(id);
         if (radio) radio.addEventListener('change', syncAdapterCardActive);
     });

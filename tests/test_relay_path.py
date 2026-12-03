@@ -76,6 +76,12 @@ def make_fake(rows):
     fake._safeEpoch = StartupDag._safeEpoch
     fake._numericObservationValue = StartupDag._numericObservationValue
     fake._backfillRelayHistory = lambda *a, **k: StartupDag._backfillRelayHistory(fake, *a, **k)
+    fake._networkPlan = {'publisher': 'central-pub'}
+    fake._networkIsCentrals = lambda p: StartupDag._networkIsCentrals(fake, p)
+    fake._networkHorizon = lambda p: StartupDag._networkHorizon(fake, p)
+    fake.BACKFILL_BELOW = StartupDag.BACKFILL_BELOW
+    fake._centralStreamUuids = {}
+    fake._backfillCentralHistory = lambda *a: StartupDag._backfillCentralHistory(fake, *a)
     fake._createRelayModel = lambda *a, **k: StartupDag._createRelayModel(fake, *a, **k)
     return fake, engine
 
@@ -159,3 +165,106 @@ def test_collect_skips_relay_models():
     assert queued == ['c'], f"only central should be queued, got {queued}"
     assert relay._pending_prediction is not None  # relay left untouched
 
+
+def test_centrals_streams_aim_at_its_horizon_and_others_at_the_next_value():
+    fake, engine = make_fake([])
+    obs = types.SimpleNamespace(timestamp=BASE, value=1.0, seq_num=1)
+    StartupDag._relayPredict(fake, 'btc', 'central-pub', obs, 1.0)
+    StartupDag._relayPredict(fake, 'btc', 'provider', obs, 1.0)
+    assert [m.horizonSeconds for m in engine.streamModels.values()] == [24 * 3600, None]
+    # Central's key not known yet: no provider is central's.
+    fake._networkPlan = {}
+    assert fake._networkHorizon(None) is None
+    # It came after the model was made.
+    fake._networkPlan = {'publisher': 'provider'}
+    StartupDag._relayPredict(fake, 'btc', 'provider', obs, 1.0)
+    assert [m.horizonSeconds for m in engine.streamModels.values()] == [24 * 3600] * 2
+
+
+def test_a_relay_model_that_starts_with_history_is_trained(monkeypatch):
+    queued = []
+    monkeypatch.setattr(
+        'satoriengine.veda.training.queue_manager.get_training_manager',
+        lambda: types.SimpleNamespace(queue_training=queued.append))
+    rows = [envelope_row(seq=i, ts=BASE + i * 3600, val=100.0 + i)
+            for i in range(100)][::-1]
+    fake, engine = make_fake(rows)
+    obs = types.SimpleNamespace(timestamp=BASE + 100 * 3600, value=200.0, seq_num=100)
+    StartupDag._relayPredict(fake, 'btc', 'central-pub', obs, 200.0)
+    assert queued == list(engine.streamModels.values())
+
+
+class FakeCentral:
+    """Central's batch (every stream's latest value) and its history of one."""
+
+    def __init__(self, hours, seconds=31.5):
+        self.batches, self.asked = 0, []
+        self.rows = [{'id': h, 'stream_uuid': 'central-btc', 'observed_at': str(BASE + h * 3600 + seconds),
+                      'value': str(10.0 + h), 'ts': '2024-01-01T00:00:00'} for h in hours]
+
+    def getObservationsBatch(self, storage=None, limit=100):
+        self.batches += 1
+        return [{'stream': {'name': 'btc', 'uuid': 'central-btc'}}, {'stream': None}]
+
+    def getObservationsHistory(self, streamUuid, limit=1000):
+        self.asked.append(streamUuid)
+        return self.rows
+
+
+def _values(engine):
+    (uuid,) = engine.streamModels
+    return [v for _, v, _ in sorted(engine.storage.rows[uuid])]
+
+
+def test_one_of_centrals_streams_starts_with_centrals_history():
+    fake, engine = make_fake([])
+    fake.server = FakeCentral(range(100))
+    obs = types.SimpleNamespace(timestamp=BASE + 100 * 3600 + 1, value=110.0, seq_num=1)
+    assert StartupDag._relayPredict(fake, 'btc', 'central-pub', obs, 110.0) == '110.0'
+    assert _values(engine) == [10.0 + h for h in range(101)]
+    (model,) = engine.streamModels.values()
+    assert list(model.data['value']) == _values(engine)
+    StartupDag._relayPredict(fake, 'btc', 'central-pub', obs, 110.0)
+    assert fake.server.asked == ['central-btc']         # once, as the model is made
+
+
+def test_centrals_history_stops_where_the_neurons_own_values_begin():
+    # Hours 90 to 99 came over the relays, stamped a second past the hour; central's
+    # rows of them are stamped half a minute past it.
+    rows = [envelope_row(seq=h, ts=BASE + h * 3600 + 1, val=500.0 + h) for h in range(90, 100)][::-1]
+    fake, engine = make_fake(rows)
+    fake.server = FakeCentral(range(100))
+    obs = types.SimpleNamespace(timestamp=BASE + 100 * 3600 + 1, value=600.0, seq_num=100)
+    StartupDag._relayPredict(fake, 'btc', 'central-pub', obs, 600.0)
+    assert _values(engine) == [10.0 + h for h in range(90)] + [500.0 + h for h in range(90, 101)]
+
+
+def test_only_centrals_streams_with_little_history_ask_central():
+    obs = types.SimpleNamespace(timestamp=BASE + 300 * 3600, value=1.0, seq_num=300)
+    fake, engine = make_fake([])
+    fake.server = FakeCentral(range(5))
+    StartupDag._relayPredict(fake, 'btc', 'provider', obs, 1.0)         # another provider's
+    StartupDag._relayPredict(fake, 'unlisted', 'central-pub', obs, 1.0)  # central does not list it
+    assert fake.server.asked == []
+    rows = [envelope_row(seq=h, ts=BASE + h * 3600, val=1.0) for h in range(200)][::-1]
+    fake, engine = make_fake(rows)
+    fake.server = FakeCentral(range(5))
+    StartupDag._relayPredict(fake, 'btc', 'central-pub', obs, 1.0)      # 200 of its own
+    assert fake.server.batches == 0
+
+
+def test_a_model_without_centrals_history_still_predicts():
+    class Down:
+        def getObservationsBatch(self, storage=None, limit=100):
+            raise ConnectionError('central is down')
+
+    class Empty(FakeCentral):
+        def getObservationsHistory(self, streamUuid, limit=1000):
+            return []
+
+    for server in (Down(), Empty([])):
+        fake, engine = make_fake([])
+        fake.server = server
+        obs = types.SimpleNamespace(timestamp=BASE, value=7.0, seq_num=1)
+        assert StartupDag._relayPredict(fake, 'btc', 'central-pub', obs, 7.0) == '7.0'
+        assert _values(engine) == [7.0]

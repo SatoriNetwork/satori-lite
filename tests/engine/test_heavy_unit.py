@@ -13,8 +13,10 @@ import pandas as pd
 
 from satoriengine.veda.engine import StreamModel
 from satoriengine.veda.adapters.starter.starter_model import StarterAdapter
-from satoriengine.veda.adapters.xgboost.xgb import XgbAdapter
-from satoriengine.veda.adapters.interface import ModelAdapter, TrainingResult
+from satoriengine.veda.adapters.xgboost import xgb as xgb_module
+from satoriengine.veda.adapters.xgboost.xgb import XgbAdapter, XgbTreesAdapter
+from satoriengine.veda.adapters.ets.ets_model import ETSAdapter
+from satoriengine.veda.adapters.interface import ModelAdapter, TrainingResult, stepsAhead, beatsLastValue
 
 
 # ---------------------------------------------------------------------------
@@ -99,57 +101,13 @@ class TestStarterPrediction:
         result = adapter.predict(data=df)
         assert result['pred'].iloc[0] == pytest.approx(99.5)
 
-    def test_two_rows_mean_of_last_two(self):
-        df = _make_df([10.0, 20.0])
-        adapter = StarterAdapter()
-        result = adapter.predict(data=df)
-        assert result['pred'].iloc[0] == pytest.approx(15.0)
-
-    @pytest.mark.parametrize('values,k,mean', [
-        ([10.0, 20.0, 30.0], 2, 25.0),
-        ([10.0, 20.0, 30.0], 3, 20.0),
-        ([10.0, 20.0, 30.0, 40.0], 2, 35.0),
-        ([10.0, 20.0, 30.0, 40.0], 4, 25.0)])
-    def test_three_or_four_rows_mean_of_a_drawn_tail(self, values, k, mean):
-        # the mean of the last k rows, k drawn per call from 2 to all of them
-        n = len(values)
-
-        class Draw:
-            def integers(self, low, high):
-                assert (low, high) == (2, n + 1)
-                return k
-
-        with mock.patch(
-                'satoriengine.veda.adapters.starter.starter_model.make_rng',
-                return_value=Draw()):
-            result = StarterAdapter().predict(data=_make_df(values))
-        assert result['pred'].iloc[0] == pytest.approx(mean)
-
-    def test_five_rows_uses_linear_regression(self):
-        # Perfect line: [0, 1, 2, 3, 4] → predicts 5
-        df = _make_df([0.0, 1.0, 2.0, 3.0, 4.0])
-        adapter = StarterAdapter()
-        result = adapter.predict(data=df)
-        assert result['pred'].iloc[0] == pytest.approx(5.0, abs=0.1)
-
-    def test_ten_rows_linear_regression(self):
-        df = _make_df(list(range(10)))
-        adapter = StarterAdapter()
-        result = adapter.predict(data=df)
-        assert result['pred'].iloc[0] == pytest.approx(10.0, abs=0.1)
-
-    def test_negative_trend(self):
-        # [50, 40, 30, 20, 10] → should predict ~0
-        df = _make_df([50.0, 40.0, 30.0, 20.0, 10.0])
-        adapter = StarterAdapter()
-        result = adapter.predict(data=df)
-        assert result['pred'].iloc[0] == pytest.approx(0.0, abs=0.5)
-
-    def test_constant_values(self):
-        df = _make_df([7.0] * 8)
-        adapter = StarterAdapter()
-        result = adapter.predict(data=df)
-        assert result['pred'].iloc[0] == pytest.approx(7.0, abs=0.01)
+    @pytest.mark.parametrize('values', [
+        [10.0, 20.0], [10.0, 20.0, 30.0, 40.0], [0.0, 1.0, 2.0, 3.0, 4.0], [50.0, 40.0, 30.0, 20.0, -10.0],
+        [7.0] * 8, list(np.arange(300.0))])
+    @pytest.mark.parametrize('horizon', [None, 24 * 3600])
+    def test_the_last_value_at_any_horizon(self, values, horizon):
+        result = StarterAdapter().predict(data=_make_df(values), horizonSeconds=horizon)
+        assert result['pred'].iloc[0] == values[-1]
 
 
 class TestStarterFitAndCompare:
@@ -194,60 +152,18 @@ class TestXgbCondition:
         assert XgbAdapter.condition(data=list(range(n)), availableRamGigs=2.0, cpu=4) == 1.0
 
 
-class TestXgbHyperparameters:
-    def test_prep_params_within_bounds(self):
-        params = XgbAdapter._prepParams()
-        bounds = XgbAdapter.paramBounds()
-        for key, (lo, hi) in bounds.items():
-            assert lo <= params[key] <= hi, f"{key}={params[key]} not in [{lo},{hi}]"
-
-    def test_mutate_params_within_bounds(self):
-        rng = np.random.default_rng(42)
-        initial = XgbAdapter._prepParams(rng)
-        for _ in range(10):  # mutate 10 times, always in bounds
-            mutated = XgbAdapter._mutateParams(prevParams=initial, rng=rng)
-            bounds = XgbAdapter.paramBounds()
-            for key, (lo, hi) in bounds.items():
-                assert lo <= mutated[key] <= hi, f"{key}={mutated[key]} not in [{lo},{hi}]"
-            initial = mutated
-
-    def test_mutate_preserves_random_state(self):
-        rng = np.random.default_rng(42)
-        initial = XgbAdapter._prepParams(rng)
-        mutated = XgbAdapter._mutateParams(prevParams=initial, rng=rng)
-        assert mutated['random_state'] == initial['random_state']
-
-    def test_mutate_preserves_eval_metric(self):
-        rng = np.random.default_rng(42)
-        initial = XgbAdapter._prepParams(rng)
-        mutated = XgbAdapter._mutateParams(prevParams=initial, rng=rng)
-        assert mutated['eval_metric'] == 'mae'
-
-    def test_integer_params_are_int(self):
-        rng = np.random.default_rng(42)
-        params = XgbAdapter._prepParams(rng)
-        mutated = XgbAdapter._mutateParams(prevParams=params, rng=rng)
-        for key in ['n_estimators', 'max_depth', 'min_child_weight']:
-            assert isinstance(mutated[key], int), f"{key} should be int, got {type(mutated[key])}"
-
-    def test_mutate_from_none_generates_fresh(self):
-        mutated = XgbAdapter._mutateParams(prevParams=None)
-        assert 'n_estimators' in mutated
-        assert 'learning_rate' in mutated
-
-
 class TestXgbFitAndPredict:
     """Test XgbAdapter with real training on synthetic data."""
 
     def test_fit_linear_trend(self):
-        data = _linear_data(50, slope=2.0, intercept=10.0)
+        data = _linear_data(500, slope=2.0, intercept=10.0)
         adapter = XgbAdapter()
         result = adapter.fit(data=data)
         assert result.status == 1
         assert adapter.model is not None
 
     def test_predict_after_fit(self):
-        data = _linear_data(50, slope=2.0, intercept=10.0)
+        data = _linear_data(500, slope=2.0, intercept=10.0)
         adapter = XgbAdapter()
         adapter.fit(data=data)
         prediction = adapter.predict(data=data)
@@ -255,14 +171,14 @@ class TestXgbFitAndPredict:
         assert 'pred' in prediction.columns
         assert len(prediction) == 1
 
-    def test_predict_without_fit_returns_none(self):
+    def test_predict_without_a_model_is_the_last_value(self):
         adapter = XgbAdapter()
-        data = _linear_data(50)
-        result = adapter.predict(data=data)
-        assert result is None
+        data = _linear_data(500)
+        assert adapter.predict(data=data)['pred'].iloc[0] == data['value'].iloc[-1]
+        assert adapter.predict(data=data.iloc[:0]) is None      # nothing to go on
 
     def test_fit_constant_data(self):
-        data = _constant_data(50, value=100.0)
+        data = _constant_data(500, value=100.0)
         adapter = XgbAdapter()
         adapter.fit(data=data)
         prediction = adapter.predict(data=data)
@@ -271,7 +187,7 @@ class TestXgbFitAndPredict:
         assert prediction['pred'].iloc[0] == pytest.approx(100.0, abs=5.0)
 
     def test_fit_sinusoidal_data(self):
-        data = _sinusoidal_data(100, amplitude=10, period=24, offset=50)
+        data = _sinusoidal_data(500, amplitude=10, period=24, offset=50)
         adapter = XgbAdapter()
         adapter.fit(data=data)
         prediction = adapter.predict(data=data)
@@ -280,27 +196,27 @@ class TestXgbFitAndPredict:
         assert 30.0 < prediction['pred'].iloc[0] < 70.0
 
     def test_fit_noisy_linear(self):
-        data = _linear_data(80, slope=1.5, intercept=5.0, noise=2.0)
+        data = _linear_data(500, slope=1.5, intercept=5.0, noise=2.0)
         adapter = XgbAdapter()
         adapter.fit(data=data)
         prediction = adapter.predict(data=data)
         assert prediction is not None
-        # Last value is ~1.5*79+5=123.5, prediction should be in the ballpark
+        # Last value is ~1.5*499+5=753.5, prediction should be in the ballpark
         pred_val = prediction['pred'].iloc[0]
-        assert 80.0 < pred_val < 180.0
+        assert 740.0 < pred_val < 770.0
 
     def test_fit_negative_values(self):
-        data = _linear_data(50, slope=-1.0, intercept=100.0)
+        data = _linear_data(500, slope=-1.0, intercept=100.0)
         adapter = XgbAdapter()
         adapter.fit(data=data)
         prediction = adapter.predict(data=data)
         assert prediction is not None
-        # Trend is downward; last value ~51, prediction should be reasonable
+        # Trend is downward; last value -399, prediction should be reasonable
         pred_val = prediction['pred'].iloc[0]
-        assert pred_val < 100.0
+        assert pred_val < -390.0
 
     def test_fit_very_small_values(self):
-        values = [1e-8 * i for i in range(50)]
+        values = [1e-8 * i for i in range(500)]
         data = _make_df(values)
         adapter = XgbAdapter()
         adapter.fit(data=data)
@@ -308,7 +224,7 @@ class TestXgbFitAndPredict:
         assert prediction is not None
 
     def test_fit_very_large_values(self):
-        values = [1e8 + i * 1e6 for i in range(50)]
+        values = [1e8 + i * 1e6 for i in range(500)]
         data = _make_df(values)
         adapter = XgbAdapter()
         adapter.fit(data=data)
@@ -316,7 +232,7 @@ class TestXgbFitAndPredict:
         assert prediction is not None
 
     def test_fit_with_spike(self):
-        data = _spike_data(50, spike_idx=25, spike_val=1000.0, base=10.0)
+        data = _spike_data(500, spike_idx=250, spike_val=1000.0, base=10.0)
         adapter = XgbAdapter()
         adapter.fit(data=data)
         prediction = adapter.predict(data=data)
@@ -325,80 +241,462 @@ class TestXgbFitAndPredict:
         assert prediction['pred'].iloc[0] < 1100.0
 
 
-class TestXgbScoring:
-    def test_score_untrained_returns_inf(self):
-        adapter = XgbAdapter()
-        assert adapter.score() == np.inf
+DAY = 24 * 3600
 
-    def test_score_after_fit(self):
-        data = _linear_data(50)
+
+def _observed(times, values):
+    """Observations at these times, as the engine holds them."""
+    return pd.DataFrame({
+        'date_time': pd.to_datetime(times, utc=True),
+        'value': [float(v) for v in values],
+        'id': [str(i) for i in range(len(values))]})
+
+
+class TestXgbTarget:
+    """With a horizon the target is what central judges a prediction against: the first value
+    observed at or after the top of the value's clock hour plus the horizon."""
+
+    def _targets(self, data, horizon=DAY):
+        """{when a value was observed: the value its target is}, of the rows trained on."""
+        adapter = XgbAdapter()
+        adapter._manageData(data, horizon)
+        rows = adapter._targetTimes.notna()
+        levels = (adapter.dataset['tomorrow'] + adapter.dataset['value'])[rows]
+        return dict(zip(adapter._rowTimes[rows], levels.round(6)))
+
+    def test_hourly_is_the_value_24_rows_later(self):
+        times = pd.date_range('2026-11-02 00:00:01', periods=60, freq='h', tz='UTC')
+        got = self._targets(_observed(times, range(60)))
+        assert got == {times[i]: i + 24 for i in range(36)}
+
+    def test_hourly_off_the_grid_still_goes_by_the_time_observed(self):
+        # Seconds that vary round the rows to a grid; the first one late in its hour shifts it.
+        times = [pd.Timestamp('2026-11-02', tz='UTC') + pd.Timedelta(hours=i, seconds=(i * 7) % 40)
+                 for i in range(60)]
+        times[0] += pd.Timedelta(minutes=20)
+        got = self._targets(_observed(times, range(60)))
+        assert got == {times[i]: i + 24 for i in range(36)}
+
+    def test_ten_minutes_is_the_first_value_of_the_same_hour_next_day(self):
+        times = pd.date_range('2026-11-02 00:00:01', periods=6 * 40, freq='10min', tz='UTC')
+        got = self._targets(_observed(times, range(len(times))))
+        assert got[times[6 * 14]] == got[times[6 * 14 + 3]] == got[times[6 * 14 + 5]] == 6 * 38
+
+    def test_daily_is_the_next_value(self):
+        times = pd.date_range('2026-11-02 00:00:01', periods=12, freq='D', tz='UTC')
+        assert self._targets(_observed(times, range(12))) == {times[i]: i + 1 for i in range(11)}
+
+    def test_a_weekend_that_repeats_fridays_value_has_no_change(self):
+        times = pd.date_range('2026-11-02 00:00:01', periods=14, freq='D', tz='UTC')    # a Monday
+        values = [1, 2, 3, 4, 5, 5, 5, 6, 7, 8, 9, 9, 9, 10]
+        got = self._targets(_observed(times, values))
+        assert got[times[4]] == got[times[5]] == 5      # Friday and Saturday: no change
+        assert got[times[6]] == 6                       # Sunday: Monday's
+
+    def test_a_weekend_without_values_is_judged_by_mondays(self):
+        days = pd.date_range('2026-11-02 00:00:01', periods=26, freq='D', tz='UTC')
+        times = days[days.dayofweek < 5]
+        got = self._targets(_observed(times, range(len(times))))
+        assert got == {times[i]: i + 1 for i in range(len(times) - 1)}  # Friday: Monday's, no filled row
+
+    def test_without_a_horizon_it_is_the_next_value(self):
+        times = pd.date_range('2026-11-02 00:00:01', periods=30, freq='h', tz='UTC')
+        assert self._targets(_observed(times, range(30)), None) == {times[i]: i + 1 for i in range(29)}
+
+
+class TestXgbHorizon:
+
+    def _data(self, n=500):
+        times = pd.date_range('2026-11-02 00:00:01', periods=n, freq='h', tz='UTC')
+        return _observed(times, [100 + 0.5 * i for i in range(n)])
+
+    def test_each_period_is_forecast_from_answers_known_at_its_start(self):
+        adapter, trained, real = XgbAdapter(), [], XgbAdapter._train
+
+        def train(x, y, seed, kind):
+            trained.append((kind, x.index))
+            return real(x, y, seed, kind)
+        with mock.patch.object(XgbAdapter, '_train', staticmethod(train)), \
+                mock.patch.object(XgbAdapter, 'kinds', BOTH):
+            assert adapter.fit(data=self._data(), horizonSeconds=DAY).status == 1
+        # 476 values have an answer: the newest 238 in 5 periods for each model, then a fit
+        # of the one used on them all.
+        starts = [238, 286, 334, 382, 429]
+        assert [(kind, len(rows)) for kind, rows in trained] == (
+            [('xgboost', start - 23) for start in starts]
+            + [('same time', start - 23) for start in starts] + [(adapter.kind, 476)])
+        for start, (_, rows) in zip(starts + starts, trained):
+            assert adapter._targetTimes[rows].max() <= adapter._rowTimes.iloc[start]
+
+    def test_predicts_the_change_to_the_horizon(self):
+        data = self._data()
+        adapter = XgbAdapter()
+        adapter.fit(data=data, horizonSeconds=DAY)
+        forecast = adapter.predict(data=data, horizonSeconds=DAY)
+        assert adapter.belowFloor is False              # a line: the last value is always 12 behind
+        assert forecast['pred'].iloc[0] == pytest.approx(data['value'].iloc[-1] + 12, abs=1.5)
+        assert forecast['date_time'].iloc[0] == data['date_time'].iloc[-1] + pd.Timedelta(days=1)
+
+    def test_a_model_of_another_horizon_gives_the_last_value(self):
+        data = self._data()
+        adapter = XgbAdapter()
+        adapter.fit(data=data, horizonSeconds=DAY)
+        assert adapter.predict(data=data)['pred'].iloc[0] == data['value'].iloc[-1]
+        adapter.fit(data=data)
+        assert adapter.predict(data=data, horizonSeconds=DAY)['pred'].iloc[0] == data['value'].iloc[-1]
+
+    @pytest.mark.parametrize('version', [None, 2, 3])
+    def test_the_horizon_is_saved_and_an_older_file_refused(self, tmp_path, version):
+        import joblib
+        adapter = XgbAdapter()
+        adapter.fit(data=self._data(), horizonSeconds=DAY)
+        path = str(tmp_path / 'XgbAdapter.joblib')
+        assert adapter.save(path)
+        loaded = XgbAdapter()
+        assert loaded.load(path) is not None and loaded.horizonSeconds == DAY
+        joblib.dump({**joblib.load(path), 'schema_version': version}, path)
+        old = XgbAdapter()
+        assert old.load(path) is None and old.model is None
+
+    def test_each_prediction_starts_from_the_value_observed(self):
+        # A row kept from an earlier call stood in for the value observed since.
+        data = self._data()
         adapter = XgbAdapter()
         adapter.fit(data=data)
-        score = adapter.score()
-        assert score >= 0.0
-        assert score < np.inf
+        guessed = data.copy()
+        guessed.loc[len(data) - 1, 'value'] = 999.0
+        adapter.predict(data=guessed)
+        adapter.predict(data=data)
+        assert adapter._lastObservedValue == data['value'].iloc[-1]
 
-    def test_score_constant_data_near_zero(self):
-        data = _constant_data(50, value=42.0)
+    def test_too_little_to_train_on_is_no_model(self):
+        # 423 values: 399 have an answer. Not a failure, which would be warned of at every turn.
+        data, adapter = self._data(423), XgbAdapter()
+        assert adapter.fit(data=data, horizonSeconds=DAY).status == 1
+        assert adapter.model is None and adapter.compare(None) is False
+        assert adapter.predict(data=data, horizonSeconds=DAY)['pred'].iloc[0] == data['value'].iloc[-1]
+        adapter.fit(data=self._data(424), horizonSeconds=DAY)
+        assert adapter.model is not None and adapter.compare(None) is True
+
+
+class TestOtherAdaptersHorizon:
+
+    def test_starter_gives_the_last_value(self):
+        data = _linear_data(40, slope=3.0)
+        assert StarterAdapter().predict(data=data, horizonSeconds=DAY)['pred'].iloc[0] == data['value'].iloc[-1]
+
+    @pytest.mark.parametrize('freq, steps', [('10min', 144), ('1h', 24), ('6h', 4), ('1D', 1), ('3D', 1)])
+    def test_steps_by_the_time_between_values(self, freq, steps):
+        assert stepsAhead(_make_df([1.0] * 10, freq=freq), DAY) == steps
+        assert stepsAhead(_make_df([1.0] * 10, freq=freq), None) == 1
+
+    def test_ets_forecasts_every_step(self):
+        cache = {'trend_kind': 'add', 'level': 10.0, 'trend': 2.0, 'phi': 0.5}
+        assert ETSAdapter._forecastFromCache(cache) == 11.0
+        assert ETSAdapter._forecastFromCache(cache, 3) == 10 + 2 * (0.5 + 0.25 + 0.125)
+
+    def test_ets_gives_the_same_forecast_fresh_and_from_its_state(self):
+        data = _linear_data(60, slope=2.0, noise=0.5)
+        adapter = ETSAdapter()
+        adapter._fitParams = {'trend': 'add', 'damped_trend': True, 'initialization_method': 'estimated'}
+        fresh = adapter.predict(data=data, horizonSeconds=DAY)['pred'].iloc[0]
+        assert adapter._cache is not None
+        assert adapter.predict(data=data, horizonSeconds=DAY)['pred'].iloc[0] == pytest.approx(fresh, rel=1e-6)
+
+
+class TestTimesFmHorizon:
+
+    @pytest.mark.parametrize('freq, steps, stride', [('1h', 24, 1), ('10min', 72, 2), ('1min', 120, 12)])
+    def test_a_fast_stream_is_thinned_to_the_steps_the_model_can_forecast(self, freq, steps, stride):
+        timesfm_adapter = pytest.importorskip('satoriengine.veda.adapters.timesfm.timesfm_adapter')
+        asked = {}
+
+        class Model:
+            def forecast(self, horizon, inputs):
+                asked.update(horizon=horizon, context=inputs[0])
+                return np.arange(horizon, dtype=float).reshape(1, -1), None
+
+        adapter = timesfm_adapter.TimesFmAdapter.__new__(timesfm_adapter.TimesFmAdapter)
+        adapter.contextLen, adapter.model = 100, Model()
+        forecast = adapter.predict(data=_make_df(list(range(2000)), freq=freq), horizonSeconds=DAY)
+        assert asked['horizon'] == steps <= timesfm_adapter.TIMESFM_MAX_HORIZON
+        # From the last value, in steps: the values kept are stride apart.
+        assert list(asked['context'][-2:]) == [-1, 0] and len(asked['context']) == 100
+        assert forecast['pred'].iloc[0] == 1999 + (steps - 1) * stride     # the last step's
+
+    @pytest.mark.parametrize('times, plus', [(1.0, 0.0), (1e-6, 0.0), (8e4, 0.0), (1.0, -500.0), (3.0, 7.0)])
+    def test_moving_or_scaling_a_stream_does_the_same_to_its_forecast(self, times, plus):
+        timesfm_adapter = pytest.importorskip('satoriengine.veda.adapters.timesfm.timesfm_adapter')
+
+        class Model:        # not linear: the mean of the squares, signed
+            def forecast(self, horizon, inputs):
+                x = inputs[0].astype(float)
+                return np.full((1, horizon), np.mean(np.sign(x) * x * x) / 10), None
+
+        adapter = timesfm_adapter.TimesFmAdapter.__new__(timesfm_adapter.TimesFmAdapter)
+        adapter.contextLen, adapter.model = 512, Model()
+        values = _temperature(4, 600)
+        pred = adapter.predict(data=_hourly(values), horizonSeconds=DAY)['pred'].iloc[0]
+        moved = adapter.predict(data=_hourly(values * times + plus), horizonSeconds=DAY)['pred'].iloc[0]
+        assert pred != pytest.approx(values[-1])
+        assert moved == pytest.approx(pred * times + plus, rel=1e-6, abs=1e-6 * abs(times))
+
+    def test_a_copy_shares_the_model(self):
+        # The engine copies its adapter for every stream, and a copy of the model is about 1 GB.
+        import copy
+        timesfm_adapter = pytest.importorskip('satoriengine.veda.adapters.timesfm.timesfm_adapter')
+        adapter = timesfm_adapter.TimesFmAdapter.__new__(timesfm_adapter.TimesFmAdapter)
+        adapter.contextLen, adapter.model = 512, [object()]
+        again = copy.deepcopy(adapter)
+        assert again is not adapter and again.model is adapter.model and again.contextLen == 512
+
+    def test_a_flat_stream_is_its_last_value(self):
+        timesfm_adapter = pytest.importorskip('satoriengine.veda.adapters.timesfm.timesfm_adapter')
+        adapter = timesfm_adapter.TimesFmAdapter.__new__(timesfm_adapter.TimesFmAdapter)
+        adapter.contextLen, adapter.model = 512, None
+        adapter.model = SimpleNamespace(forecast=lambda **k: 1 / 0)     # never asked
+        assert adapter.predict(data=_hourly(np.full(400, -3.5)), horizonSeconds=DAY)['pred'].iloc[0] == -3.5
+
+
+def _walk(seed, n=1000):
+    """Random steps: nothing beats the last value."""
+    return 100 + np.cumsum(np.random.default_rng(seed).normal(0, 1, n))
+
+
+def _temperature(seed, n=1000):
+    """A daily cycle, and a swing about it that returns to normal over a day or so. Below 0 too."""
+    rng = np.random.default_rng(seed)
+    swing = np.zeros(n)
+    for i in range(1, n):
+        swing[i] = 0.95 * swing[i - 1] + rng.normal(0, 1)
+    return 2 + 6 * np.sin(2 * np.pi * np.arange(n) / 24) + swing
+
+
+BOTH = ('xgboost', 'same time')
+
+
+def _hourly(values):
+    return _observed(
+        pd.date_range('2026-01-01 00:00:01', periods=len(values), freq='h', tz='UTC'), values)
+
+
+class TestXgbVerdict:
+    """The model is used only where it beat the last value on the stream's own past."""
+
+    @pytest.mark.parametrize('error, wins, used', [
+        (0.90, 4, True), (0.901, 5, False), (0.5, 3, False), (np.inf, 0, False)])
+    def test_the_rule(self, error, wins, used):
+        data, adapter = _hourly(_walk(1, 500)), XgbAdapter()
+        with mock.patch.object(XgbAdapter, '_check', staticmethod(lambda *a, **k: (error, wins))):
+            adapter.fit(data=data, horizonSeconds=DAY)
+        assert adapter.belowFloor is not used
+        pred = adapter.predict(data=data, horizonSeconds=DAY)['pred'].iloc[0]
+        assert bool(pred != data['value'].iloc[-1]) == used
+
+    def test_the_error_is_a_share_of_the_last_values(self):
+        rows = pd.RangeIndex(500)
+        x = pd.DataFrame({name: 0.0 for name in xgb_module._FEATURES}, index=rows)
+        y = pd.Series(2.0, index=rows)
+        times = pd.Series(pd.date_range('2026-01-01', periods=500, freq='h'), index=rows)
+        half = SimpleNamespace(predict=lambda x: np.full(len(x), 0.25))
+        with mock.patch.object(XgbAdapter, '_train', staticmethod(lambda x, y, seed, kind: (half, 4.0))):
+            assert XgbAdapter._check(x, y, times, times, 0, 'same time') == (pytest.approx(0.5), 5)
+
+    def test_only_the_same_time_model_is_on(self):
         adapter = XgbAdapter()
+        with mock.patch.object(XgbAdapter, '_train', side_effect=XgbAdapter._train) as train:
+            adapter.fit(data=_hourly(_temperature(1, 500)), horizonSeconds=DAY)
+        assert XgbAdapter.kinds == ('same time',)
+        assert {call.args[3] for call in train.call_args_list} == {'same time'} and train.call_count == 6
+        assert adapter.kind == 'same time' and isinstance(adapter.model, xgb_module._SameTime)
+
+    def test_the_same_time_model_goes_part_of_the_way_back(self):
+        # The value is 4 over the same time on the days before, and a quarter of that goes in a day.
+        x = pd.DataFrame({'over_same_time': [4.0, -8.0, 2.0, np.nan]})
+        model, scale = XgbAdapter._train(x, pd.Series([-1.0, 2.0, -0.5, 9.0]), 0, 'same time')
+        assert model.weight == pytest.approx(-0.25)
+        assert list(model.predict(pd.DataFrame({'over_same_time': [8.0, np.nan]})) * scale) == pytest.approx([-2.0, 0.0])
+
+    def test_of_the_two_that_pass_the_lower_error_is_used(self):
+        data = _hourly(_walk(1, 500))
+        for errors, kind, used in (({'xgboost': 0.9, 'same time': 0.8}, 'same time', True),
+                                   ({'xgboost': 0.8, 'same time': 0.9}, 'xgboost', True),
+                                   ({'xgboost': 0.8, 'same time': 0.97}, 'xgboost', True),
+                                   ({'xgboost': 0.99, 'same time': 0.97}, 'same time', False)):
+            adapter = XgbAdapter()
+            with mock.patch.object(XgbAdapter, '_check', staticmethod(
+                    lambda x, y, times, targets, seed, kind: (errors[kind], 5))), \
+                    mock.patch.object(XgbAdapter, 'kinds', BOTH):
+                adapter.fit(data=data, horizonSeconds=DAY)
+            assert (adapter.kind, adapter.belowFloor, adapter.modelError) == (kind, not used, errors[kind])
+
+    def test_score_is_its_error_over_the_last_values(self):
+        adapter = XgbAdapter()
+        assert adapter.score() == np.inf                # untrained
+        adapter.fit(data=_linear_data(500))
+        assert adapter.score() == adapter.modelError < 0.2      # a line: the last value is always wrong
+
+    @pytest.mark.parametrize('horizon', [DAY, None])
+    def test_random_walks_keep_the_last_value(self, horizon):
+        """Limits set before the run: at least 90% of 200 streams, an error on later values at most
+        1% above the last value's, and none worse than 1.5 times it."""
+        kept, ratios, ahead = 0, [], 24 if horizon else 1
+        for seed in range(11000, 11200):   # new seeds (2026-12-02): the earlier sets were seen
+            values = _walk(seed, 1300)
+            adapter = XgbAdapter()
+            adapter.rng = np.random.default_rng(seed)
+            adapter.fit(data=_hourly(values[:1000]), horizonSeconds=horizon)
+            kept += adapter.belowFloor
+            ratios.append(1.0 if adapter.belowFloor else _laterError(adapter, values, horizon, ahead))
+        print(f'random walks, horizon {horizon}: {kept} of 200 keep the last value, '
+              f'mean later error {np.mean(ratios):.4f}, worst {max(ratios):.4f}')
+        assert kept >= 180
+        assert np.mean(ratios) <= 1.01
+        assert max(ratios) <= 1.5
+
+    def test_a_clear_pattern_beats_the_last_value(self):
+        """Limit set before the run: at most 0.93 of the last value's error on later values (0.90
+        was at the edge of these models across three seed sets, tasks/todo.md 2026-12-02)."""
+        ratios, used = [], 0
+        for seed in range(12000, 12020):   # new seeds (2026-12-02): the earlier sets were seen
+            values = _temperature(seed, 1300)
+            adapter = XgbAdapter()
+            adapter.rng = np.random.default_rng(seed)
+            adapter.fit(data=_hourly(values[:1000]), horizonSeconds=DAY)
+            used += not adapter.belowFloor
+            ratios.append(1.0 if adapter.belowFloor else _laterError(adapter, values, DAY, 24))
+        print(f'clear pattern: {used} of 20 use the model, mean later error {np.mean(ratios):.4f}, '
+              f'worst {max(ratios):.4f}')
+        assert np.mean(ratios) <= 0.93
+
+
+def _laterError(adapter, values, horizon, ahead):
+    """The error over the last value's of forecasts every 7 hours of the values after the 1000
+    it trained on."""
+    error = last = 0.0
+    for i in range(1000, len(values) - ahead, 7):
+        pred = adapter.predict(
+            data=_hourly(values[:i + 1]), horizonSeconds=horizon)['pred'].iloc[0]
+        error += abs(pred - values[i + ahead])
+        last += abs(values[i] - values[i + ahead])
+    return error / last
+
+
+class TestXgbAnyNumbers:
+    """One engine for every numeric stream: no rules per kind of data."""
+
+    SHAPES = {
+        'walk': lambda n: _walk(5, n),
+        'temperature': lambda n: _temperature(5, n),
+        'zeros': lambda n: np.zeros(n),
+        'flat': lambda n: np.full(n, -42.0),
+        'mostly zero': lambda n: np.where(np.arange(n) % 17 == 0, 3.5, 0.0),
+        'negative': lambda n: -500 + _walk(6, n) / 100,
+        'tiny': lambda n: 1e-5 * np.exp(_walk(7, n) / 1000),
+        'huge': lambda n: 8e4 + 500 * _walk(8, n),
+        'jump': lambda n: np.where(np.arange(n) < n * 0.8, 1.0, 1000.0),
+        'spike': lambda n: np.where(np.arange(n) == n // 2, 1e9, 1.0)}
+    TIMES = {
+        '10 minutes': lambda: pd.date_range('2026-01-01', periods=700, freq='10min', tz='UTC'),
+        'hourly': lambda: pd.date_range('2026-01-01', periods=700, freq='h', tz='UTC'),
+        'daily': lambda: pd.date_range('2024-01-01', periods=700, freq='D', tz='UTC'),
+        'gaps': lambda: pd.date_range('2026-01-01', periods=900, freq='h', tz='UTC')[
+            np.r_[0:200, 260:500, 505:560, 600:800]],
+        'no weekends': lambda: (lambda days: days[days.dayofweek < 5])(
+            pd.date_range('2024-01-01', periods=700, freq='D', tz='UTC'))}
+
+    @pytest.mark.parametrize('kinds', [('same time',), ('xgboost',)])
+    @pytest.mark.parametrize('horizon', [DAY, None])
+    @pytest.mark.parametrize('times', TIMES)
+    @pytest.mark.parametrize('shape', SHAPES)
+    def test_always_a_finite_forecast(self, shape, times, horizon, kinds, monkeypatch):
+        monkeypatch.setattr(XgbAdapter, 'kinds', kinds)    # the one that is on, and the one kept
+        when = self.TIMES[times]() + pd.Timedelta(seconds=40)
+        values = self.SHAPES[shape](len(when))
+        data, adapter = _observed(when, values), XgbAdapter()
+        assert adapter.fit(data=data, horizonSeconds=horizon).status == 1
+        assert adapter.model is not None
+        for belowFloor in (adapter.belowFloor, False):  # its verdict, then the model itself
+            adapter.belowFloor = belowFloor
+            pred = adapter.predict(data=data, horizonSeconds=horizon)['pred'].iloc[0]
+            assert np.isfinite(pred)
+        if np.ptp(values) == 0:
+            assert pred == pytest.approx(values[-1], abs=1e-9)
+
+    @pytest.mark.parametrize('kinds', [('same time',), ('xgboost',)])
+    @pytest.mark.parametrize('times, plus', [
+        (1.0, 1000.0), (1.0, -500.0), (1e-5, 0.0), (8e4, 0.0), (3.0, -20.0)])
+    def test_moving_or_scaling_a_stream_does_the_same_to_its_forecast(self, times, plus, kinds, monkeypatch):
+        """Limit set before the first run: within 1% of the average change."""
+        monkeypatch.setattr(XgbAdapter, 'kinds', kinds)
+
+        def forecast(values):
+            data, adapter = _hourly(values), XgbAdapter()
+            adapter.rng = np.random.default_rng(0)
+            adapter.fit(data=data, horizonSeconds=DAY)
+            verdict, adapter.belowFloor = adapter.belowFloor, False
+            return (adapter.predict(data=data, horizonSeconds=DAY)['pred'].iloc[0],
+                    verdict, adapter.scale)
+        values = _temperature(9)
+        pred, verdict, scale = forecast(values)
+        moved, movedVerdict, _ = forecast(values * times + plus)
+        assert movedVerdict == verdict
+        assert abs(moved - (pred * times + plus)) <= 0.01 * scale * times
+        assert abs(pred - values[-1]) > 0.01 * scale    # the model does say something
+
+    def test_later_values_change_nothing_before_them(self):
+        values = _temperature(11, 700)
+        changed = values.copy()
+        changed[600:] += 1000
+        frames = []
+        for v in (values, changed):
+            adapter = XgbAdapter()
+            adapter._manageData(_hourly(v), DAY)
+            frames.append((adapter.dataset, adapter._targetTimes))
+        (a, at), (b, bt) = frames
+        pd.testing.assert_frame_equal(
+            a[xgb_module._FEATURES].iloc[:600], b[xgb_module._FEATURES].iloc[:600])
+        pd.testing.assert_series_equal(a['tomorrow'].iloc[:576], b['tomorrow'].iloc[:576])
+        pd.testing.assert_series_equal(at, bt)
+
+
+class TestXgbTrainsEachTurn:
+    """Every training turn checks and trains anew: a fit takes about a hundredth of a second, so
+    a rule to train only on enough new values was not worth its code (tasks/todo.md, 2026-12-02)."""
+
+    def test_the_newest_fit_replaces_the_one_before(self):
+        data, pilot = _hourly(_walk(2, 600)), XgbAdapter()
+        assert pilot.compare(XgbAdapter()) is False     # untrained
+        pilot.fit(data=data[:500], horizonSeconds=DAY)
+        for other in (None, StarterAdapter(), XgbAdapter(), pilot):
+            assert pilot.compare(other) is True
+        pilot.fit(data=data[:300], horizonSeconds=DAY)  # too few values now: no model
+        assert pilot.model is None and pilot.compare(None) is False
+
+    def test_a_fit_for_another_horizon_replaces_the_model(self):
+        data, adapter = _hourly(_walk(2, 500)), XgbAdapter()
+        adapter.fit(data=data, horizonSeconds=DAY)
         adapter.fit(data=data)
-        score = adapter.score()
-        # Constant data should be easy to predict
-        assert score < 5.0
+        assert adapter.horizonSeconds is None
 
-    def test_score_with_custom_test_set(self):
-        data = _linear_data(50)
-        adapter = XgbAdapter()
-        adapter.fit(data=data)
-        # Score with the training set as custom test set
-        score = adapter.score(test_x=adapter.trainX, test_y=adapter.trainY)
-        assert score >= 0.0
-        assert score < np.inf
-
-
-class TestXgbCompare:
-    def test_compare_with_none_returns_true(self):
-        adapter = XgbAdapter()
-        # Comparing with non-XgbAdapter returns True (different class)
-        assert adapter.compare(None) is True
-
-    def test_compare_with_starter_returns_true(self):
-        adapter = XgbAdapter()
-        starter = StarterAdapter()
-        assert adapter.compare(starter) is True
-
-    def test_compare_two_trained_models(self):
-        data = _linear_data(50)
-        pilot = XgbAdapter()
-        pilot.fit(data=data)
-        stable = XgbAdapter()
-        stable.fit(data=data)
-        # Both trained on same data — compare should return a boolean
-        result = pilot.compare(stable)
-        assert result is True or result is False or isinstance(result, (bool, np.bool_))
-
-    def test_better_model_wins(self):
-        # Train one model on clean data, another on noisy data
-        clean = _linear_data(60, slope=1.0, noise=0.0)
-        noisy = _linear_data(60, slope=1.0, noise=10.0)
-
-        good = XgbAdapter()
-        good.fit(data=clean)
-
-        bad = XgbAdapter()
-        bad.fit(data=noisy)
-
-        # The model trained on clean data should score better on clean test set
-        good_score = good.score()
-        bad_score = bad.score()
-        # At minimum both should be finite
-        assert good_score < np.inf
-        assert bad_score < np.inf
+    @pytest.mark.parametrize('belowFloor', [True, False])
+    def test_a_restart_keeps_the_verdict_and_the_forecast(self, tmp_path, belowFloor):
+        data, adapter = _hourly(_temperature(3, 500)), XgbAdapter()
+        adapter.fit(data=data, horizonSeconds=DAY)
+        adapter.belowFloor = belowFloor
+        path = str(tmp_path / 'XgbAdapter.joblib')
+        assert adapter.save(path)
+        loaded = XgbAdapter()
+        assert loaded.load(path) is not None
+        for name in XgbAdapter._SAVED:
+            assert getattr(loaded, name) == getattr(adapter, name), name
+        assert (loaded.predict(data=data, horizonSeconds=DAY)['pred'].iloc[0]
+                == pytest.approx(adapter.predict(data=data, horizonSeconds=DAY)['pred'].iloc[0]))
 
 
 class TestXgbSaveLoad:
     def test_save_and_load_roundtrip(self, tmp_path):
-        data = _linear_data(50)
+        data = _linear_data(500)
         adapter = XgbAdapter()
         adapter.fit(data=data)
         prediction_before = adapter.predict(data=data)
@@ -416,7 +714,7 @@ class TestXgbSaveLoad:
         assert result is None
 
     def test_save_creates_directory(self, tmp_path):
-        data = _linear_data(50)
+        data = _linear_data(500)
         adapter = XgbAdapter()
         adapter.fit(data=data)
         model_path = str(tmp_path / 'subdir' / 'model.joblib')
@@ -424,7 +722,7 @@ class TestXgbSaveLoad:
         assert os.path.isfile(model_path)
 
     def test_loaded_model_predicts_same(self, tmp_path):
-        data = _linear_data(50)
+        data = _linear_data(500)
         adapter = XgbAdapter()
         adapter.fit(data=data)
         pred_before = adapter.predict(data=data)['pred'].iloc[0]
@@ -442,6 +740,266 @@ class TestXgbSaveLoad:
 # ===================================================================
 # Adapter switching (condition-based model selection)
 # ===================================================================
+
+class _Told(ModelAdapter):
+    """Forecasts what it is told: the answer to the value it is given, less `off` of the way back to it."""
+
+    def __init__(self, answers, off=0.0):
+        super().__init__()
+        self.answers, self.off, self.seen = answers, off, []
+
+    def predict(self, data, horizonSeconds=None, **kwargs):
+        last = data['value'].iloc[-1]
+        self.seen.append(len(data))
+        answer = self.answers[data['date_time'].iloc[-1]]
+        return pd.DataFrame({'pred': [answer + self.off * (last - answer)]})
+
+
+class TestCheckAgainstTheLastValue:
+    """interface.beatsLastValue: for an adapter that does not check itself (ETS, TimesFM)."""
+
+    @staticmethod
+    def _answers(data, horizon):
+        """What each value's forecast is judged against, by the time of the value."""
+        times, values = data['date_time'], data['value'].to_numpy()
+        at = (np.arange(1, len(data) + 1) if horizon is None
+              else times.searchsorted(times.dt.floor('h') + pd.Timedelta(seconds=horizon)))
+        return {times.iloc[i]: values[at[i]] for i in range(len(data)) if at[i] < len(data)}
+
+    @pytest.mark.parametrize('horizon', [DAY, None])
+    def test_forty_forecasts_each_from_the_past_alone_over_the_newest_half(self, horizon):
+        data = _hourly(_walk(3, 1000))
+        model = _Told(self._answers(data, horizon))
+        assert beatsLastValue(model, data, horizon) is True
+        answered = 1000 - (24 if horizon else 1)
+        assert len(model.seen) == 40 and len(set(model.seen)) == 40
+        assert min(model.seen) == answered // 2 + 1 and max(model.seen) == answered    # rows, not indexes
+
+    @pytest.mark.parametrize('off, passes', [(0.0, True), (0.85, True), (0.95, False), (1.0, False), (1.5, False)])
+    def test_the_rule_is_the_defaults(self, off, passes):
+        # off 0.85: 85% of the last value's error in every period. 0.95: better, but not by enough.
+        data = _hourly(_walk(4, 1000))
+        assert beatsLastValue(_Told(self._answers(data, DAY), off), data, DAY) is passes
+
+    def test_better_in_too_few_periods_is_not_enough(self):
+        data = _hourly(_walk(5, 1000))
+        answers = self._answers(data, DAY)
+        picked = sorted(answers)[len(answers) // 2:]
+
+        class TwoPeriods(_Told):        # exact in the first 2 of the 5 periods, the last value after
+            def predict(self, data, horizonSeconds=None, **kwargs):
+                self.off = 0.0 if data['date_time'].iloc[-1] < picked[int(len(picked) * 0.4)] else 1.0
+                return super().predict(data, horizonSeconds)
+        assert beatsLastValue(TwoPeriods(answers), data, DAY) is False
+
+    def test_too_few_answered_values_and_no_forecast_is_asked(self):
+        data = _hourly(_walk(6, 423))           # 399 have an answer a day on
+        model = _Told(self._answers(data, DAY))
+        assert beatsLastValue(model, data, DAY) is False and model.seen == []
+        data = _hourly(_walk(6, 424))           # 400
+        model = _Told(self._answers(data, DAY))
+        assert beatsLastValue(model, data, DAY) is True and len(model.seen) == 40
+
+    def test_a_forecast_is_made_from_at_most_the_last_5000_values(self):
+        data = _hourly(_walk(9, 12000))
+        model = _Told(self._answers(data, DAY))
+        assert beatsLastValue(model, data, DAY) is True
+        assert max(model.seen) == 5000 and len(model.seen) == 40
+
+    def test_a_forecast_that_is_not_a_number_fails_it(self):
+        data = _hourly(_walk(7, 1000))
+        answers = self._answers(data, DAY)
+
+        class OnceNan(_Told):
+            def predict(self, data, horizonSeconds=None, **kwargs):
+                out = super().predict(data, horizonSeconds)
+                return out if len(self.seen) != 7 else pd.DataFrame({'pred': [float('nan')]})
+        assert beatsLastValue(OnceNan(answers), data, DAY) is False
+
+    def test_the_real_ets_fails_it_on_a_random_walk(self):
+        data = _hourly(_walk(8, 1000))
+        adapter = ETSAdapter()
+        adapter.fit(data=data)
+        assert beatsLastValue(adapter, data, DAY) is False
+
+
+class TestTheEngineChecksAChosenAdapter:
+    """StreamModel: an adapter that does not check itself is used only once it has passed."""
+
+    @pytest.fixture(autouse=True)
+    def _models_in_a_temporary_folder(self, tmp_path, monkeypatch):
+        self.folder = tmp_path
+        monkeypatch.setattr(StreamModel, 'modelPath', lambda m: str(tmp_path / f'{m.adapter.__name__}.joblib'))
+
+    def _model(self, stable, values=None):
+        import threading
+        m = StreamModel.__new__(StreamModel)
+        m._modelLock = threading.RLock()
+        m.streamUuid, m.horizonSeconds, m.adapter = 'check-uuid', DAY, _Told
+        m.data = _hourly(_walk(9, 1000) if values is None else values)
+        m.stable = stable
+        return m
+
+    def _told(self, m, off=0.0):
+        return _Told(TestCheckAgainstTheLastValue._answers(m.data, DAY), off)
+
+    def test_until_it_has_passed_the_stream_gives_the_last_value(self):
+        m = self._model(None)
+        m.stable = _Told({m.data['date_time'].iloc[-1]: 42.0})
+        last = m.data['value'].iloc[-1]
+        assert m._runForecast(m.stable)['pred'].iloc[0] == last
+        m._passedCheck = StarterAdapter                 # another adapter passed, not this one
+        assert m._runForecast(m.stable)['pred'].iloc[0] == last
+        m._passedCheck = _Told
+        assert m._runForecast(m.stable)['pred'].iloc[0] == 42.0
+
+    def test_adapters_that_check_themselves_are_not_checked_again(self):
+        assert XgbAdapter.checksItself and XgbTreesAdapter.checksItself and StarterAdapter.checksItself
+        assert not ETSAdapter.checksItself and not ModelAdapter.checksItself
+        m = self._model(XgbAdapter())
+        with mock.patch('satoriengine.veda.engine.beatsLastValue', side_effect=AssertionError):
+            m._checkStable()
+        assert m._passedCheck is None
+
+    @pytest.mark.parametrize('off, passed', [(0.0, True), (1.2, False)])
+    def test_the_check_sets_the_verdict_and_leaves_the_stable_model_alone(self, off, passed):
+        m = self._model(None)
+        m.stable = self._told(m, off)
+        m._passedCheck = None if passed else _Told      # a verdict is replaced either way
+        m._checkStable()
+        assert m._passedCheck is (_Told if passed else None)
+        assert m.stable.seen == []                      # the forecasts were a copy's
+
+    def test_the_verdict_is_kept_over_a_restart(self):
+        m = self._model(None)
+        m.stable = self._told(m)
+        m._checkStable()
+        assert (self.folder / '_Told.passed').is_file()
+        again = StreamModel.__new__(StreamModel)        # the neuron restarts
+        again.streamUuid, again.storage = 'check-uuid', SimpleNamespace(
+            getStreamDataForEngine=lambda uuid: m.data)
+        again.chooseAdapter = lambda inplace=False: _Told
+        with mock.patch.object(_Told, '__init__', lambda self, **kwargs: ModelAdapter.__init__(self)), \
+                mock.patch.object(_Told, 'load', lambda self, path: None, create=True):
+            again.initializeFromServer()
+        assert again._passedCheck is _Told
+        m.stable.off = 1.2                              # it stops beating the last value
+        m._checkStable()
+        assert m._passedCheck is None and not (self.folder / '_Told.passed').exists()
+
+    def test_a_check_that_raises_gives_the_last_value(self):
+        m = self._model(None)
+        m.stable, m._passedCheck = _Told({}), _Told     # no answers: a KeyError in every forecast
+        m._checkStable()
+        assert m._passedCheck is None
+
+    def test_the_page_is_told_what_forecasts_a_stream(self):
+        m = self._model(None)
+        assert m.forecastsWith() is None                # no model
+        m.stable = StarterAdapter()
+        assert m.forecastsWith() is None                # the last value
+        m.stable = self._told(m)
+        assert m.forecastsWith() is None                # not checked yet, no default model yet
+        m._passedCheck = _Told
+        assert m.forecastsWith() == '_Told'
+        m.stable = XgbAdapter()
+        assert m.forecastsWith() is None                # not trained
+        m.stable.model, m.stable.belowFloor = object(), True
+        assert m.forecastsWith() is None                # trained, and did not beat the last value
+        m.stable.belowFloor = False
+        assert m.forecastsWith() == 'XgbAdapter'
+
+    def test_where_it_has_not_passed_the_default_model_forecasts(self):
+        m = self._model(None, _temperature(2, 1000))    # a daily pattern: the default model passes its own check
+        m.stable = self._told(m, off=1.2)               # the chosen one does not
+        last = m.data['value'].iloc[-1]
+        assert m._runForecast(m.stable)['pred'].iloc[0] == last     # before the first turn
+        m._checkStable()
+        assert m._passedCheck is None and isinstance(m.fallback, XgbAdapter) and not m.fallback.belowFloor
+        forecast = m._runForecast(m.stable)['pred'].iloc[0]
+        assert forecast != last and forecast == m.fallback.predict(data=m.data, horizonSeconds=DAY)['pred'].iloc[0]
+        assert m.forecastsWith() == 'XgbAdapter'
+        m.stable.off = 0.0                              # the chosen one passes: it forecasts
+        m.stable.answers[m.data['date_time'].iloc[-1]] = 42.0
+        m._checkStable()
+        assert m._runForecast(m.stable)['pred'].iloc[0] == 42.0 and m.forecastsWith() == '_Told'
+
+    def test_on_a_random_walk_the_default_model_gives_the_last_value_too(self):
+        m = self._model(None, _walk(3, 1000))           # not seed 9: one of the 2 walks in 200 it passes by luck
+        m.stable = self._told(m, off=1.2)
+        m._checkStable()
+        assert m.fallback.belowFloor and m.forecastsWith() is None
+        assert m._runForecast(m.stable)['pred'].iloc[0] == m.data['value'].iloc[-1]
+
+    def test_the_default_model_is_kept_over_a_restart(self):
+        m = self._model(None, _temperature(2, 1000))
+        m.stable = self._told(m, off=1.2)
+        m._checkStable()
+        before = m._runForecast(m.stable)['pred'].iloc[0]
+        assert (self.folder / 'XgbAdapter.joblib').is_file()
+        again = StreamModel.__new__(StreamModel)        # the neuron restarts
+        again.streamUuid, again.horizonSeconds = 'check-uuid', DAY
+        again.storage = SimpleNamespace(getStreamDataForEngine=lambda uuid: m.data)
+        again.chooseAdapter = lambda inplace=False: _Told
+        with mock.patch.object(_Told, '__init__', lambda self, **kwargs: ModelAdapter.__init__(self)), \
+                mock.patch.object(_Told, 'load', lambda self, path: None, create=True):
+            again.initializeFromServer()
+        assert again._runForecast(again.stable)['pred'].iloc[0] == before != m.data['value'].iloc[-1]
+
+    def test_a_default_model_that_does_not_train_leaves_the_one_before(self):
+        m = self._model(None)
+        m.stable, m.fallback = self._told(m), 'the one before'
+        with mock.patch.object(XgbAdapter, 'fit', side_effect=ValueError('no')):
+            m._checkStable()
+        assert m.fallback == 'the one before' and m._passedCheck is _Told
+
+    def test_a_training_turn_trains_then_checks(self):
+        m, done = self._model(None), []
+        m._train, m._checkStable = lambda: done.append('train'), lambda: done.append('check')
+        m._single_training_iteration()
+        assert done == ['train', 'check']
+
+    def test_the_check_holds_no_lock_while_it_forecasts(self):
+        m = self._model(None)
+        m.stable = self._told(m)
+        free = []
+
+        def check(model, data, horizon):
+            free.append(m._modelLock.acquire(blocking=False))
+            m._modelLock.release()
+            return True
+        import threading
+        with mock.patch('satoriengine.veda.engine.beatsLastValue', check):
+            worker = threading.Thread(target=m._checkStable)    # the queue's worker, another thread
+            with m._modelLock:
+                pass
+            worker.start(); worker.join()
+        assert free == [True] and m._passedCheck is _Told
+
+
+class TestTheXgboostChoice:
+
+    def test_choosing_xgboost_turns_the_xgboost_model_on(self):
+        from satoriengine.veda import engine
+        assert engine.ADAPTER_REGISTRY['xgboost'] is XgbTreesAdapter
+        assert engine.AUTO_ADAPTERS == [XgbAdapter, StarterAdapter]
+        assert XgbTreesAdapter.kinds == ('same time', 'xgboost') and XgbAdapter.kinds == ('same time',)
+        adapter = XgbTreesAdapter()
+        with mock.patch.object(XgbAdapter, '_train', side_effect=XgbAdapter._train) as train:
+            adapter.fit(data=_hourly(_temperature(1, 500)), horizonSeconds=DAY)
+        assert {call.args[3] for call in train.call_args_list} == {'same time', 'xgboost'}
+
+    def test_going_back_to_the_default_replaces_the_pilot(self):
+        m = StreamModel.__new__(StreamModel)
+        m.data, m.cpu, m.failedAdapters = _linear_data(50), 4, []
+        m.streamUuid = m.predictionStreamUuid = 'choice-uuid'
+        m.adapter, m.pilot = XgbTreesAdapter, XgbTreesAdapter()
+        m.preferredAdapters = m.defaultAdapters = [XgbAdapter, StarterAdapter]
+        with mock.patch('psutil.virtual_memory', return_value=SimpleNamespace(available=2e9)), \
+                mock.patch('psutil.swap_memory', return_value=SimpleNamespace(free=0)):
+            m.chooseAdapter(inplace=True)
+        assert type(m.pilot) is XgbAdapter and m.adapter is XgbAdapter
+
 
 class TestAdapterSwitching:
     """The engine's own choice: StreamModel.chooseAdapter on the auto order."""
@@ -502,88 +1060,71 @@ class TestStarterToXgbTransition:
 
     def test_transition_with_linear_data(self):
         """Start with few points (Starter), grow to many (Xgb), verify both predict."""
-        all_values = [float(i) for i in range(60)]
+        all_values = [float(i) for i in range(500)]
 
         # Phase 1: small data → StarterAdapter
         small_df = _make_df(all_values[:5])
         starter = StarterAdapter()
         starter_pred = starter.predict(data=small_df)
         assert starter_pred is not None
-        assert starter_pred['pred'].iloc[0] == pytest.approx(5.0, abs=0.5)
+        assert starter_pred['pred'].iloc[0] == 4.0      # the last value
 
-        # Phase 2: data grows past 10 → XgbAdapter kicks in
-        big_df = _make_df(all_values[:30])
+        # Phase 2: enough values for XgbAdapter to train a model
+        big_df = _make_df(all_values)
         xgb = XgbAdapter()
         xgb.fit(data=big_df)
         xgb_pred = xgb.predict(data=big_df)
         assert xgb_pred is not None
-        # Linear data [0..29], prediction should be near 30
-        assert 10.0 < xgb_pred['pred'].iloc[0] < 45.0
+        # Linear data [0..499], prediction should be near 500
+        assert 499.0 < xgb_pred['pred'].iloc[0] < 501.0
 
     def test_transition_with_constant_data(self):
-        all_values = [42.0] * 60
+        all_values = [42.0] * 500
 
         starter = StarterAdapter()
         starter_pred = starter.predict(data=_make_df(all_values[:3]))
         assert starter_pred['pred'].iloc[0] == pytest.approx(42.0)
 
         xgb = XgbAdapter()
-        xgb.fit(data=_make_df(all_values[:30]))
-        xgb_pred = xgb.predict(data=_make_df(all_values[:30]))
+        xgb.fit(data=_make_df(all_values))
+        xgb_pred = xgb.predict(data=_make_df(all_values))
         assert xgb_pred is not None
         assert xgb_pred['pred'].iloc[0] == pytest.approx(42.0, abs=3.0)
 
     def test_transition_with_noisy_data(self):
         rng = np.random.default_rng(42)
-        all_values = [10.0 + 0.5 * i + rng.normal(0, 1) for i in range(60)]
+        all_values = [10.0 + 0.5 * i + rng.normal(0, 1) for i in range(500)]
 
         # Starter with 4 points
         starter = StarterAdapter()
         starter_pred = starter.predict(data=_make_df(all_values[:4]))
         assert starter_pred is not None
 
-        # Xgb with 40 points
+        # Xgb with 500 points
         xgb = XgbAdapter()
-        xgb.fit(data=_make_df(all_values[:40]))
-        xgb_pred = xgb.predict(data=_make_df(all_values[:40]))
+        xgb.fit(data=_make_df(all_values))
+        xgb_pred = xgb.predict(data=_make_df(all_values))
         assert xgb_pred is not None
         # Should be in the general trend range
         pred_val = xgb_pred['pred'].iloc[0]
-        assert 15.0 < pred_val < 45.0
+        assert 250.0 < pred_val < 270.0
 
     def test_incremental_data_growth(self):
         """Simulate data arriving incrementally — Xgb should handle growing dataset."""
         xgb = XgbAdapter()
 
-        # First fit with 20 points
-        data_20 = _linear_data(20, slope=1.0)
-        xgb.fit(data=data_20)
-        pred_20 = xgb.predict(data=data_20)['pred'].iloc[0]
+        # First fit with 420 points
+        data_420 = _linear_data(420, slope=1.0)
+        xgb.fit(data=data_420)
+        pred_420 = xgb.predict(data=data_420)['pred'].iloc[0]
 
-        # Grow to 40 points — re-fit
-        data_40 = _linear_data(40, slope=1.0)
-        xgb.fit(data=data_40)
-        pred_40 = xgb.predict(data=data_40)['pred'].iloc[0]
+        # Grow to 460 points, then fit again
+        data_460 = _linear_data(460, slope=1.0)
+        xgb.fit(data=data_460)
+        pred_460 = xgb.predict(data=data_460)['pred'].iloc[0]
 
         # Predictions should grow as data extends
-        assert pred_40 > pred_20
-
-    def test_xgb_improves_over_training(self):
-        """Multiple fit calls should generally improve or maintain score."""
-        data = _linear_data(60, slope=2.0, noise=1.0)
-        adapter = XgbAdapter()
-
-        adapter.fit(data=data)
-        score_1 = adapter.score()
-
-        # Train a few more times (hyperparameter mutation)
-        for _ in range(3):
-            adapter.fit(data=data)
-
-        score_final = adapter.score()
-        # Both should be finite and non-negative
-        assert score_1 < np.inf
-        assert score_final < np.inf
+        assert pred_460 > pred_420
 
 
 # ===================================================================
@@ -592,8 +1133,8 @@ class TestStarterToXgbTransition:
 
 class TestXgbDataEdgeCases:
     def test_minimum_viable_data(self):
-        """Exactly 11 points — the threshold for XgbAdapter."""
-        data = _linear_data(11)
+        """Just enough values with an answer (400) for a trained model."""
+        data = _linear_data(401)
         adapter = XgbAdapter()
         adapter.fit(data=data)
         pred = adapter.predict(data=data)
@@ -609,21 +1150,21 @@ class TestXgbDataEdgeCases:
         assert pred['pred'].iloc[0] > 0
 
     def test_minute_frequency_data(self):
-        data = _linear_data(100, freq='1min')
+        data = _linear_data(500, freq='1min')
         adapter = XgbAdapter()
         adapter.fit(data=data)
         pred = adapter.predict(data=data)
         assert pred is not None
 
     def test_daily_frequency_data(self):
-        data = _linear_data(60, freq='1D')
+        data = _linear_data(500, freq='1D')
         adapter = XgbAdapter()
         adapter.fit(data=data)
         pred = adapter.predict(data=data)
         assert pred is not None
 
     def test_data_with_zeros(self):
-        values = [0.0] * 25 + [1.0] * 25
+        values = [0.0] * 250 + [1.0] * 250
         data = _make_df(values)
         adapter = XgbAdapter()
         adapter.fit(data=data)
@@ -632,7 +1173,7 @@ class TestXgbDataEdgeCases:
 
     def test_step_function(self):
         """Abrupt change in value — step from 10 to 100 at midpoint."""
-        values = [10.0] * 25 + [100.0] * 25
+        values = [10.0] * 250 + [100.0] * 250
         data = _make_df(values)
         adapter = XgbAdapter()
         adapter.fit(data=data)
@@ -643,7 +1184,7 @@ class TestXgbDataEdgeCases:
 
     def test_alternating_values(self):
         """Alternating high/low pattern."""
-        values = [10.0 if i % 2 == 0 else 20.0 for i in range(50)]
+        values = [10.0 if i % 2 == 0 else 20.0 for i in range(500)]
         data = _make_df(values)
         adapter = XgbAdapter()
         adapter.fit(data=data)
@@ -652,7 +1193,7 @@ class TestXgbDataEdgeCases:
         assert 5.0 < pred['pred'].iloc[0] < 25.0
 
     def test_exponential_growth(self):
-        values = [2.0 ** (i / 10) for i in range(50)]
+        values = [2.0 ** (i / 100) for i in range(500)]
         data = _make_df(values)
         adapter = XgbAdapter()
         adapter.fit(data=data)
@@ -661,7 +1202,7 @@ class TestXgbDataEdgeCases:
         assert pred['pred'].iloc[0] > 0
 
     def test_negative_values_throughout(self):
-        values = [-100.0 + i * 0.5 for i in range(50)]
+        values = [-300.0 + i * 0.5 for i in range(500)]
         data = _make_df(values)
         adapter = XgbAdapter()
         adapter.fit(data=data)
@@ -670,7 +1211,7 @@ class TestXgbDataEdgeCases:
 
     def test_crossing_zero(self):
         """Values go from negative to positive."""
-        values = [-25.0 + i for i in range(50)]
+        values = [-250.0 + i for i in range(500)]
         data = _make_df(values)
         adapter = XgbAdapter()
         adapter.fit(data=data)
@@ -685,20 +1226,35 @@ class TestXgbDataEdgeCases:
 # ===================================================================
 
 class TestXgbPreprocessing:
-    def test_percentage_change_features_created(self):
-        data = _linear_data(60)
+    def test_the_inputs_are_differences_and_the_time_of_day_and_week(self):
+        values = [float(i * i) for i in range(500)]
         adapter = XgbAdapter()
-        adapter.fit(data=data)
-        expected_cols = [f'percent{p}' for p in [1, 2, 3, 5, 8, 13, 21, 34, 55]]
-        for col in expected_cols:
-            assert col in adapter.dataset.columns, f"Missing feature column: {col}"
+        adapter.fit(data=_make_df(values))
+        assert list(xgb_module.XgbAdapter._train(
+            adapter.dataset[xgb_module._FEATURES].iloc[:400], adapter.dataset['value'].iloc[:400], 0, 'xgboost'
+        )[0].feature_names_in_) == xgb_module._FEATURES
+        row = adapter.dataset.iloc[-1]
+        for lag in xgb_module._LAGS:
+            assert row[f'change{lag}'] == values[-1] - values[-1 - lag]
+        assert row['over_day'] == pytest.approx(values[-1] - np.mean(values[-24:]))
+        assert row['over_week'] == pytest.approx(values[-1] - np.mean(values[-168:]))
+        assert row['over_same_time'] == pytest.approx(
+            values[-1] - np.mean([values[-1 - 24 * day] for day in range(1, 8)]))
 
-    def test_time_features_created(self):
-        data = _linear_data(60)
+        assert (row['hour'], row['day_of_week']) == (499 % 24, 499 // 24 % 7)   # from a Monday
+
+    @pytest.mark.parametrize('freq, perDay', [('10min', 144), ('h', 24), ('D', 1)])
+    def test_the_same_time_goes_by_the_clock(self, freq, perDay):
+        values = [float(i % 97) * 1.5 for i in range(1200)]
         adapter = XgbAdapter()
-        adapter.fit(data=data)
-        for col in ['hour', 'day', 'month', 'year', 'day_of_week']:
-            assert col in adapter.dataset.columns, f"Missing time feature: {col}"
+        adapter._manageData(_make_df(values, freq=freq), DAY)
+        got = adapter.dataset['over_same_time']
+        assert got.iloc[-1] == pytest.approx(
+            values[-1] - np.mean([values[-1 - perDay * day] for day in range(1, 8)]))
+        # With fewer days before it, the ones there are.
+        assert got.iloc[2 * perDay] == pytest.approx(
+            values[2 * perDay] - np.mean([values[perDay], values[0]]))
+        assert np.isnan(got.iloc[perDay - 1]) if perDay > 1 else np.isnan(got.iloc[0])
 
     def test_tomorrow_target_created(self):
         data = _linear_data(60)
@@ -713,148 +1269,3 @@ class TestXgbPreprocessing:
         numeric_cols = adapter.dataset.select_dtypes(include=[np.number]).columns
         for col in numeric_cols:
             assert not np.isinf(adapter.dataset[col]).any(), f"Inf found in {col}"
-
-    def test_train_test_split_ratio(self):
-        data = _linear_data(50)
-        adapter = XgbAdapter()
-        adapter.fit(data=data)
-        total = len(adapter.trainX) + len(adapter.testX)
-        test_ratio = len(adapter.testX) / total
-        assert test_ratio == pytest.approx(0.2, abs=0.05)
-
-    def test_train_test_not_shuffled(self):
-        """Test set should be the later portion (time-ordered split)."""
-        data = _linear_data(50)
-        adapter = XgbAdapter()
-        adapter.fit(data=data)
-        # trainX index should be before testX index (since shuffle=False)
-        assert adapter.trainX.index[-1] < adapter.testX.index[0] or \
-               len(adapter.trainX) + len(adapter.testX) > 0
-
-
-# ===================================================================
-# Training loop: does the model actually improve over iterations?
-# ===================================================================
-
-class TestTrainingImprovement:
-    """Simulate the engine's training loop (engine.py _single_training_iteration).
-
-    The real loop does:
-      1. chooseAdapter(inplace=True)
-      2. pilot.fit(data)
-      3. if pilot.compare(stable): stable = deepcopy(pilot)
-
-    We replicate this and verify that:
-      - The stable model's score improves (decreases) over iterations
-      - compare() correctly identifies improvements
-      - The best score is retained even when a worse mutation appears
-    """
-
-    def _run_training_loop(self, data, iterations=15):
-        """Run the pilot/stable training loop, return history of stable scores."""
-        import copy
-
-        stable = XgbAdapter()
-        stable.fit(data=data)
-        stable_scores = [stable.score()]
-        improvements = 0
-
-        for _ in range(iterations):
-            pilot = XgbAdapter()
-            pilot.fit(data=data)
-            if pilot.compare(stable):
-                stable = copy.deepcopy(pilot)
-                improvements += 1
-            stable_scores.append(stable.score())
-
-        return stable_scores, improvements
-
-    def test_score_never_worsens(self):
-        """Stable model score should never increase (get worse) — we only keep improvements."""
-        data = _linear_data(80, slope=2.0, noise=3.0)
-        scores, _ = self._run_training_loop(data, iterations=10)
-        for i in range(1, len(scores)):
-            assert scores[i] <= scores[i - 1] + 1e-9, \
-                f"Score worsened at iteration {i}: {scores[i-1]:.4f} → {scores[i]:.4f}"
-
-    def test_at_least_one_improvement(self):
-        """Over 25 iterations with noisy data, at least one mutation should improve."""
-        data = _linear_data(100, slope=1.0, noise=5.0)
-        scores, improvements = self._run_training_loop(data, iterations=25)
-        assert improvements >= 1, \
-            f"No improvements in 25 iterations. Scores: {[f'{s:.4f}' for s in scores]}"
-
-    def test_final_score_better_than_first(self):
-        """After multiple iterations, final stable score should be <= initial."""
-        data = _sinusoidal_data(120, amplitude=10, period=24, offset=50)
-        scores, _ = self._run_training_loop(data, iterations=12)
-        assert scores[-1] <= scores[0] + 1e-9, \
-            f"Final score {scores[-1]:.4f} worse than initial {scores[0]:.4f}"
-
-    def test_improvement_on_constant_data(self):
-        """Constant data is trivial — score should be near zero quickly."""
-        data = _constant_data(60, value=42.0)
-        scores, _ = self._run_training_loop(data, iterations=5)
-        assert scores[-1] < 2.0, f"Constant data score should be near 0, got {scores[-1]:.4f}"
-
-    def test_improvement_on_noisy_data(self):
-        """Noisy data — score should still decrease over training."""
-        rng = np.random.default_rng(42)
-        values = [50.0 + 0.5 * i + rng.normal(0, 3) for i in range(100)]
-        data = _make_df(values)
-        scores, improvements = self._run_training_loop(data, iterations=12)
-        # At least the score should be finite and non-negative
-        assert all(s >= 0 and s < np.inf for s in scores)
-        # Final should be <= initial (or very close)
-        assert scores[-1] <= scores[0] + 1e-9
-
-    def test_compare_returns_false_for_same_model(self):
-        """Comparing a model against itself — pilot can't beat stable with same score."""
-        import copy
-        data = _linear_data(60, slope=1.0, noise=0.5)
-        adapter = XgbAdapter()
-        adapter.fit(data=data)
-        clone = copy.deepcopy(adapter)
-        # Same model vs itself: thisScore == otherScore → not improved
-        assert adapter.compare(clone) == False
-
-    def test_hyperparameters_change_each_iteration(self):
-        """Each fit() should mutate hyperparameters."""
-        data = _linear_data(60)
-        adapter = XgbAdapter()
-
-        adapter.fit(data=data)
-        params_1 = dict(adapter.hyperparameters)
-
-        adapter.fit(data=data)
-        params_2 = dict(adapter.hyperparameters)
-
-        # At least some params should differ (mutation is random)
-        changed = sum(1 for k in XgbAdapter.paramBounds()
-                      if params_1[k] != params_2[k])
-        assert changed > 0, "Hyperparameters should change between fit() calls"
-
-    def test_training_loop_with_growing_data(self):
-        """Simulate data arriving over time — each size gets its own training loop."""
-        import copy
-
-        rng_data = np.random.default_rng(42)
-        all_values = [float(i) + rng_data.normal(0, 1) for i in range(100)]
-        scores_at_size = {}
-
-        for size in [20, 40, 60, 80, 100]:
-            data = _make_df(all_values[:size])
-            # Run a mini training loop at each data size
-            stable = XgbAdapter()
-            stable.fit(data=data)
-            for _ in range(3):
-                pilot = XgbAdapter()
-                pilot.fit(data=data)
-                if pilot.compare(stable):
-                    stable = copy.deepcopy(pilot)
-            scores_at_size[size] = stable.score()
-
-        # All scores should be finite
-        for size, score in scores_at_size.items():
-            assert score < np.inf, f"Score at size {size} is inf"
-            assert score >= 0, f"Score at size {size} is negative"
