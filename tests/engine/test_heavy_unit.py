@@ -679,6 +679,25 @@ class TestXgbTrainsEachTurn:
         adapter.fit(data=data)
         assert adapter.horizonSeconds is None
 
+    @pytest.mark.parametrize('freq, hours', [('1h', 1), ('3h', 3), ('10min', 1 / 6)])
+    def test_with_no_horizon_the_forecast_is_for_the_next_value_at_the_streams_own_cadence(self, freq, hours):
+        # What central's switch asks for (predict_every_value): the neuron passes no horizon.
+        data, adapter = _make_df(_temperature(3, 500), freq=freq), XgbAdapter()
+        adapter.fit(data=data, horizonSeconds=DAY)
+        last = float(data['value'].iloc[-1])
+        # Trained for central's horizon: not used for the next value, the last value stands in.
+        assert adapter.predict(data=data)['pred'].iloc[0] == last
+        adapter.fit(data=data)
+        assert adapter.horizonSeconds is None and adapter.model is not None
+        adapter.belowFloor = False      # whatever the check said: the forecast is the model's
+        forecast = adapter.predict(data=data)
+        ahead = forecast['date_time'].iloc[0] - pd.Timestamp(adapter.dataset.index[-1])
+        assert ahead == pd.Timedelta(hours=hours)
+        assert np.isfinite(forecast['pred'].iloc[0])
+        assert forecast['pred'].iloc[0] != last
+        # And back: the next value's model is not used for central's horizon.
+        assert adapter.predict(data=data, horizonSeconds=DAY)['pred'].iloc[0] == last
+
     @pytest.mark.parametrize('belowFloor', [True, False])
     def test_a_restart_keeps_the_verdict_and_the_forecast(self, tmp_path, belowFloor):
         data, adapter = _hourly(_temperature(3, 500)), XgbAdapter()

@@ -78,6 +78,7 @@ def make_fake(rows):
     fake._backfillRelayHistory = lambda *a, **k: StartupDag._backfillRelayHistory(fake, *a, **k)
     fake._networkPlan = {'publisher': 'central-pub'}
     fake._networkIsCentrals = lambda p: StartupDag._networkIsCentrals(fake, p)
+    fake._networkEveryValue = lambda: StartupDag._networkEveryValue(fake)
     fake._networkHorizon = lambda p: StartupDag._networkHorizon(fake, p)
     fake.BACKFILL_BELOW = StartupDag.BACKFILL_BELOW
     fake._centralStreamUuids = {}
@@ -179,6 +180,22 @@ def test_centrals_streams_aim_at_its_horizon_and_others_at_the_next_value():
     fake._networkPlan = {'publisher': 'provider'}
     StartupDag._relayPredict(fake, 'btc', 'provider', obs, 1.0)
     assert [m.horizonSeconds for m in engine.streamModels.values()] == [24 * 3600] * 2
+
+
+def test_centrals_streams_aim_at_the_next_value_while_central_has_every_value_predicted():
+    fake, engine = make_fake([])
+    obs = types.SimpleNamespace(timestamp=BASE, value=1.0, seq_num=1)
+    StartupDag._relayPredict(fake, 'btc', 'central-pub', obs, 1.0)
+    assert [m.horizonSeconds for m in engine.streamModels.values()] == [24 * 3600]
+    # Central turns it on: the same model, now for the next value.
+    fake._networkPlan = {'publisher': 'central-pub', 'predict_every_value': True}
+    StartupDag._relayPredict(fake, 'btc', 'central-pub', obs, 1.0)
+    assert [m.horizonSeconds for m in engine.streamModels.values()] == [None]
+    # And off again. Only True turns it on.
+    for off in (False, None, 'true', 1):
+        fake._networkPlan = {'publisher': 'central-pub', 'predict_every_value': off}
+        StartupDag._relayPredict(fake, 'btc', 'central-pub', obs, 1.0)
+        assert [m.horizonSeconds for m in engine.streamModels.values()] == [24 * 3600]
 
 
 def test_a_relay_model_that_starts_with_history_is_trained(monkeypatch):

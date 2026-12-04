@@ -1617,6 +1617,33 @@ class TestOncePerDay:
         assert self._at(harness, monkeypatch, 2, 9, 6) == 2     # the next day's one
         assert harness.calls == [False, True, False, False, False, True]
 
+    def test_centrals_stream_is_predicted_on_every_value_while_central_says_so(self, harness, monkeypatch):
+        self._setup(harness, publisher='central-pub')
+        harness._networkPlan['predict_every_value'] = True
+        assert self._at(harness, monkeypatch, 1, 3, 1) == 1     # before its hour too
+        assert self._at(harness, monkeypatch, 1, 5, 2) == 2
+        assert self._at(harness, monkeypatch, 1, 6, 3) == 3
+        harness._networkPlan['predict_every_value'] = False     # central turns it off: once a day again
+        assert self._at(harness, monkeypatch, 1, 7, 4) == 3     # today's is made already
+        assert self._at(harness, monkeypatch, 2, 5, 5) == 4
+        assert harness.calls == [True, True, True, False, True]
+
+    def test_the_switch_comes_from_central_and_only_true_turns_it_on(self, harness):
+        config = {'max_streams': 60, 'stream_publisher_pubkey': 'central-pub', 'keep': 2}
+        harness.server = _Central([])
+        for told, on in ((True, True), (False, False), ('true', False), (1, False), (None, False)):
+            harness.server.config = dict(config, predict_every_value=told)
+            asyncio.run(harness._networkRefreshPlan())
+            assert harness._networkEveryValue() is on
+        harness.server.config = config                          # an older central does not say
+        asyncio.run(harness._networkRefreshPlan())
+        assert harness._networkEveryValue() is False
+        assert harness._networkHorizon('central-pub') == 24 * 3600
+        harness.server.config = dict(config, predict_every_value=True)
+        asyncio.run(harness._networkRefreshPlan())
+        assert harness._networkHorizon('central-pub') is None   # the next value, at the stream's cadence
+        assert harness._networkHorizon('someone-else') is None
+
     def test_another_providers_stream_is_predicted_on_every_value(self, harness, monkeypatch):
         self._setup(harness, publisher='someone-else')
         assert self._at(harness, monkeypatch, 1, 3, 1, publisher='someone-else') == 1

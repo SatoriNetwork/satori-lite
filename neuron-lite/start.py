@@ -446,6 +446,9 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             plan['streams'] = cfg.get('streams')
             # How many of them to predict; None from an older central: all.
             plan['streams_a_day'] = cfg.get('streams_a_day')
+            # Central's switch: predict each value of its streams, for the next
+            # one. Off, and from an older central: once a day, at its horizon.
+            plan['predict_every_value'] = cfg.get('predict_every_value') is True
         try:
             rows = await asyncio.to_thread(
                 self.server.getRelays, self.nostrPubkey)
@@ -1667,20 +1670,29 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         publisher = (self._networkPlan or {}).get('publisher')
         return bool(publisher) and provider_pubkey == publisher
 
+    def _networkEveryValue(self) -> bool:
+        """Whether central has its streams predicted on every value, for the
+        next one (`predict_every_value` in /peer/relay-config). Off: once a
+        UTC day, at central's horizon."""
+        return (self._networkPlan or {}).get('predict_every_value') is True
+
     def _networkHorizon(self, provider_pubkey: str):
         """How far ahead to predict this provider's streams, in seconds. Central
-        scores its own at its horizon; None, the next value, is what bounties
-        on another provider's streams score."""
+        scores its own at its horizon; None, the next value at the stream's own
+        cadence, is what bounties on another provider's streams score, and
+        central's too while it has every value predicted."""
         from satoriengine.veda.engine import CENTRAL_HORIZON_SECONDS
         return (CENTRAL_HORIZON_SECONDS
-                if self._networkIsCentrals(provider_pubkey) else None)
+                if self._networkIsCentrals(provider_pubkey)
+                and not self._networkEveryValue() else None)
 
     def _networkPredictionDue(self, stream_name: str, provider_pubkey: str) -> bool:
         """Whether a value of this stream gets a forecast. Central scores a
         peer's first prediction of each of its streams a UTC day, so one of
         central's is predicted once a day, on the first value at or after this
-        neuron's hour; another provider's stream on every value."""
-        if not self._networkIsCentrals(provider_pubkey):
+        neuron's hour; another provider's stream on every value, and central's
+        too while central says so (_networkEveryValue)."""
+        if not self._networkIsCentrals(provider_pubkey) or self._networkEveryValue():
             return True
         now = self._utcNow()
         if now.hour < self._networkPredictHour():

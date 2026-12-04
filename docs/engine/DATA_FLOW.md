@@ -251,7 +251,15 @@ top of the predicted value's clock hour plus 24 hours** (`central-lite`
 |---|---|
 | HTTP path (`createFromServer`'s default) | `CENTRAL_HORIZON_SECONDS`, 24 h |
 | Relay path, central's publisher | 24 h |
+| Relay path, central's publisher, while central has every value predicted | `None`, the next value |
 | Relay path, another provider (its bounties score the next value) | `None`, the next value |
+
+Central's switch `predict_every_value` (`/peer/relay-config`, a network setting,
+off by default) is read at the neuron's hourly pass (`_networkEveryValue` in
+`neuron-lite/start.py`). Off: each of central's streams is predicted once a UTC
+day, 24 h ahead. On: every value is predicted, for the stream's next value at
+its own cadence. A model trained for one of the two is not used for the other:
+the last value stands in until the next training turn.
 
 `_runForecast` asks the adapter once, on the observed values alone:
 `model.predict(data, horizonSeconds=...)`; training passes the same to `fit`. A
