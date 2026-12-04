@@ -242,16 +242,33 @@ Called by `XgbAdapter._manageData` on every `fit` / `predict`. Takes the
 
 ### B.9 What a forecast aims at
 
-Central judges a prediction against the stream's **first value at or after the
-top of the predicted value's clock hour plus 24 hours** (`central-lite`
-`src/scripts/games.py`, `DAILY.target_from`), whatever the stream's cadence.
+Central judges a prediction by the rules of the stream's game (`central-lite`
+`src/scripts/games.py`): against the stream's **first value at or after the top
+of the predicted value's clock hour plus the game's target delay**, whatever the
+stream's cadence. The one game today, daily, has a target delay of 24 hours.
 `StreamModel.horizonSeconds` says what a model aims at:
 
 | Model | `horizonSeconds` |
 |---|---|
 | HTTP path (`createFromServer`'s default) | `CENTRAL_HORIZON_SECONDS`, 24 h |
-| Relay path, central's publisher | 24 h |
+| Relay path, central's publisher | the game's `target_delay_seconds` (daily: 24 h) |
 | Relay path, another provider (its bounties score the next value) | `None`, the next value |
+
+**The game's rules come from central** (`/peer/relay-config`: `game_types`, the
+rules of each game type in seconds; `default_game`; and on each stream its
+`games`, the default one first). The neuron keeps them in its plan and predicts
+a stream by its first game (`_networkGameRules` in `neuron-lite/start.py`):
+
+- `target_delay_seconds` is the model's horizon (`_networkHorizon`).
+- `period_seconds` is how often it predicts: once a period, on the first value
+  at or after the neuron's own place in it (`_networkPredictionDue`; the daily
+  game on an hourly stream: once a UTC day, from its hour). A place is as long
+  as `prediction_window_seconds`, or the stream's cadence when that is longer,
+  so a stream slower than an hour is predicted too.
+- With no rules it can use (an older central), the daily game's stand.
+
+A model trained for one horizon is not used for another: when a game's rule
+changes, the last value stands in until the next training turn.
 
 `_runForecast` asks the adapter once, on the observed values alone:
 `model.predict(data, horizonSeconds=...)`; training passes the same to `fit`. A

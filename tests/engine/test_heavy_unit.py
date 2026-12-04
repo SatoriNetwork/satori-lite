@@ -679,6 +679,24 @@ class TestXgbTrainsEachTurn:
         adapter.fit(data=data)
         assert adapter.horizonSeconds is None
 
+    @pytest.mark.parametrize('freq, horizon', [('1h', 3600), ('1h', 3 * 3600), ('3h', 3 * 3600), ('10min', 3600)])
+    def test_a_games_own_horizon_is_what_the_model_aims_at(self, freq, horizon):
+        # A game says how far ahead a prediction is judged (central's games.py); the daily game: DAY.
+        data, adapter = _make_df(_temperature(3, 500), freq=freq), XgbAdapter()
+        adapter.fit(data=data, horizonSeconds=DAY)
+        last = float(data['value'].iloc[-1])
+        # Trained for the daily game: not used for another horizon, the last value stands in.
+        assert adapter.predict(data=data, horizonSeconds=horizon)['pred'].iloc[0] == last
+        adapter.fit(data=data, horizonSeconds=horizon)
+        assert adapter.horizonSeconds == horizon and adapter.model is not None
+        adapter.belowFloor = False      # whatever the check said: the forecast is the model's
+        forecast = adapter.predict(data=data, horizonSeconds=horizon)
+        ahead = forecast['date_time'].iloc[0] - pd.Timestamp(adapter.dataset.index[-1])
+        assert ahead == pd.Timedelta(seconds=horizon)
+        assert np.isfinite(forecast['pred'].iloc[0]) and forecast['pred'].iloc[0] != last
+        # And back: this horizon's model is not used for the daily game's.
+        assert adapter.predict(data=data, horizonSeconds=DAY)['pred'].iloc[0] == last
+
     @pytest.mark.parametrize('belowFloor', [True, False])
     def test_a_restart_keeps_the_verdict_and_the_forecast(self, tmp_path, belowFloor):
         data, adapter = _hourly(_temperature(3, 500)), XgbAdapter()

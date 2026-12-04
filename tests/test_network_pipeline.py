@@ -1595,7 +1595,7 @@ class TestOncePerDay:
         h.networkDB.subscribe({'stream_name': 'bitcoin', 'nostr_pubkey': publisher}, 'wss://relay1')
         h.networkDB.add_publication('bitcoin_pred', source_stream_name='bitcoin',
                                     source_provider_pubkey=publisher)
-        h._networkPredictHour = lambda: hour
+        h._networkPredictSlot = lambda slots: hour % slots
         h.calls = []
         h._relayPredict = lambda *a, **k: h.calls.append(k.get('predict', True))
 
@@ -1616,6 +1616,65 @@ class TestOncePerDay:
         assert self._at(harness, monkeypatch, 2, 4, 5) == 1     # the next day, before its hour
         assert self._at(harness, monkeypatch, 2, 9, 6) == 2     # the next day's one
         assert harness.calls == [False, True, False, False, False, True]
+
+    DAILY = {'prediction_window_seconds': 3600, 'target_delay_seconds': 86400, 'period_seconds': 86400}
+
+    def _central_tells(self, h, rules, cadence=3600):
+        h._networkPlan.update(game_types={'game': rules}, default_game='game',
+                              streams=[{'name': 'bitcoin', 'cadence_seconds': cadence, 'games': ['game']}])
+
+    def test_the_daily_games_rules_from_central_give_the_same_once_a_day(self, harness, monkeypatch):
+        self._setup(harness, publisher='central-pub')
+        self._central_tells(harness, self.DAILY)
+        assert self._at(harness, monkeypatch, 1, 3, 1) == 0
+        assert self._at(harness, monkeypatch, 1, 5, 2) == 1
+        assert self._at(harness, monkeypatch, 1, 6, 3) == 1
+        assert self._at(harness, monkeypatch, 1, 23, 4) == 1
+        assert self._at(harness, monkeypatch, 2, 4, 5) == 1
+        assert self._at(harness, monkeypatch, 2, 9, 6) == 2
+        assert harness.calls == [False, True, False, False, False, True]
+
+    def test_a_game_with_a_shorter_period_is_predicted_once_each_period(self, harness, monkeypatch):
+        # Every 3 hours, on an hourly stream: 3 places of an hour, this neuron's the third (5 % 3).
+        self._setup(harness, publisher='central-pub')
+        self._central_tells(harness, {'prediction_window_seconds': 3600, 'target_delay_seconds': 3 * 3600,
+                                      'period_seconds': 3 * 3600})
+        made = [self._at(harness, monkeypatch, 1, hour, hour + 1) for hour in range(9)]
+        assert made == [0, 0, 1, 1, 1, 2, 2, 2, 3]
+        assert harness._networkHorizon('bitcoin', 'central-pub') == 3 * 3600
+        # Every value, for the next one: a period of an hour is one place, every neuron's.
+        self._central_tells(harness, {'prediction_window_seconds': 1800, 'target_delay_seconds': 3600,
+                                      'period_seconds': 3600})
+        assert [self._at(harness, monkeypatch, 2, hour, 20 + hour) for hour in range(3)] == [4, 5, 6]
+
+    def test_a_stream_slower_than_an_hour_is_predicted_whatever_the_neurons_hour(self, harness, monkeypatch):
+        # A daily stream in the daily game: its one value of the day, at any hour, is the one to predict.
+        self._setup(harness, publisher='central-pub', hour=20)
+        self._central_tells(harness, self.DAILY, cadence=86400)
+        assert self._at(harness, monkeypatch, 1, 0, 1) == 1
+        assert self._at(harness, monkeypatch, 2, 0, 2) == 2
+        # Every 3 hours: 8 places of 3 hours, this neuron's the fifth (20 % 8 = 4): from 12:00.
+        self._central_tells(harness, self.DAILY, cadence=3 * 3600)
+        assert [self._at(harness, monkeypatch, 3, hour, 10 + hour) for hour in (0, 3, 6, 9, 12, 15)] == [
+            2, 2, 2, 2, 3, 3]
+
+    def test_the_games_come_from_central_and_stay_when_it_is_down(self, harness):
+        quick = {'prediction_window_seconds': 1800, 'target_delay_seconds': 3600, 'period_seconds': 3600}
+        config = {'max_streams': 60, 'stream_publisher_pubkey': 'central-pub', 'keep': 2,
+                  'game_types': {'quick': quick}, 'default_game': 'quick',
+                  'streams': [{'name': 'bitcoin', 'cadence_seconds': 3600, 'games': ['quick']}]}
+        harness.server = _Central([], config=config)
+        asyncio.run(harness._networkRefreshPlan())
+        assert harness._networkGameRules('bitcoin') == quick
+        assert harness._networkHorizon('bitcoin', 'central-pub') == 3600
+        harness.server.down = True                                      # the plan it saved stands
+        harness._networkPlan = {}
+        asyncio.run(harness._networkRefreshPlan())
+        assert harness._networkGameRules('bitcoin') == quick
+        older = {k: v for k, v in config.items() if k not in ('game_types', 'default_game')}
+        harness.server = _Central([], config=older)                     # an older central: no games told
+        asyncio.run(harness._networkRefreshPlan())
+        assert harness._networkHorizon('bitcoin', 'central-pub') == 24 * 3600
 
     def test_another_providers_stream_is_predicted_on_every_value(self, harness, monkeypatch):
         self._setup(harness, publisher='someone-else')

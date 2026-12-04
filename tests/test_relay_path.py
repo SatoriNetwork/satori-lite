@@ -78,7 +78,9 @@ def make_fake(rows):
     fake._backfillRelayHistory = lambda *a, **k: StartupDag._backfillRelayHistory(fake, *a, **k)
     fake._networkPlan = {'publisher': 'central-pub'}
     fake._networkIsCentrals = lambda p: StartupDag._networkIsCentrals(fake, p)
-    fake._networkHorizon = lambda p: StartupDag._networkHorizon(fake, p)
+    fake._networkListed = lambda n: StartupDag._networkListed(fake, n)
+    fake._networkGameRules = lambda n: StartupDag._networkGameRules(fake, n)
+    fake._networkHorizon = lambda n, p: StartupDag._networkHorizon(fake, n, p)
     fake.BACKFILL_BELOW = StartupDag.BACKFILL_BELOW
     fake._centralStreamUuids = {}
     fake._backfillCentralHistory = lambda *a: StartupDag._backfillCentralHistory(fake, *a)
@@ -174,11 +176,50 @@ def test_centrals_streams_aim_at_its_horizon_and_others_at_the_next_value():
     assert [m.horizonSeconds for m in engine.streamModels.values()] == [24 * 3600, None]
     # Central's key not known yet: no provider is central's.
     fake._networkPlan = {}
-    assert fake._networkHorizon(None) is None
+    assert fake._networkHorizon('btc', None) is None
     # It came after the model was made.
     fake._networkPlan = {'publisher': 'provider'}
     StartupDag._relayPredict(fake, 'btc', 'provider', obs, 1.0)
     assert [m.horizonSeconds for m in engine.streamModels.values()] == [24 * 3600] * 2
+
+
+def test_one_of_centrals_streams_aims_as_far_ahead_as_its_game_says():
+    fake, engine = make_fake([])
+    obs = types.SimpleNamespace(timestamp=BASE, value=1.0, seq_num=1)
+    quick = {'prediction_window_seconds': 1800, 'target_delay_seconds': 3 * 3600, 'period_seconds': 3 * 3600}
+    daily = {'prediction_window_seconds': 3600, 'target_delay_seconds': 24 * 3600, 'period_seconds': 24 * 3600}
+    fake._networkPlan = {
+        'publisher': 'central-pub', 'game_types': {'daily': daily, 'quick': quick}, 'default_game': 'daily',
+        'streams': [{'name': 'btc', 'cadence_seconds': 3600, 'games': ['quick', 'daily']},
+                    {'name': 'eth', 'cadence_seconds': 3600, 'games': []}]}
+    StartupDag._relayPredict(fake, 'btc', 'central-pub', obs, 1.0)      # its first game's
+    StartupDag._relayPredict(fake, 'eth', 'central-pub', obs, 1.0)      # names none: the default game's
+    StartupDag._relayPredict(fake, 'btc', 'provider', obs, 1.0)         # not central's: the next value
+    assert [m.horizonSeconds for m in engine.streamModels.values()] == [3 * 3600, 24 * 3600, None]
+    # Central changes the game's rule: the same model aims at the new target from its next value.
+    fake._networkPlan['game_types']['quick'] = dict(quick, target_delay_seconds=6 * 3600)
+    StartupDag._relayPredict(fake, 'btc', 'central-pub', obs, 1.0)
+    assert list(engine.streamModels.values())[0].horizonSeconds == 6 * 3600
+
+
+def test_without_rules_that_can_be_used_the_daily_games_stand():
+    fake, _ = make_fake([])
+    daily = {'target_delay_seconds': 24 * 3600, 'period_seconds': 24 * 3600, 'prediction_window_seconds': 3600}
+    assert fake._networkGameRules('btc') == daily                       # an older central tells none
+    good = {'prediction_window_seconds': 1800, 'target_delay_seconds': 3600, 'period_seconds': 3600}
+    listed = [{'name': 'btc', 'cadence_seconds': 3600, 'games': ['quick']}]
+    fake._networkPlan = {'publisher': 'central-pub', 'game_types': {'quick': good}, 'streams': listed}
+    assert fake._networkGameRules('btc') == good
+    assert fake._networkGameRules('eth') == daily                       # not listed, and no default game told
+    for bad in (None, 'quick', {}, dict(good, period_seconds=0), dict(good, target_delay_seconds=-1),
+                dict(good, target_delay_seconds='3600'), dict(good, period_seconds=True),
+                dict(good, prediction_window_seconds=1.5),
+                {k: v for k, v in good.items() if k != 'prediction_window_seconds'}):
+        fake._networkPlan = {'publisher': 'central-pub', 'game_types': {'quick': bad}, 'streams': listed}
+        assert fake._networkGameRules('btc') == daily, bad
+    for types_told in (None, [], 'daily', {'other': good}):             # the named game is not among them
+        fake._networkPlan = {'publisher': 'central-pub', 'game_types': types_told, 'streams': listed}
+        assert fake._networkGameRules('btc') == daily
 
 
 def test_a_relay_model_that_starts_with_history_is_trained(monkeypatch):

@@ -446,6 +446,11 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             plan['streams'] = cfg.get('streams')
             # How many of them to predict; None from an older central: all.
             plan['streams_a_day'] = cfg.get('streams_a_day')
+            # The rules of central's games, by game type, and the one to
+            # predict a stream by when it names none; None from an older
+            # central: the daily game's as known here (_networkGameRules).
+            plan['game_types'] = cfg.get('game_types')
+            plan['default_game'] = cfg.get('default_game')
         try:
             rows = await asyncio.to_thread(
                 self.server.getRelays, self.nostrPubkey)
@@ -1655,39 +1660,83 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         from datetime import datetime, timezone
         return datetime.now(timezone.utc)
 
-    def _networkPredictHour(self) -> int:
-        """The UTC hour from which this neuron predicts central's streams each
-        day: its key's, so the network's predictions spread over the day."""
+    def _networkPredictSlot(self, slots: int) -> int:
+        """This neuron's place among `slots` equal parts of a game's period:
+        its key's, so the network's predictions spread over the period."""
         import hashlib
         digest = hashlib.sha256(f'predict-hour|{self.nostrPubkey}'.encode()).digest()
-        return int.from_bytes(digest[:8], 'big') % 24
+        return int.from_bytes(digest[:8], 'big') % slots
+
+    def _networkPredictHour(self) -> int:
+        """The UTC hour from which this neuron predicts a stream of the daily
+        game each day: its place among the day's 24 hours."""
+        return self._networkPredictSlot(24)
+
+    def _networkListed(self, stream_name: str) -> dict:
+        """What central's list says of this stream (its cadence and games), or {}."""
+        return next((s for s in (self._networkPlan or {}).get('streams') or []
+                     if isinstance(s, dict) and s.get('name') == stream_name), {})
+
+    def _networkGameRules(self, stream_name: str) -> dict:
+        """The rules this neuron predicts one of central's streams by, in
+        seconds: `target_delay_seconds`, how far ahead a prediction is judged;
+        `period_seconds`, the period a peer's first prediction counts for;
+        `prediction_window_seconds`, how long after a value a prediction of it
+        counts. They are those of the stream's first game (central names its
+        default one first), of central's default game when the stream names
+        none (/peer/relay-config: `game_types`, `default_game`, a stream's
+        `games`). When central tells none that can be used (an older
+        central), they are the daily game's as known here."""
+        plan = self._networkPlan or {}
+        named = self._networkListed(stream_name).get('games')
+        name = named[0] if isinstance(named, list) and named else plan.get('default_game')
+        types = plan.get('game_types')
+        rules = types.get(name) if isinstance(types, dict) and isinstance(name, str) else None
+        keys = ('target_delay_seconds', 'period_seconds', 'prediction_window_seconds')
+        if isinstance(rules, dict) and all(
+                isinstance(rules.get(k), int) and not isinstance(rules.get(k), bool)
+                and rules[k] > 0 for k in keys):
+            return rules
+        from satoriengine.veda.engine import CENTRAL_HORIZON_SECONDS
+        return {'target_delay_seconds': CENTRAL_HORIZON_SECONDS,
+                'period_seconds': 24 * 3600, 'prediction_window_seconds': 3600}
 
     def _networkIsCentrals(self, provider_pubkey: str) -> bool:
         """Whether this provider is central's stream publisher."""
         publisher = (self._networkPlan or {}).get('publisher')
         return bool(publisher) and provider_pubkey == publisher
 
-    def _networkHorizon(self, provider_pubkey: str):
-        """How far ahead to predict this provider's streams, in seconds. Central
-        scores its own at its horizon; None, the next value, is what bounties
-        on another provider's streams score."""
-        from satoriengine.veda.engine import CENTRAL_HORIZON_SECONDS
-        return (CENTRAL_HORIZON_SECONDS
-                if self._networkIsCentrals(provider_pubkey) else None)
+    def _networkHorizon(self, stream_name: str, provider_pubkey: str):
+        """How far ahead to predict this stream, in seconds. One of central's
+        is judged as far ahead as its game says (_networkGameRules; the daily
+        game: 24 h); None, the next value, is what bounties on another
+        provider's streams score."""
+        if not self._networkIsCentrals(provider_pubkey):
+            return None
+        return self._networkGameRules(stream_name)['target_delay_seconds']
 
     def _networkPredictionDue(self, stream_name: str, provider_pubkey: str) -> bool:
         """Whether a value of this stream gets a forecast. Central scores a
-        peer's first prediction of each of its streams a UTC day, so one of
-        central's is predicted once a day, on the first value at or after this
-        neuron's hour; another provider's stream on every value."""
+        peer's first prediction of one of its streams in each period of the
+        stream's game (the daily game: a UTC day), so one of central's is
+        predicted once a period, on the first value at or after this neuron's
+        place in it (the daily game on an hourly stream: its hour); another
+        provider's stream on every value. A place is as long as the game's
+        prediction window, or the stream's cadence when that is longer, so
+        that a value arrives in every place."""
         if not self._networkIsCentrals(provider_pubkey):
             return True
-        now = self._utcNow()
-        if now.hour < self._networkPredictHour():
+        rules = self._networkGameRules(stream_name)
+        period = rules['period_seconds']
+        cadence = self._networkListed(stream_name).get('cadence_seconds')
+        place = max(rules['prediction_window_seconds'],
+                    cadence if isinstance(cadence, int) and not isinstance(cadence, bool) else 0)
+        now = self._utcNow().timestamp()
+        start = now // period * period      # as central counts periods, from 1970
+        slots = max(int(period // place), 1)
+        if now < start + self._networkPredictSlot(slots) * place:
             return False
-        day = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        return not self.networkDB.predicted_since(
-            stream_name, provider_pubkey, day.timestamp())
+        return not self.networkDB.predicted_since(stream_name, provider_pubkey, start)
 
     def _relayPredict(self, stream_name: str, provider_pubkey: str,
                       observation, numeric_value: float, predict: bool = True):
@@ -1722,7 +1771,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 engine.streamModels[sub_uuid] = model
 
         # Each time: central's publisher key may have come after the model.
-        model.horizonSeconds = self._networkHorizon(provider_pubkey)
+        model.horizonSeconds = self._networkHorizon(stream_name, provider_pubkey)
 
         epoch = self._safeEpoch(observation.timestamp)
         if epoch is None:
@@ -1772,7 +1821,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 subscriptionStream=subscriptionStream,
                 storage=engine.storage,
                 sink='relay',
-                horizonSeconds=self._networkHorizon(provider_pubkey))
+                horizonSeconds=self._networkHorizon(stream_name, provider_pubkey))
             # One that starts with enough history for a trained model: the
             # engine queues only those that reach it later.
             model.run_forever()
