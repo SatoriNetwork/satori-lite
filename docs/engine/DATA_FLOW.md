@@ -266,6 +266,10 @@ a stream by its first game (`_networkGameRules` in `neuron-lite/start.py`):
   as `prediction_window_seconds`, or the stream's cadence when that is longer,
   so a stream slower than an hour is predicted too.
 - With no rules it can use (an older central), the daily game's stand.
+- A prediction published to the relays names the game it was made by (`game`
+  in the event's content, `_networkGame`), so central counts it in that game's
+  contests. Made by the daily game's rules as known here, it names none, and
+  central counts it in the stream's default game.
 
 A model trained for one horizon is not used for another: when a game's rule
 changes, the last value stands in until the next training turn.

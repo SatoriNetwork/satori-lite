@@ -1549,7 +1549,11 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 f'({method})', color='cyan')
             # Publish prediction to all connected relays
             pred_stream = stream_name + '_pred'
-            await self._networkPublishObservation(pred_stream, value_str)
+            # One of central's streams: the prediction names the game it was
+            # made by, so central counts it in that game's contests.
+            game = (self._networkGame(stream_name)[0]
+                    if self._networkIsCentrals(provider_pubkey) else None)
+            await self._networkPublishObservation(pred_stream, value_str, game=game)
             await asyncio.to_thread(
                 self.networkDB.mark_prediction_published, pred_id)
         except Exception as e:
@@ -1687,6 +1691,13 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         none (/peer/relay-config: `game_types`, `default_game`, a stream's
         `games`). When central tells none that can be used (an older
         central), they are the daily game's as known here."""
+        return self._networkGame(stream_name)[1]
+
+    def _networkGame(self, stream_name: str) -> tuple:
+        """(name, rules) of the game this neuron predicts one of central's
+        streams by (_networkGameRules). The name is None when the rules are
+        the daily game's as known here: its prediction then names no game,
+        and central counts it in the stream's default game."""
         plan = self._networkPlan or {}
         named = self._networkListed(stream_name).get('games')
         name = named[0] if isinstance(named, list) and named else plan.get('default_game')
@@ -1696,10 +1707,10 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         if isinstance(rules, dict) and all(
                 isinstance(rules.get(k), int) and not isinstance(rules.get(k), bool)
                 and rules[k] > 0 for k in keys):
-            return rules
+            return name, rules
         from satoriengine.veda.engine import CENTRAL_HORIZON_SECONDS
-        return {'target_delay_seconds': CENTRAL_HORIZON_SECONDS,
-                'period_seconds': 24 * 3600, 'prediction_window_seconds': 3600}
+        return None, {'target_delay_seconds': CENTRAL_HORIZON_SECONDS,
+                      'period_seconds': 24 * 3600, 'prediction_window_seconds': 3600}
 
     def _networkIsCentrals(self, provider_pubkey: str) -> bool:
         """Whether this provider is central's stream publisher."""
@@ -3747,8 +3758,10 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 logging.warning(
                     f'Network: announce failed {pub["stream_name"]}: {e}')
 
-    async def _networkPublishObservation(self, stream_name: str, value) -> int:
-        """Publish an observation to all connected relays.
+    async def _networkPublishObservation(self, stream_name: str, value,
+                                         game: Union[str, None] = None) -> int:
+        """Publish an observation to all connected relays. `game` is the
+        game a prediction of one of central's streams is for (_networkGame).
 
         Returns the number of relays that accepted the publish. Zero means
         the seq_num advanced locally but nothing reached the network — the
@@ -3774,7 +3787,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             stream_name=stream_name,
             timestamp=int(time.time()),
             value=value,
-            seq_num=seq_num)
+            seq_num=seq_num,
+            **({'game': game} if game else {}))
         source = {}
         if pub.get('source_stream_name'):
             source['source_stream_name'] = pub['source_stream_name']

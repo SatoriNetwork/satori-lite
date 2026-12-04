@@ -79,6 +79,7 @@ def make_fake(rows):
     fake._networkPlan = {'publisher': 'central-pub'}
     fake._networkIsCentrals = lambda p: StartupDag._networkIsCentrals(fake, p)
     fake._networkListed = lambda n: StartupDag._networkListed(fake, n)
+    fake._networkGame = lambda n: StartupDag._networkGame(fake, n)
     fake._networkGameRules = lambda n: StartupDag._networkGameRules(fake, n)
     fake._networkHorizon = lambda n, p: StartupDag._networkHorizon(fake, n, p)
     fake.BACKFILL_BELOW = StartupDag.BACKFILL_BELOW
@@ -220,6 +221,10 @@ def test_without_rules_that_can_be_used_the_daily_games_stand():
     for types_told in (None, [], 'daily', {'other': good}):             # the named game is not among them
         fake._networkPlan = {'publisher': 'central-pub', 'game_types': types_told, 'streams': listed}
         assert fake._networkGameRules('btc') == daily
+    # A prediction names its game only when it was made by rules central told.
+    assert fake._networkGame('btc') == (None, daily)
+    fake._networkPlan = {'publisher': 'central-pub', 'game_types': {'quick': good}, 'streams': listed}
+    assert fake._networkGame('btc') == ('quick', good)
 
 
 def test_a_relay_model_that_starts_with_history_is_trained(monkeypatch):

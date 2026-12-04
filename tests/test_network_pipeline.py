@@ -1634,6 +1634,25 @@ class TestOncePerDay:
         assert self._at(harness, monkeypatch, 2, 9, 6) == 2
         assert harness.calls == [False, True, False, False, False, True]
 
+    def test_a_prediction_names_the_game_it_was_made_by(self, harness, monkeypatch):
+        self._setup(harness, publisher='central-pub')
+        relay = mock.AsyncMock()
+        harness._networkClients['wss://relay1'] = relay
+        assert self._at(harness, monkeypatch, 1, 5, 1) == 1     # central tells no games: it names none
+        self._central_tells(harness, self.DAILY)
+        assert self._at(harness, monkeypatch, 2, 5, 2) == 2     # by the rules of the game central named
+        sent = [call[0][0] for call in relay.publish_observation.call_args_list]
+        assert [(o.stream_name, o.game) for o in sent] == [('bitcoin_pred', None), ('bitcoin_pred', 'game')]
+        assert 'game' not in sent[0].to_dict() and sent[1].to_dict()['game'] == 'game'
+
+    def test_a_prediction_of_another_providers_stream_names_no_game(self, harness, monkeypatch):
+        self._setup(harness, publisher='someone-else')
+        self._central_tells(harness, self.DAILY)                # central has a stream of the same name
+        relay = mock.AsyncMock()
+        harness._networkClients['wss://relay1'] = relay
+        assert self._at(harness, monkeypatch, 1, 5, 1, publisher='someone-else') == 1
+        assert relay.publish_observation.call_args[0][0].game is None
+
     def test_a_game_with_a_shorter_period_is_predicted_once_each_period(self, harness, monkeypatch):
         # Every 3 hours, on an hourly stream: 3 places of an hour, this neuron's the third (5 % 3).
         self._setup(harness, publisher='central-pub')
