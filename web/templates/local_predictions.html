@@ -799,6 +799,7 @@
                             <ul>
                                 <li>Sends each stream's last value, which is very hard to beat on prices</li>
                                 <li>Learns a stream's daily pattern and uses it only where it has beaten the last value on that stream's own history</li>
+                                <li>Where the pattern has not, it tries ETS on the stream, and uses it only if it has beaten the last value there</li>
                                 <li>Light on CPU and memory</li>
                             </ul>
                             <div style="margin-top:0.6rem;padding-top:0.6rem;border-top:1px solid var(--border-color);font-size:0.74rem;color:var(--text-muted);">
@@ -1249,7 +1250,11 @@ function updateStreamMeta(stream) {
         if (stream.forecasts_with === '') {
             sends = ' <span class="text-muted">(sending the last value: no model has beaten it on this stream yet)</span>';
         } else if (stream.forecasts_with && stream.forecasts_with !== stream.active_adapter) {
-            sends = ` <span class="text-muted">(forecasting with ${ADAPTER_CLASS_LABELS[stream.forecasts_with] || stream.forecasts_with}: ${running} has not beaten the last value on this stream)</span>`;
+            const withLabel = ADAPTER_CLASS_LABELS[stream.forecasts_with] || stream.forecasts_with;
+            // Automatic tries the other models where its own gives the last value.
+            sends = stream.active_adapter === 'XgbAdapter'
+                ? ` <span class="text-muted">(forecasting with ${withLabel}, which has beaten the last value on this stream)</span>`
+                : ` <span class="text-muted">(forecasting with ${withLabel}: ${running} has not beaten the last value on this stream)</span>`;
         }
         engineLine = `<span>Engine <span class="mono">${running}</span>${note}${sends}</span>`;
     }

@@ -346,8 +346,23 @@ same turn and saved as the stream's `XgbAdapter.joblib`. It gives the last value
 unless it passed its own check. So no choice is worse than "Automatic" by more
 than luck.
 
+**What "Automatic" tries beside its own model.** Where the default model gives
+the last value, a stream on "Automatic" tries the adapters of `AUTO_EXTRAS`
+(`engine.py`: ETS only. `XgbTreesAdapter` was tried there on 2026-12-05 and
+left out: where it forecast on the real streams its error was 1.12 of the last
+value's) in that order, each newly fitted on
+the same values in the same training turn (`StreamModel._tryExtras`, outside
+the stream's lock). The first that beats the last value on the stream's past
+(its own check, or `beatsLastValue` on a copy) forecasts (`StreamModel.extra`,
+`_forecaster`), at the horizon it passed at only. With none, the forecast stays
+the last value. The order is fixed and it is the first that passes, not the
+lowest error: the adapters' errors are measured on different forecasts. The
+extra is kept over a restart by its own model file and its `<Adapter>.passed`
+file, which holds the horizon. Where the default model passes, no extra is
+fitted. A stream with an adapter chosen in Settings tries none.
+
 **What a user can choose** (the page "Prediction engine", `engine.preferred_adapter`):
-"Automatic" (`auto`, the default model above), "XGBoost" (`XgbTreesAdapter`: the
+"Automatic" (`auto`, the default model above and what it tries beside it), "XGBoost" (`XgbTreesAdapter`: the
 XGBoost model beside the default one, the lower error of those that pass), ETS
 and TimesFM. `StreamModel.forecastsWith` tells the page which adapter's model
 gives a stream's forecasts, or that they are the last value.

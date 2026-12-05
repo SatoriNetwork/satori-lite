@@ -11,6 +11,7 @@ import pytest
 import numpy as np
 import pandas as pd
 
+from satoriengine.veda import engine as engine_module
 from satoriengine.veda.engine import StreamModel
 from satoriengine.veda.adapters.starter.starter_model import StarterAdapter
 from satoriengine.veda.adapters.xgboost import xgb as xgb_module
@@ -851,6 +852,7 @@ class TestTheEngineChecksAChosenAdapter:
         m = StreamModel.__new__(StreamModel)
         m._modelLock = threading.RLock()
         m.streamUuid, m.horizonSeconds, m.adapter = 'check-uuid', DAY, _Told
+        m.preferredAdapters = [_Told, XgbAdapter, StarterAdapter]      # _Told chosen in Settings
         m.data = _hourly(_walk(9, 1000) if values is None else values)
         m.stable = stable
         return m
@@ -1317,6 +1319,7 @@ class TestATurnForEachNewValue:
         m.horizonSeconds, m.cpu, m.failedAdapters = DAY, 4, []
         m.data = _hourly(_walk(9, 50) if values is None else values)
         m.adapter, m.pilot, m.stable = _Fits, _Fits(), None
+        m.preferredAdapters = [_Fits, XgbAdapter, StarterAdapter]      # _Fits chosen in Settings
         m.chooseAdapter = lambda inplace=False: _Fits
         m.modelPath = lambda: 'nowhere'
         return m
@@ -1525,3 +1528,228 @@ class TestEtsOverARestart:
         joblib.dump({'modelError': 1.5, 'cache': {'level': 1.0}, 'fittedStructural': ('add', True, 'estimated')}, path)
         loaded = ETSAdapter()
         assert loaded.load(path) is loaded and loaded._cache is None and loaded._fittedStructural is None
+
+
+class _Extra(ModelAdapter):
+    """An extra for a test: `beats` says whether it beats the last value, and it forecasts `gives`."""
+
+    beats, raises, gives = True, False, 7.0
+
+    def __init__(self, **kwargs):
+        super().__init__()
+        self.fitted = None
+        type(self).made.append(self)
+
+    def fit(self, data, horizonSeconds=None, **kwargs):
+        if self.raises:
+            raise ValueError('no')
+        self.fitted = (len(data), horizonSeconds)
+        return TrainingResult(1, self)
+
+    def predict(self, data, horizonSeconds=None, **kwargs):
+        return pd.DataFrame({'pred': [self.gives]})
+
+    def save(self, path, **kwargs):
+        import joblib
+        joblib.dump({'gives': self.gives}, path)
+        return True
+
+    def load(self, path, **kwargs):
+        import joblib
+        self.gives = joblib.load(path)['gives']
+        return self
+
+
+class TestAutomaticTriesTheExtras:
+    """StreamModel on Automatic: where the default model gives the last value, the first of AUTO_EXTRAS
+    that beats the last value on the stream's past forecasts (limits in tasks/todo.md, 2026-12-05)."""
+
+    REAL_EXTRAS = list(engine_module.AUTO_EXTRAS)
+
+    @pytest.fixture(autouse=True)
+    def _two_extras_in_a_temporary_folder(self, tmp_path, monkeypatch):
+        self.folder = tmp_path
+        self.First = type('First', (_Extra,), {'made': []})
+        self.Second = type('Second', (_Extra,), {'made': [], 'gives': 8.0})
+        monkeypatch.setattr(StreamModel, 'modelPath', lambda m: str(tmp_path / f'{m.adapter.__name__}.joblib'))
+        monkeypatch.setattr(engine_module, 'AUTO_EXTRAS', [self.First, self.Second])
+        monkeypatch.setattr(engine_module, 'beatsLastValue', lambda model, data, horizon: type(model).beats)
+
+    WALK = _walk(3, 1001)           # the default model gives the last value on it
+    PATTERN = _temperature(2, 1001)  # and passes its own check on this one
+
+    def _model(self, values, preferred=None):
+        import threading
+        m = StreamModel.__new__(StreamModel)
+        m._modelLock = threading.RLock()
+        m.streamUuid = m.predictionStreamUuid = 'extra-uuid'
+        m.horizonSeconds, m.cpu, m.failedAdapters = DAY, 4, []
+        m.preferredAdapters = m.defaultAdapters = preferred or [XgbAdapter, StarterAdapter]
+        m.data = _hourly(values)
+        m.adapter, m.pilot, m.stable = XgbAdapter, XgbAdapter(uid='extra-uuid'), None
+        return m
+
+    def _turned(self, values=None, preferred=None):
+        m = self._model(self.WALK[:1000] if values is None else values, preferred)
+        m._single_training_iteration()
+        return m
+
+    def _restarted(self, m):
+        again = self._model(m.data['value'].to_numpy(), m.preferredAdapters)
+        del again.adapter, again.pilot
+        again.storage = SimpleNamespace(getStreamDataForEngine=lambda uuid: m.data)
+        again.initializeFromServer()
+        return again
+
+    @staticmethod
+    def _forecast(m):
+        return m._runForecast(m.stable)['pred'].iloc[0]
+
+    @staticmethod
+    def _last(m):
+        return m.data['value'].iloc[-1]
+
+    def test_automatic_tries_ets_only(self):
+        assert self.REAL_EXTRAS == [ETSAdapter]
+
+    def test_where_the_default_model_passed_no_extra_is_fitted_or_used(self):
+        m = self._turned(self.PATTERN[:1000])
+        assert not m.stable.belowFloor and self.First.made == [] and self.Second.made == []
+        assert m.extra is None and m.forecastsWith() == 'XgbAdapter'
+        assert self._forecast(m) == m.stable.predict(data=m.data, horizonSeconds=DAY)['pred'].iloc[0]
+
+    def test_where_it_gives_the_last_value_the_first_extra_that_beats_it_forecasts(self):
+        m = self._turned()
+        assert m.stable.belowFloor
+        assert [extra.fitted for extra in self.First.made] == [(1000, DAY)] and self.Second.made == []
+        assert self._forecast(m) == 7.0 and m.forecastsWith() == 'First'
+        assert (self.folder / 'First.passed').read_text() == str(DAY)
+        assert (self.folder / 'First.joblib').is_file()
+
+    def test_with_none_that_beats_it_the_forecast_is_the_last_value(self):
+        self.First.beats = self.Second.beats = False
+        m = self._turned()
+        assert len(self.First.made) == len(self.Second.made) == 1 and m.extra is None
+        assert self._forecast(m) == self._last(m) and m.forecastsWith() is None
+        assert not list(self.folder.glob('*.passed'))
+
+    def test_the_order_is_kept(self):
+        self.First.beats = False
+        m = self._turned()
+        assert self._forecast(m) == 8.0 and m.forecastsWith() == 'Second'
+        assert (self.folder / 'Second.passed').is_file() and not (self.folder / 'First.passed').exists()
+        self.First.beats = True                         # with the next value the first one beats it too
+        m.data = _hourly(self.WALK)
+        m._single_training_iteration()
+        assert self._forecast(m) == 7.0 and len(self.Second.made) == 1
+        assert (self.folder / 'First.passed').is_file() and not (self.folder / 'Second.passed').exists()
+
+    def test_an_extra_that_raises_is_passed_over(self):
+        self.First.raises = True
+        m = self._turned()
+        assert self._forecast(m) == 8.0 and m.forecastsWith() == 'Second'
+
+    def test_an_extra_that_checks_itself_gives_its_own_verdict(self, monkeypatch):
+        class Own(_Extra):
+            checksItself, made, beats, below = True, [], False, True
+
+            def fit(self, data, horizonSeconds=None, **kwargs):
+                self.model, self.belowFloor = object(), self.below
+                return TrainingResult(1, self)
+        monkeypatch.setattr(engine_module, 'AUTO_EXTRAS', [Own, self.Second])
+        m = self._turned()
+        assert self._forecast(m) == 8.0                 # it gave the last value: the next one is tried
+        Own.below = False
+        m.data = _hourly(self.WALK)
+        m._single_training_iteration()
+        assert self._forecast(m) == 7.0 and type(m.extra) is Own
+
+    def test_at_another_horizon_the_forecast_is_the_last_value(self):
+        m = self._turned()
+        assert self._forecast(m) == 7.0
+        m.horizonSeconds = None                         # the stream's game changed, no turn since
+        assert self._forecast(m) == self._last(m) and m.forecastsWith() is None
+
+    def test_a_restart_gives_the_same_forecast(self):
+        self.First.gives = 9.0
+        m = self._turned()
+        assert self._forecast(m) == 9.0
+        self.First.gives = 7.0                          # so 9.0 can only come from its file
+        again = self._restarted(m)
+        assert type(again.extra) is self.First and again.forecastsWith() == 'First'
+        assert self._forecast(again) == 9.0
+
+    @pytest.mark.parametrize('verdict', ['', '3600', 'None'])
+    def test_a_verdict_without_this_horizon_is_not_used_after_a_restart(self, verdict):
+        m = self._turned()
+        (self.folder / 'First.passed').write_text(verdict)      # '': how a chosen adapter's verdict is kept
+        again = self._restarted(m)
+        assert again.extra is None and self._forecast(again) == self._last(again)
+
+    def test_a_verdict_without_its_model_is_not_used_after_a_restart(self):
+        m = self._turned()
+        (self.folder / 'First.joblib').unlink()
+        assert self._restarted(m).extra is None
+
+    def test_the_real_ets_as_the_extra_and_over_a_restart(self, monkeypatch):
+        monkeypatch.setattr(engine_module, 'AUTO_EXTRAS', [ETSAdapter])
+        monkeypatch.setattr(engine_module, 'beatsLastValue', lambda model, data, horizon: True)
+        m = self._turned(_temperature(6, 1000) + self.WALK[:1000])
+        assert m.stable.belowFloor and m.forecastsWith() == 'ETSAdapter'
+        before = self._forecast(m)
+        assert before != self._last(m) and before == m.extra.predict(data=m.data, horizonSeconds=DAY)['pred'].iloc[0]
+        again = self._restarted(m)
+        assert again.forecastsWith() == 'ETSAdapter' and self._forecast(again) == before
+
+    def test_when_the_default_model_passes_again_the_extra_is_dropped(self):
+        m = self._turned()
+        assert m.extra is not None
+        m.data = _hourly(self.PATTERN)                  # one value more, so a turn
+        m._single_training_iteration()
+        assert m.extra is None and m.forecastsWith() == 'XgbAdapter'
+        assert not list(self.folder.glob('*.passed'))
+
+    def test_a_turn_with_nothing_new_tries_none_again(self):
+        m = self._turned()
+        m._single_training_iteration()
+        assert len(self.First.made) == 1
+        m.data = _hourly(self.WALK)
+        m._single_training_iteration()
+        assert len(self.First.made) == 2
+
+    def test_with_xgboost_chosen_in_settings_none_is_tried(self):
+        m = self._turned(preferred=[XgbTreesAdapter, XgbAdapter, StarterAdapter])
+        assert type(m.stable) is XgbTreesAdapter and self.First.made == [] and m.extra is None
+
+    def test_a_stream_that_fell_to_the_default_model_under_a_choice_tries_none(self):
+        m = self._turned()                              # on Automatic: the extra forecasts
+        assert self._forecast(m) == 7.0
+        m.preferredAdapters = [ETSAdapter, XgbAdapter, StarterAdapter]      # then ETS is chosen in Settings
+        assert self._forecast(m) == self._last(m)       # the extra of Automatic is not used
+        m._checkStable()
+        assert len(self.First.made) == 1
+
+    def test_the_extras_are_tried_with_the_lock_free(self):
+        import threading
+        m, free = self._model(self.WALK[:1000]), []
+
+        def lockIsFree():
+            def tryIt():
+                got = m._modelLock.acquire(blocking=False)
+                free.append(got)
+                if got:
+                    m._modelLock.release()
+            other = threading.Thread(target=tryIt)      # as a prediction's thread would
+            other.start(); other.join()
+
+        def fit(extra, data, horizonSeconds=None, **kwargs):
+            lockIsFree()
+            return TrainingResult(1, extra)
+
+        def check(model, data, horizon):
+            lockIsFree()
+            return True
+        with mock.patch.object(self.First, 'fit', fit), \
+                mock.patch('satoriengine.veda.engine.beatsLastValue', check):
+            m._single_training_iteration()
+        assert free == [True, True] and type(m.extra) is self.First

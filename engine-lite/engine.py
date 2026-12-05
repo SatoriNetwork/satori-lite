@@ -38,6 +38,14 @@ ADAPTER_REGISTRY = {
 # opt in to ETS via the settings UI.
 AUTO_ADAPTERS = [XgbAdapter, StarterAdapter]
 
+# What a stream on Automatic tries, in this order, where its default model
+# gives the last value: the first that beats the last value on the stream's
+# own past forecasts (StreamModel._tryExtras). The order is fixed, not by the
+# lowest error: the adapters' errors are measured on different forecasts.
+# XgbTreesAdapter was tried here too and left out (2026-12-05): where it
+# forecast on the real streams its error was 1.12 of the last value's.
+AUTO_EXTRAS = [a for a in (ETSAdapter,) if a is not None]
+
 # Universal minimum-observations threshold. Any stream with fewer than this
 # many rows is forced onto StarterAdapter regardless of user preference or
 # any per-adapter condition() opinion. This is the single source of truth —
@@ -232,6 +240,12 @@ class StreamModel:
     # forecasts until that adapter has passed (_forecaster). Trained beside
     # the check, and it gives the last value unless it passed its own.
     fallback: Union[XgbAdapter, None] = None
+    # For a stream on Automatic whose default model gives the last value: the
+    # first of AUTO_EXTRAS that beat the last value on its past, and the
+    # horizon it did so at (_tryExtras). It forecasts then (_forecaster).
+    # Kept over a restart by its model file and its _passedPath file.
+    extra: Union[ModelAdapter, None] = None
+    _extraHorizon: Union[int, None] = None
     # What the last training turn that finished trained on: how many values,
     # the newest one's time, the horizon and the pilot
     # (_single_training_iteration).
@@ -294,6 +308,8 @@ class StreamModel:
                 self._passedCheck = self.adapter
             self.fallback = XgbAdapter(uid=self.streamUuid)
             self.fallback.load(self._fallbackPath())
+        elif self._automatic():
+            self._loadExtra()
         if self.streamUuid != DEFAULT_STREAM_UUID:
             debug(f'AI Engine: stream id {self.streamUuid} using {self.adapter.__name__} (Central Server mode)', color='teal')
 
@@ -539,9 +555,107 @@ class StreamModel:
         """The model whose forecast is given. An adapter that does not check
         itself forecasts only once it has passed the check against the last
         value (_checkStable); until then the default model does (fallback)."""
+        if self._usesExtra(model):
+            return self.extra
         if getattr(model, 'checksItself', False) or self._passedCheck is type(model):
             return model
         return self.fallback or StarterAdapter()
+
+    def _automatic(self) -> bool:
+        """Whether the stream is on Automatic: no adapter chosen in Settings
+        (buildPreferredAdapters puts a chosen one first)."""
+        return self.preferredAdapters[0] is XgbAdapter
+
+    def _givesLastValue(self, model: XgbAdapter) -> bool:
+        """Whether the default model's forecast at this stream's horizon is
+        the last value (XgbAdapter.predict)."""
+        return (
+            model.model is None or model.belowFloor
+            or model.horizonSeconds != self.horizonSeconds)
+
+    def _usesExtra(self, model: ModelAdapter) -> bool:
+        """Whether the extra forecasts in place of the default model: on
+        Automatic, where the default gives the last value, at the horizon the
+        extra passed at."""
+        return (
+            self.extra is not None
+            and self._extraHorizon == self.horizonSeconds
+            and type(model) is XgbAdapter
+            and self._automatic()
+            and self._givesLastValue(model))
+
+    def _extraPath(self, adapter: type) -> str:
+        """The model file of one of AUTO_EXTRAS for this stream, the one
+        modelPath gives when it is the stream's adapter."""
+        return os.path.join(os.path.dirname(self.modelPath()), f'{adapter.__name__}.joblib')
+
+    def _loadExtra(self) -> None:
+        """At a start: the extra that had passed at this stream's horizon,
+        from its model file and its _passedPath file."""
+        for adapter in AUTO_EXTRAS:
+            try:
+                with open(self._passedPath(adapter)) as passed:
+                    if passed.read().strip() != str(self.horizonSeconds):
+                        continue
+                if not os.path.isfile(self._extraPath(adapter)):
+                    continue
+                model = adapter(uid=self.streamUuid)
+                if model.load(self._extraPath(adapter)) is None:
+                    continue
+            except Exception:
+                continue
+            self.extra, self._extraHorizon = model, self.horizonSeconds
+            return
+
+    def _keepExtra(self, model: Union[ModelAdapter, None], horizon: Union[int, None]) -> None:
+        """Sets the extra (None: there is none), and keeps the verdict for a
+        restart: the horizon it passed at in its _passedPath file, and no
+        such file for the other extras."""
+        with self._modelLock:
+            self.extra, self._extraHorizon = model, horizon
+        for adapter in AUTO_EXTRAS:
+            path = self._passedPath(adapter)
+            try:
+                if type(model) is adapter:
+                    model.save(self._extraPath(adapter))
+                    with open(path, 'w') as passed:
+                        passed.write(str(horizon))
+                elif os.path.isfile(path):
+                    os.remove(path)
+            except OSError as e:
+                warning(f"Could not keep the check's verdict for {self.streamUuid[:8]}: {e}")
+
+    def _tryExtras(self, data: pd.DataFrame, horizon: Union[int, None]) -> None:
+        """For a stream on Automatic whose default model gives the last value:
+        each of AUTO_EXTRAS in turn, newly fitted on the same values, until
+        one beats the last value on the stream's past (its own check, or
+        beatsLastValue on a copy). That one forecasts (_forecaster); with none
+        the forecast stays the last value. Outside the lock, as the check of
+        a chosen adapter is. One that raises is passed over."""
+        found = None
+        for adapter in AUTO_EXTRAS:
+            try:
+                model = adapter(uid=self.streamUuid)
+                model.fit(data=data, horizonSeconds=horizon)
+                if getattr(adapter, 'checksItself', False):
+                    passed = model.model is not None and not model.belowFloor
+                else:
+                    passed = beatsLastValue(copy.deepcopy(model), data, horizon)
+            except Exception as e:
+                warning(f"{adapter.__name__} could not be tried for {self.streamUuid[:8]}: {e}")
+                continue
+            if passed:
+                found = model
+                break
+        self._keepExtra(found, horizon)
+        if self.streamUuid != DEFAULT_STREAM_UUID:
+            info(
+                f"Stream {self.streamUuid[:8]}: the default model gives the last value; "
+                + (f"{type(found).__name__} beat the last value on the stream's past and is used"
+                   if found is not None else
+                   "none of " + ", ".join(a.__name__ for a in AUTO_EXTRAS)
+                   + " beat it on the stream's past, the last value is used"),
+                color='green')
 
     def _fallbackPath(self) -> str:
         """The default model's file for this stream, the one modelPath gives
@@ -636,12 +750,26 @@ class StreamModel:
         itself, and a newly trained default model for where they did not
         (fallback). On a copy and outside the lock: it takes seconds, and its
         forecasts from the past must not change what the stable model
-        remembers of the newest values."""
+        remembers of the newest values. For a stream on Automatic it is the
+        other way round: the default model checks itself, and where it gives
+        the last value the extras are tried (_tryExtras)."""
         with self._modelLock:
-            model, data = self.stable, self.data
-            if model is None or getattr(model, 'checksItself', False):
+            model, data, horizon = self.stable, self.data, self.horizonSeconds
+            if model is None:
                 return
-            model = copy.deepcopy(model)
+            if getattr(model, 'checksItself', False):
+                tries = type(model) is XgbAdapter and self._automatic()
+                needed = tries and self._givesLastValue(model)
+            else:
+                model = copy.deepcopy(model)
+        if getattr(model, 'checksItself', False):
+            # On Automatic: the default model forecasts where it passed its
+            # own check, and the extras are tried where it did not.
+            if needed:
+                self._tryExtras(data, horizon)
+            elif tries:
+                self._keepExtra(None, horizon)
+            return
         try:
             passed = beatsLastValue(model, data, self.horizonSeconds)
         except Exception as e:
