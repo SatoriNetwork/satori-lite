@@ -226,6 +226,17 @@ regression on index. (Mirrors `LiteEngine`.)
 `XgbAdapter`: trains via a shared single-worker queue
 (`satoriengine/veda/training/queue_manager.py`).
 
+**A training turn for each new value.** The queue gives every stream a turn
+in order, a few seconds apart. A turn does nothing unless something changed
+since the stream's last turn that finished: the number of values, the time
+of the newest, the horizon, or the adapter (`StreamModel._single_training_iteration`,
+`_turnDone`). So a value is predicted at once with the model that is there,
+and the model is fitted with that value in it at the stream's next turn. A
+fit has no draw in it (XGBoost has one seed, ETS one setting), so the same
+values give the same model and a turn with nothing new would only repeat the
+last one. A turn that did not finish (the fit failed, the model was not
+saved) is tried again.
+
 ### B.8 XGB preprocessing — `xgbDataPreprocess`
 
 `engine-lite/adapters/xgboost/preprocess.py`
@@ -343,8 +354,9 @@ gives a stream's forecasts, or that they are the last value.
 
 **The other adapters.** `StarterAdapter` gives the last value at any horizon.
 ETS and TimesFM count steps (the horizon over the median time between values),
-so they are inexact on a stream with gaps. ETS still scores its hyperparameters
-one step ahead. TimesFM does not train: it is in the training queue only for
+so they are inexact on a stream with gaps. ETS has one setting, no trend (a
+trend runs on for the whole horizon), and keeps its fitted state over a
+restart; its `modelError` is still a one step error. TimesFM does not train: it is in the training queue only for
 its check. A copy of the TimesFM adapter shares the one loaded model.
 
 **History.** One of central's streams with under 200 values

@@ -232,6 +232,10 @@ class StreamModel:
     # forecasts until that adapter has passed (_forecaster). Trained beside
     # the check, and it gives the last value unless it passed its own.
     fallback: Union[XgbAdapter, None] = None
+    # What the last training turn that finished trained on: how many values,
+    # the newest one's time, the horizon and the pilot
+    # (_single_training_iteration).
+    _turnDone: Union[tuple, None] = None
 
     @classmethod
     def createFromServer(
@@ -607,9 +611,24 @@ class StreamModel:
         return adapter
 
     def _single_training_iteration(self):
-        """One turn of the queue worker: train, then check against the last value."""
-        self._train()
+        """One turn of the queue worker: train, then check against the last
+        value. A turn with nothing new since the last one that finished does
+        nothing: the same values at the same horizon give the same model, so
+        a stream trains once for each new value."""
+        with self._modelLock:
+            if len(self.data) == 0:
+                return
+            # First: a choice made in Settings gives another pilot, so a turn.
+            self.chooseAdapter(inplace=True)
+            turn = (
+                len(self.data), self.data['date_time'].iloc[-1],
+                self.horizonSeconds, self.pilot)
+            if turn == self._turnDone:
+                return
+        finished = self._train()
         self._checkStable()
+        if finished:
+            self._turnDone = turn
 
     def _checkStable(self):
         """Whether the stable model's forecasts beat the last value on this
@@ -673,16 +692,19 @@ class StreamModel:
         per-model, so this only serializes a prediction against training of the
         SAME stream (and the single training worker trains one stream at a time
         regardless); other streams are unaffected.
+
+        Returns whether the turn finished. One that did not (the fit failed
+        or raised, the model was not saved) is tried again at the next turn.
         """
         with self._modelLock:
             if len(self.data) == 0:
-                return
+                return True
 
             self.chooseAdapter(inplace=True)
 
             # Skip training for StarterAdapter (it doesn't actually train)
             if self.adapter.__name__ == 'StarterAdapter':
-                return
+                return True
 
             try:
                 trainingResult = self.pilot.fit(
@@ -707,6 +729,8 @@ class StreamModel:
                         else:
                             if self.streamUuid != DEFAULT_STREAM_UUID:
                                 error(f"Failed to save improved model after 3 attempts for {self.streamUuid[:8]}")
+                            return False
+                    return True
                 else:
                     if self.streamUuid != DEFAULT_STREAM_UUID:
                         warning(f'Training failed for {self.streamUuid[:8]} (status={trainingResult.status})')
@@ -725,6 +749,7 @@ class StreamModel:
                     error(
                         f"Failed to reset pilot for {self.streamUuid[:8]}: "
                         f"{reset_err}")
+            return False
 
     def run_forever(self):
         '''Register stream with training queue for efficient resource management'''

@@ -544,7 +544,6 @@ class TestXgbVerdict:
         for seed in range(11000, 11200):   # new seeds (2026-12-02): the earlier sets were seen
             values = _walk(seed, 1300)
             adapter = XgbAdapter()
-            adapter.rng = np.random.default_rng(seed)
             adapter.fit(data=_hourly(values[:1000]), horizonSeconds=horizon)
             kept += adapter.belowFloor
             ratios.append(1.0 if adapter.belowFloor else _laterError(adapter, values, horizon, ahead))
@@ -561,7 +560,6 @@ class TestXgbVerdict:
         for seed in range(12000, 12020):   # new seeds (2026-12-02): the earlier sets were seen
             values = _temperature(seed, 1300)
             adapter = XgbAdapter()
-            adapter.rng = np.random.default_rng(seed)
             adapter.fit(data=_hourly(values[:1000]), horizonSeconds=DAY)
             used += not adapter.belowFloor
             ratios.append(1.0 if adapter.belowFloor else _laterError(adapter, values, DAY, 24))
@@ -632,7 +630,6 @@ class TestXgbAnyNumbers:
 
         def forecast(values):
             data, adapter = _hourly(values), XgbAdapter()
-            adapter.rng = np.random.default_rng(0)
             adapter.fit(data=data, horizonSeconds=DAY)
             verdict, adapter.belowFloor = adapter.belowFloor, False
             return (adapter.predict(data=data, horizonSeconds=DAY)['pred'].iloc[0],
@@ -661,8 +658,8 @@ class TestXgbAnyNumbers:
 
 
 class TestXgbTrainsEachTurn:
-    """Every training turn checks and trains anew: a fit takes about a hundredth of a second, so
-    a rule to train only on enough new values was not worth its code (tasks/todo.md, 2026-12-02)."""
+    """A training turn checks and trains anew, with no rule to wait for enough new values
+    (tasks/todo.md, 2026-12-02). A stream has a turn for each new value (TestATurnForEachNewValue)."""
 
     def test_the_newest_fit_replaces_the_one_before(self):
         data, pilot = _hourly(_walk(2, 600)), XgbAdapter()
@@ -970,12 +967,6 @@ class TestTheEngineChecksAChosenAdapter:
         with mock.patch.object(XgbAdapter, 'fit', side_effect=ValueError('no')):
             m._checkStable()
         assert m.fallback == 'the one before' and m._passedCheck is _Told
-
-    def test_a_training_turn_trains_then_checks(self):
-        m, done = self._model(None), []
-        m._train, m._checkStable = lambda: done.append('train'), lambda: done.append('check')
-        m._single_training_iteration()
-        assert done == ['train', 'check']
 
     def test_the_check_holds_no_lock_while_it_forecasts(self):
         m = self._model(None)
@@ -1287,3 +1278,250 @@ class TestXgbPreprocessing:
         numeric_cols = adapter.dataset.select_dtypes(include=[np.number]).columns
         for col in numeric_cols:
             assert not np.isinf(adapter.dataset[col]).any(), f"Inf found in {col}"
+
+
+class _Fits(ModelAdapter):
+    """An adapter that does what a test says: fit raises, fails or works, compare and save say yes or no."""
+
+    raises, status, better, saves = False, 1, True, True
+
+    def __init__(self, **kwargs):
+        super().__init__()
+        self.fits = 0
+
+    def fit(self, **kwargs):
+        if self.raises:
+            raise ValueError('no')
+        self.fits += 1
+        return TrainingResult(self.status, self)
+
+    def compare(self, other=None, **kwargs):
+        return self.better
+
+    def save(self, modelpath, **kwargs):
+        return self.saves
+
+    def load(self, modelPath, **kwargs):
+        return None
+
+
+class TestATurnForEachNewValue:
+    """StreamModel._single_training_iteration: a stream trains once for each new value, as the same
+    values at the same horizon give the same model (limits in tasks/todo.md, 2026-12-05)."""
+
+    def _model(self, values=None):
+        import threading
+        m = StreamModel.__new__(StreamModel)
+        m._modelLock = threading.RLock()
+        m.streamUuid = m.predictionStreamUuid = 'turn-uuid'
+        m.horizonSeconds, m.cpu, m.failedAdapters = DAY, 4, []
+        m.data = _hourly(_walk(9, 50) if values is None else values)
+        m.adapter, m.pilot, m.stable = _Fits, _Fits(), None
+        m.chooseAdapter = lambda inplace=False: _Fits
+        m.modelPath = lambda: 'nowhere'
+        return m
+
+    def _watched(self, values=None):
+        """A model whose turns are counted, not run."""
+        m, done = self._model(values), []
+        m._train = lambda: done.append('train') or True
+        m._checkStable = lambda: done.append('check')
+        return m, done
+
+    def test_the_first_turn_trains_then_checks(self):
+        m, done = self._watched()
+        m._single_training_iteration()
+        assert done == ['train', 'check']
+
+    def test_a_turn_with_nothing_new_does_nothing(self):
+        m, done = self._watched()
+        for _ in range(5):
+            m._single_training_iteration()
+        assert done == ['train', 'check']
+
+    def test_a_stream_with_no_values_has_no_turn(self):
+        m, done = self._watched()
+        m.data = m.data.iloc[:0]
+        m._single_training_iteration()
+        assert done == []
+
+    def test_a_new_value_gives_one_turn(self):
+        values = _walk(9, 53)
+        m, done = self._watched(values[:50])
+        m._single_training_iteration()
+        for upTo in (51, 52, 53):
+            m.data = _hourly(values[:upTo])
+            m._single_training_iteration()
+            m._single_training_iteration()
+        assert done == ['train', 'check'] * 4
+
+    def test_a_late_value_gives_a_turn(self):
+        whole = _hourly(_walk(9, 50))
+        m, done = self._watched()
+        m.data = whole.drop(index=20).reset_index(drop=True)
+        m._single_training_iteration()
+        m.data = whole                                  # the same newest value, one more before it
+        m._single_training_iteration()
+        assert done == ['train', 'check'] * 2
+
+    def test_another_horizon_gives_a_turn(self):
+        m, done = self._watched()
+        m._single_training_iteration()
+        m.horizonSeconds = 3600                         # the stream's game changed (start.py)
+        m._single_training_iteration()
+        m._single_training_iteration()
+        assert done == ['train', 'check'] * 2
+
+    def test_a_choice_in_settings_gives_a_turn(self):
+        m, done = self._watched(_walk(9, 100))          # over 3 days: a trained model is chosen
+        del m.chooseAdapter                             # the engine's own
+        m.adapter, m.pilot = XgbAdapter, XgbAdapter()
+        m.preferredAdapters = m.defaultAdapters = [XgbAdapter, StarterAdapter]
+        with mock.patch('psutil.virtual_memory', return_value=SimpleNamespace(available=2e9)), \
+                mock.patch('psutil.swap_memory', return_value=SimpleNamespace(free=0)):
+            m._single_training_iteration()
+            m._single_training_iteration()
+            assert done == ['train', 'check']
+            m.preferredAdapters = m.defaultAdapters = [XgbTreesAdapter, XgbAdapter, StarterAdapter]
+            m._single_training_iteration()              # what the page's save leaves to the next turn
+            m._single_training_iteration()
+        assert done == ['train', 'check'] * 2 and type(m.pilot) is XgbTreesAdapter
+
+    def test_a_turn_that_did_not_finish_is_tried_again(self):
+        m, done = self._watched()
+        finished = [False, False, True]
+        m._train = lambda: done.append('train') or finished.pop(0)
+        for _ in range(5):
+            m._single_training_iteration()
+        assert done == ['train', 'check'] * 3
+
+    def test_a_value_that_comes_during_a_turn_gives_the_next_one(self):
+        values = _walk(9, 51)
+        m, done = self._watched(values[:50])
+
+        def train():
+            done.append('train')
+            m.data = _hourly(values)                    # a value arrives while it trains
+            return True
+        m._train = train
+        m._single_training_iteration()
+        m._train = lambda: done.append('train') or True
+        m._single_training_iteration()
+        m._single_training_iteration()
+        assert done == ['train', 'check'] * 2
+
+    @pytest.mark.parametrize('change, finished', [
+        ({}, True),
+        ({'better': False}, True),                      # trained, the one before is kept
+        ({'saves': False}, False),
+        ({'status': 0}, False),
+        ({'raises': True}, False)])
+    def test_training_says_whether_it_finished(self, change, finished, monkeypatch):
+        monkeypatch.setattr('satoriengine.veda.engine.time.sleep', lambda seconds: None)
+        for name, value in change.items():
+            monkeypatch.setattr(_Fits, name, value)
+        m = self._model()
+        pilot = m.pilot
+        assert m._train() is finished
+        assert (m.pilot is pilot) is not change.get('raises', False)   # one that raised is replaced
+        assert (m.stable is not None) is (change == {})
+
+    def test_a_stream_of_last_values_has_nothing_to_finish(self):
+        m = self._model()
+        m.adapter = StarterAdapter
+        assert m._train() is True and m.pilot.fits == 0
+
+    def test_the_default_model_trains_once_for_each_value(self, tmp_path):
+        values = _temperature(2, 602)
+        m = self._model(values[:600])
+        m.adapter, m.pilot = XgbAdapter, XgbAdapter()
+        m.chooseAdapter = lambda inplace=False: XgbAdapter
+        m.modelPath = lambda: str(tmp_path / 'XgbAdapter.joblib')
+        with mock.patch.object(XgbAdapter, 'fit', autospec=True, side_effect=XgbAdapter.fit) as fit:
+            for upTo in (600, 600, 600, 601, 601, 602):
+                m.data = _hourly(values[:upTo])
+                m._single_training_iteration()
+        assert fit.call_count == 3 and m.stable.model is not None
+
+
+class TestTheSameValuesGiveTheSameModel:
+    """A fit has no draw in it, so a turn with no new value would only repeat the last one."""
+
+    @pytest.mark.parametrize('kinds', [('same time',), ('xgboost',), BOTH])
+    def test_xgboost_fits_the_same_twice(self, kinds, monkeypatch):
+        monkeypatch.setattr(XgbAdapter, 'kinds', kinds)
+        data, got = _hourly(_temperature(4, 600)), []
+        for _ in range(2):
+            adapter = XgbAdapter()
+            adapter.fit(data=data, horizonSeconds=DAY)
+            verdict, adapter.belowFloor = adapter.belowFloor, False     # the model's own forecast
+            got.append((adapter.kind, adapter.modelError, adapter.wins, verdict,
+                        adapter.predict(data=data, horizonSeconds=DAY)['pred'].iloc[0]))
+        assert got[0] == got[1] and got[0][-1] != data['value'].iloc[-1]
+
+    def test_ets_fits_the_same_twice_with_its_one_setting(self):
+        from satoriengine.veda.adapters.ets import ets_model
+        data, got = _hourly(_temperature(4, 300)), []
+        for _ in range(2):
+            adapter = ETSAdapter()
+            adapter.fit(data=data)
+            assert adapter._fitParams == ets_model._FIT_PARAMS and adapter._fitParams['trend'] is None
+            got.append((adapter.modelError, adapter.predict(data=data, horizonSeconds=DAY)['pred'].iloc[0]))
+        assert got[0] == got[1] and np.isfinite(got[0][1])
+
+    def test_the_newest_ets_fit_replaces_the_one_before(self):
+        # It was kept only with a lower error, which a fit of the same setting never has.
+        assert ETSAdapter().compare(ETSAdapter()) is True and ETSAdapter().compare(None) is True
+
+    @pytest.mark.parametrize('adapter', [XgbAdapter, XgbTreesAdapter, ETSAdapter])
+    def test_a_fit_leaves_the_values_it_was_given_alone(self, adapter):
+        # The engine fits a model beside the stream's own on the same frame, outside the lock.
+        data = _hourly(_temperature(4, 500))
+        before = data.copy(deep=True)
+        model = adapter()
+        model.fit(data=data, horizonSeconds=DAY)
+        model.predict(data=data, horizonSeconds=DAY)
+        pd.testing.assert_frame_equal(data, before)
+
+
+class TestEtsOverARestart:
+    """ETSAdapter.save and load keep the fitted state: a restart gives the forecast it gave before."""
+
+    def test_a_restart_gives_the_same_forecast(self, tmp_path):
+        data, path = _hourly(_temperature(5, 320)), str(tmp_path / 'ETSAdapter.joblib')
+        adapter = ETSAdapter()
+        adapter.fit(data=data[:300])
+        assert adapter.save(path)
+        loaded = ETSAdapter()
+        assert loaded.load(path) is loaded and loaded.modelError == adapter.modelError
+        assert loaded._cache is not None
+        assert (loaded.predict(data=data[:300], horizonSeconds=DAY)['pred'].iloc[0]
+                == adapter.predict(data=data[:300], horizonSeconds=DAY)['pred'].iloc[0])
+
+    def test_and_with_values_that_came_after_the_last_fit(self, tmp_path):
+        data, path = _hourly(_temperature(5, 320)), str(tmp_path / 'ETSAdapter.joblib')
+        adapter = ETSAdapter()
+        adapter.fit(data=data[:300])
+        assert adapter.save(path)
+        for upTo in (301, 304, 310):                    # it forecasts each as it comes
+            before = adapter.predict(data=data[:upTo], horizonSeconds=DAY)['pred'].iloc[0]
+        loaded = ETSAdapter()
+        loaded.load(path)
+        with mock.patch.object(ETSAdapter, '_fitFresh', side_effect=AssertionError('fitted anew')):
+            after = loaded.predict(data=data[:310], horizonSeconds=DAY)['pred'].iloc[0]
+        assert after == pytest.approx(before, rel=1e-12) and after != data['value'].iloc[309]
+
+    def test_a_file_from_before_the_state_was_saved_still_loads(self, tmp_path):
+        import joblib
+        data, path = _hourly(_temperature(5, 300)), str(tmp_path / 'ETSAdapter.joblib')
+        joblib.dump({'modelError': 1.5}, path)
+        loaded = ETSAdapter()
+        assert loaded.load(path) is loaded and loaded.modelError == 1.5 and loaded._cache is None
+        assert np.isfinite(loaded.predict(data=data, horizonSeconds=DAY)['pred'].iloc[0])
+
+    def test_the_state_of_another_setting_is_not_used(self, tmp_path):
+        import joblib
+        path = str(tmp_path / 'ETSAdapter.joblib')
+        joblib.dump({'modelError': 1.5, 'cache': {'level': 1.0}, 'fittedStructural': ('add', True, 'estimated')}, path)
+        loaded = ETSAdapter()
+        assert loaded.load(path) is loaded and loaded._cache is None and loaded._fittedStructural is None

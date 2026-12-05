@@ -24,10 +24,15 @@ import warnings
 import joblib
 import numpy as np
 import pandas as pd
-from satoriengine.veda.adapters._rng import make_rng
 from satoriengine.veda.adapters.interface import ModelAdapter, TrainingResult, stepsAhead
-from satorilib.logging import info, debug
 
+
+# The one setting every fit uses, so the same values give the same model. No
+# trend: at a horizon of a day a trend runs on for all of it (unchecked, ETS
+# with a trend had 1.3 to 2.6 times the last value's error, tasks/todo.md
+# 2026-12-02). It was a new draw of 6 at each fit, kept by its error on the
+# last 3 values one step ahead, which is luck.
+_FIT_PARAMS = {'trend': None, 'damped_trend': False, 'initialization_method': 'estimated'}
 
 # Maximum extra observations to fold in via `.append(refit=False)` before we
 # force a cold refit. Small enough that the no-refit shortcut doesn't drift
@@ -47,12 +52,8 @@ class ETSAdapter(ModelAdapter):
         super().__init__()
         self.uid = uid
         self.modelPath = modelPath
-        self._lastSeries: Union[np.ndarray, None] = None
         self.modelError: Union[float, None] = None
-        # Initial hyperparameters so predict() works before any fit(). Each
-        # subsequent fit() redraws via _drawFitParams() for ongoing
-        # exploration (the pilot/stable loop filters bad draws).
-        self._fitParams: dict = self._drawFitParams()
+        self._fitParams: dict = dict(_FIT_PARAMS)
         # Cached fit state. We don't keep the full statsmodels result object
         # for forecasting (it has no usable refit=False API); instead we
         # extract the smoothing params and final (level, trend) tuple and
@@ -60,18 +61,6 @@ class ETSAdapter(ModelAdapter):
         # raw params dict for warm-starting cold refits.
         self._cache: Union[dict, None] = None
         self._fittedStructural: Union[tuple, None] = None
-
-    @staticmethod
-    def _drawFitParams() -> dict:
-        rng = make_rng()
-        trend = rng.choice(['add', None])
-        damped = bool(rng.integers(0, 2)) if trend == 'add' else False
-        init = rng.choice(['estimated', 'heuristic'])
-        return {
-            'trend': trend,
-            'damped_trend': damped,
-            'initialization_method': init,
-        }
 
     def _structuralKey(self, params: dict = None) -> tuple:
         p = params or self._fitParams
@@ -161,6 +150,12 @@ class ETSAdapter(ModelAdapter):
             try:
                 saved = joblib.load(modelPath)
                 self.modelError = saved.get('modelError')
+                # The fitted state, so a restart forecasts as before it. A
+                # file from before it was saved, or of another setting, has
+                # none: the first forecast fits anew.
+                if saved.get('fittedStructural') == self._structuralKey():
+                    self._cache = saved.get('cache')
+                    self._fittedStructural = saved.get('fittedStructural')
                 return self
             except Exception:
                 return None
@@ -172,25 +167,22 @@ class ETSAdapter(ModelAdapter):
             return True
         try:
             os.makedirs(os.path.dirname(modelPath), exist_ok=True)
-            joblib.dump({'modelError': self.modelError}, modelPath)
+            joblib.dump({
+                'modelError': self.modelError,
+                'cache': self._cache,
+                'fittedStructural': self._fittedStructural}, modelPath)
             return True
         except Exception:
             return False
 
     def fit(self, data: pd.DataFrame, **kwargs) -> TrainingResult:
         """
-        Each fit draws fresh hyperparameters and scores them via a one-step
-        rolling-origin MAE backtest on the tail. The pilot/stable loop in
-        StreamModel keeps the good draws and discards the rest, so this is
-        ongoing exploration (mirrors XGB's per-fit behavior).
-
-        New params invalidate the cache. We then pre-fit on the full series
-        so the next predict() can skip straight to forecast.
+        Fit anew on the full series, from no earlier state, so the same
+        values give the same model and the next predict() can skip straight
+        to forecast. modelError is a one-step rolling-origin MAE on the tail.
         """
-        self._fitParams = self._drawFitParams()
         self._invalidateCache()
         series = self._extractSeries(data)
-        self._lastSeries = series
         self.modelError = self._rollingMaeCached(series, params=self._fitParams)
         # Pre-fit on the full series so producePrediction's first predict()
         # is essentially free.
@@ -203,45 +195,13 @@ class ETSAdapter(ModelAdapter):
                     self._fittedStructural = self._structuralKey()
         return TrainingResult(1, self)
 
-    def score(self, series: Union[np.ndarray, None] = None, **kwargs) -> float:
-        """
-        If `series` is given, recompute MAE on it using this instance's
-        locked-in hyperparameters. Used by compare() so both pilot and
-        stable are evaluated on the SAME current dataset (otherwise stable
-        carries a stale score from older/smaller data).
-        """
-        if series is not None:
-            return self._rollingMaeCached(series, params=self._fitParams)
+    def score(self, **kwargs) -> float:
         return self.modelError if self.modelError is not None else float('inf')
 
     def compare(self, other: ModelAdapter = None, **kwargs) -> bool:
-        """Lower MAE wins. Across classes, defer to the engine (return True)."""
-        thisScore = self.score()
-        if other is None or not isinstance(other, self.__class__):
-            info(
-                'model improved! (cross-class swap)'
-                f'\n  pilot  score: {thisScore}'
-                f'\n  stable model: {type(other).__name__ if other is not None else "None"}',
-                color='green')
-            return True
-        # Re-score stable on current series so both are compared on the
-        # same data (mirrors XGB.compare which passes self.testX/testY).
-        try:
-            otherScore = other.score(series=self._lastSeries)
-        except Exception:
-            otherScore = float('inf')
-        isImproved = thisScore < otherScore
-        if isImproved:
-            info(
-                'model improved!'
-                f'\n  stable score: {otherScore}'
-                f'\n  pilot  score: {thisScore}',
-                color='green')
-        else:
-            debug(
-                f'\nstable score: {otherScore}'
-                f'\npilot  score: {thisScore}')
-        return isImproved
+        """True: the newest fit replaces the one before. Whether its forecast
+        is used is the engine's check against the last value (beatsLastValue)."""
+        return True
 
     def predict(self, data: pd.DataFrame, horizonSeconds: Union[int, None] = None, **kwargs) -> Union[pd.DataFrame, None]:
         series = self._extractSeries(data)

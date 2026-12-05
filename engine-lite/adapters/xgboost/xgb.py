@@ -6,7 +6,6 @@ import pandas as pd
 import psutil
 from xgboost import XGBRegressor
 from satorilib.logging import info, debug, warning, error
-from satoriengine.veda.adapters._rng import make_rng
 from satoriengine.veda.adapters.xgboost.preprocess import XgbProcessedData, xgbDataPreprocess, _prepareTimeFeatures
 from satoriengine.veda.adapters.interface import (
     ModelAdapter, TrainingResult,
@@ -45,6 +44,10 @@ _PARAMS = {
     'reg_lambda': 10,
     'base_score': 0.0,          # no change: the last value
     'tree_method': 'hist'}
+# One seed for every fit, so the same values give the same model. With a new
+# one each fit a stream near the check's limits changed its model, or went
+# to the last value and back, with no new value.
+_SEED = 37
 
 # A model is used only if it beats repeating the last value on the stream's own
 # past (_check, by the rule in interface.py). Of those that pass, the lower
@@ -96,7 +99,6 @@ class XgbAdapter(ModelAdapter):
         self.model: XGBRegressor = None
         self.modelError: float = None
         self.dataset: pd.DataFrame = None
-        self.rng = make_rng()
         # Most recent observed level — set by _manageData on every call,
         # used by predict() to convert the model's delta output back into a
         # level prediction. See _XGB_SCHEMA_VERSION above for the format.
@@ -203,9 +205,8 @@ class XgbAdapter(ModelAdapter):
             self.model = None
             return TrainingResult(1, self)
         x, y = rows[_FEATURES], rows['tomorrow']
-        seed = int(self.rng.integers(0, 10000))
         checked = {
-            kind: self._check(x, y, times, self._targetTimes[answered], seed, kind)
+            kind: self._check(x, y, times, self._targetTimes[answered], _SEED, kind)
             for kind in self.kinds}
         passed = [
             kind for kind, (error, wins) in checked.items()
@@ -213,7 +214,7 @@ class XgbAdapter(ModelAdapter):
         self.belowFloor = not passed
         self.kind = min(passed or self.kinds, key=lambda kind: checked[kind][0])
         self.modelError, self.wins = checked[self.kind]
-        self.model, self.scale = self._train(x, y, seed, self.kind)
+        self.model, self.scale = self._train(x, y, _SEED, self.kind)
         self.horizonSeconds = horizonSeconds
         info(
             f"Stream {self.uid[:8]} trained on {len(rows)} values: "

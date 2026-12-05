@@ -13,8 +13,8 @@ Limits, set before the first run (2026-12-02). A case fails when:
   - a forecast is further from the stream's last value than 3 times the spread
     of its last 500 values (flat stream: it must be the value)
   - a forecast takes over 1 s, a training turn over 10 s, a whole case 120 s
-  - the forecast after a restart differs (ETS draws new settings at each fit,
-    so its restart is reported, not failed)
+  - the forecast after a restart differs (every adapter since 2026-12-05: ETS
+    has one setting and keeps its fitted state)
 
 Run in a throwaway container with no network (see the scratchpad's stress.sh):
     python engine_stress.py [adapter ...]      # auto xgboost ets timesfm starter
@@ -255,7 +255,7 @@ def run(adapter):
                 same = (a is None and b is None) or (
                     a is not None and b is not None and (
                         (not np.isfinite(a) and not np.isfinite(b)) or np.isclose(a, b, rtol=1e-6, atol=1e-12)))
-                if not same and model.adapter.__name__ != 'ETSAdapter':
+                if not same:
                     found.append(f'after a restart the forecast is {b}, it was {a}')
                 restart = 'same' if same else 'differs'
                 used = model.adapter.__name__
@@ -292,7 +292,7 @@ def main():
         used = sorted({r['used'] for r in mine})
         print(f'STRESS {adapter:8s} {len(mine)} cases, {len(failed)} failed, slowest {max(r["seconds"] for r in mine):.1f} s, '
               f'most memory in a case {max(r["memory MB"] for r in mine):.0f} MB, ran as {used}, '
-              f'ETS restarts that differ {sum(r["restart"] == "differs" for r in mine)}')
+              f'restarts that differ {sum(r["restart"] == "differs" for r in mine)}')
     kinds = {}
     for r in results:
         for failure in r['failures']:
