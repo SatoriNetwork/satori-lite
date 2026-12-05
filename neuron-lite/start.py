@@ -1717,6 +1717,20 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         publisher = (self._networkPlan or {}).get('publisher')
         return bool(publisher) and provider_pubkey == publisher
 
+    def _networkCentralsOverRelays(self) -> bool:
+        """Whether central's streams reach this neuron over relays now:
+        central lists them, names the key that signs them, and a held relay
+        of its plan answers (the watch notes no fault on it). The neuron
+        then predicts them over relays, so central is not polled for them
+        (pollObservationsForever). With no list (an older central, or not in
+        the rollout) or with every held relay failing, the poll goes on."""
+        plan = self._networkPlan or {}
+        streams = plan.get('streams')
+        if not (isinstance(streams, list) and streams and plan.get('publisher')):
+            return False
+        faults = self._networkWatch.faults
+        return any(relay_url not in faults for relay_url in list(self._networkHeld))
+
     def _networkHorizon(self, stream_name: str, provider_pubkey: str):
         """How far ahead to predict this stream, in seconds. One of central's
         is judged as far ahead as its game says (_networkGameRules; the daily
@@ -5038,6 +5052,10 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         Poll the central server for new observations.
         Initial delay: random (5-30 minutes) to distribute load.
         Subsequent polls: every 11 hours.
+        Not while central's streams reach the neuron over relays
+        (_networkCentralsOverRelays): it predicts them there, and a batch
+        from here would take the places central counts. That is looked at
+        every hour, so the poll is back within the hour when no relay answers.
         """
         import pandas as pd
         import random
@@ -5048,6 +5066,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             logging.info(f"First observation poll in {initial_delay / 60:.1f} minutes", color='blue')
             time.sleep(initial_delay)
 
+            overRelays = False
             while True:
                 try:
                     if not hasattr(self, 'server') or self.server is None:
@@ -5059,6 +5078,23 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                         logging.warning("AI Engine not initialized, skipping observation poll", color='yellow')
                         time.sleep(60 * 60 * 11)
                         continue
+
+                    if self._networkCentralsOverRelays():
+                        if not overRelays:
+                            logging.info(
+                                "Central's streams arrive over relays: central is not polled for them",
+                                color='blue')
+                        overRelays = True
+                        # checkinCheck restarts a neuron whose last poll is a
+                        # day old; 0 is "not polling", which it leaves alone.
+                        self.latestObservationTime = 0
+                        time.sleep(60 * 60)
+                        continue
+                    if overRelays:
+                        logging.info(
+                            "Central's streams no longer arrive over relays: polling central again",
+                            color='blue')
+                    overRelays = False
 
                     storage = getattr(self.aiengine, 'storage', None)
                     observations = self.server.getObservationsBatch(storage=storage)

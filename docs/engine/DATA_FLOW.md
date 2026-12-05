@@ -112,6 +112,12 @@ delayedEngine()        # sleeps 6h, then buildEngine()
 - **Subsequent polls**: every 11 hours.
 - `observations = server.getObservationsBatch(storage=...)` — one observation per
   stream, the latest snapshot. ~74 streams in a typical batch.
+- **Not while central's streams reach the neuron over relays** (`_networkCentralsOverRelays`:
+  central lists streams for it, names their publisher key, and a held relay of its plan answers).
+  The neuron then predicts its own streams of central's over relays (Path A), and a batch from
+  here, all streams at once, would take the places central counts (a peer's first 10 of the day).
+  The loop looks at this every hour, so the poll is back within the hour when no held relay
+  answers, and it runs as before against a central that lists no streams (an older one).
 
 ### B.3 Ingest — normalize + group (`data_helper.py`)
 

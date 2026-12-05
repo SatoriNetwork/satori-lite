@@ -314,3 +314,68 @@ def test_a_model_without_centrals_history_still_predicts():
         obs = types.SimpleNamespace(timestamp=BASE, value=7.0, seq_num=1)
         assert StartupDag._relayPredict(fake, 'btc', 'central-pub', obs, 7.0) == '7.0'
         assert _values(engine) == [7.0]
+
+
+# Central's streams over relays: central is then not polled for them (pollObservationsForever).
+
+LISTED = [{'name': 'btc', 'cadence_seconds': 3600, 'games': ['daily']}]
+
+
+def _relay_neuron(plan, held, faults=()):
+    fake = types.SimpleNamespace(
+        _networkPlan=plan, _networkHeld=list(held),
+        _networkWatch=types.SimpleNamespace(faults={r: ('does not answer', 0.0) for r in faults}))
+    return lambda: StartupDag._networkCentralsOverRelays(fake)
+
+
+def test_centrals_streams_come_over_relays_when_listed_and_a_held_relay_answers():
+    plan = {'publisher': 'central-pub', 'streams': LISTED, 'relays': ['ws://a', 'ws://b']}
+    assert _relay_neuron(plan, ['ws://a', 'ws://b'])()
+    assert _relay_neuron(plan, ['ws://a', 'ws://b'], faults=['ws://a'])()      # the other one answers
+    assert _relay_neuron(plan, ['ws://a'])()
+
+
+def test_central_is_polled_without_a_list_or_without_a_relay_that_answers():
+    plan = {'publisher': 'central-pub', 'streams': LISTED, 'relays': ['ws://a', 'ws://b']}
+    assert not _relay_neuron(plan, ['ws://a', 'ws://b'], faults=['ws://a', 'ws://b'])()   # an outage
+    assert not _relay_neuron(plan, [])()                                       # none held yet
+    for streams in (None, [], 'btc'):                                          # an older central lists none
+        assert not _relay_neuron(dict(plan, streams=streams), ['ws://a'])(), streams
+    assert not _relay_neuron(dict(plan, publisher=None), ['ws://a'])()
+    assert not _relay_neuron({}, ['ws://a'])()
+    assert not _relay_neuron(None, ['ws://a'])()
+
+
+def _run_poll(monkeypatch, over_relays):
+    """pollObservationsForever up to its second sleep: (the neuron, its sleeps, how often central was asked)."""
+    sleeps, asked = [], []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 2:
+            raise SystemExit        # ends the poll's thread, quietly
+
+    monkeypatch.setattr(start.time, 'sleep', sleep)
+    fake = types.SimpleNamespace(
+        server=types.SimpleNamespace(getObservationsBatch=lambda storage=None: asked.append(1) or []),
+        aiengine=types.SimpleNamespace(storage=None, streamModels={}),
+        latestObservationTime=123.0,
+        _networkCentralsOverRelays=lambda: over_relays)
+    StartupDag.pollObservationsForever(fake)
+    fake.pollObservationsThread.join(10)
+    assert not fake.pollObservationsThread.is_alive()
+    return fake, sleeps, len(asked)
+
+
+def test_central_is_not_polled_while_its_streams_come_over_relays(monkeypatch):
+    fake, sleeps, asked = _run_poll(monkeypatch, over_relays=True)
+    assert asked == 0
+    assert sleeps[1] == 3600                 # looks again in an hour
+    assert fake.latestObservationTime == 0   # so checkinCheck does not restart a neuron that is not polling
+
+
+def test_central_is_polled_as_before_otherwise(monkeypatch):
+    fake, sleeps, asked = _run_poll(monkeypatch, over_relays=False)
+    assert asked == 1
+    assert sleeps[1] == 11 * 3600
+    assert fake.latestObservationTime == 123.0
