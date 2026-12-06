@@ -74,26 +74,7 @@ HUB_ABI = [
     },
 ]
 
-TOKEN_ABI = [
-    {
-        "name": "transferLockedUntil",
-        "type": "function",
-        "stateMutability": "view",
-        "inputs": [{"name": "user", "type": "address"}],
-        "outputs": [{"name": "", "type": "uint24"}],
-    },
-    {
-        "name": "controller",
-        "type": "function",
-        "stateMutability": "view",
-        "inputs": [],
-        "outputs": [{"name": "", "type": "address"}],
-    },
-]
-
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
-# type(uint24).max: a staked wallet's lock where the chain locks (BasePredictor.lock_free)
-_LOCK_INDEFINITE = (1 << 24) - 1
 
 REWARDS_ABI = [
     {
@@ -232,15 +213,14 @@ class BasePredictor:
 
     def __init__(self, rpc_url: str, engine_address: str, games_address: str,
                  hub_address: str = None, rewards_address: str = None,
-                 token_address: str = None, registry_address: str = None):
+                 registry_address: str = None):
         from satorilib.chain.evm import EvmClient
         self.client = EvmClient(rpc_url)
         self.engine = self.client.contract(engine_address, ENGINE_ABI)
         self.games = self.client.contract(games_address, GAMES_ABI)
-        # hub/rewards/token only needed for delegation setup + stake status.
+        # hub/rewards only needed for delegation setup + stake status.
         self.hub = self.client.contract(hub_address, HUB_ABI) if hub_address else None
         self.rewards = self.client.contract(rewards_address, REWARDS_ABI) if rewards_address else None
-        self.token = self.client.contract(token_address, TOKEN_ABI) if token_address else None
         self.registry = self.client.contract(registry_address, REGISTRY_ABI) if registry_address else None
 
     def current_round(self) -> int:
@@ -328,9 +308,7 @@ class BasePredictor:
 
     def undelegate(self, wallet_key: str) -> str:
         """Undelegate (delegate to address(0)). Frees the wallet's prediction
-        power. Where the chain locks (lock_free) it also switches the token lock
-        from indefinite to the end of the next round (tokens free at 00:00 UTC
-        two days on, 24 to 48h); lock-free there is no lock to switch."""
+        power."""
         return self.delegate_to(wallet_key, ZERO_ADDRESS)
 
     def ensure_undelegated(self, wallet_key: str, wallet_address: str) -> dict:
@@ -339,39 +317,7 @@ class BasePredictor:
             return {"delegate": "already undelegated"}
         return {"undelegate_tx": self.undelegate(wallet_key)}
 
-    def transfer_locked_until(self, address: str) -> int:
-        """Round until which `address`'s tokens are transfer-locked (0 = free)."""
-        return int(self.token.functions.transferLockedUntil(
-            to_checksum_address(address)).call())
-
-    def lock_free(self) -> Optional[bool]:
-        """Whether staked tokens stay free to move, asked of the chain. False
-        while the hub is the token's `controller`: staking locks the wallet's
-        tokens, and unstaking keeps them locked through the next round. True
-        once the controller is another contract (the lock-free upgrade): no
-        wallet is locked. None when the hub's address is not known."""
-        if self.hub is None:
-            return None
-        controller = self.token.functions.controller().call()
-        return controller.lower() != self.hub.address.lower()
-
     def stake_status(self, wallet_address: str) -> dict:
-        """Current staking state for the wallet: delegated?, token locked?,
-        (while a lock runs out) the round/timestamp the tokens unlock, and
-        whether the chain locks staked tokens at all (lock_free)."""
+        """Current staking state for the wallet: delegated?"""
         delegate = self.current_delegate(wallet_address)
-        staked = int(delegate, 16) != 0
-        lock_round = self.transfer_locked_until(wallet_address)
-        current = self.current_round()
-        indefinite = lock_round >= _LOCK_INDEFINITE
-        # Locked through lock_round inclusive (SatoriToken._update reverts while
-        # currentRound <= lock), so tokens free at the start of lock_round + 1.
-        locked = lock_round >= current
-        return {
-            "staked": staked,
-            "locked": locked,
-            "indefinite": indefinite,
-            "unlock_round": None if (indefinite or not locked) else lock_round,
-            "unlock_ts": None if (indefinite or not locked) else (lock_round + 1) * TIME_UNIT_SECONDS,
-            "lock_free": self.lock_free(),
-        }
+        return {"staked": int(delegate, 16) != 0}

@@ -626,13 +626,11 @@
         background: color-mix(in oklab, #22c55e 8%, var(--bg-input));
     }
     .bst-state[data-state="staked"] .bst-dot { background: #22c55e; box-shadow: 0 0 10px rgba(34, 197, 94, 0.55); }
-    .bst-state[data-state="unstaking"],
     .bst-state[data-state="elsewhere"],
     .bst-state[data-state="idle"] {
         border-color: rgba(245, 158, 11, 0.35);
         background: color-mix(in oklab, #f59e0b 7%, var(--bg-input));
     }
-    .bst-state[data-state="unstaking"] .bst-dot,
     .bst-state[data-state="elsewhere"] .bst-dot,
     .bst-state[data-state="idle"] .bst-dot { background: #f59e0b; }
     .bst-state[data-state="error"] .bst-dot { background: #ef4444; }
@@ -760,20 +758,14 @@
                 </div>
                 <div class="bst-actions" id="bstActions"></div>
             </div>
-            <!-- bst-if-locks is shown only where the chain locks staked tokens (bstLockWords), bst-if-free otherwise -->
             <div class="bst-confirm" id="bstConfirm" hidden>
-                <span class="bst-if-locks" hidden>Your tokens are free to move at the start of the next full UTC day after you unstake (24 to 48h), and this neuron stops predicting on the Satori contract.</span>
-                <span class="bst-if-free">This neuron stops predicting on the Satori contract.</span>
+                <span>This neuron stops predicting on the Satori contract.</span>
                 <button class="stk-btn stk-btn-danger stk-btn-sm" type="button" onclick="baseStake(false)">Unstake now</button>
                 <button class="stk-btn stk-btn-sm" type="button" onclick="bstConfirm(false)">Cancel</button>
             </div>
             <div class="bst-note" id="bstNote" hidden></div>
             <div class="bst-msg small" id="bstMsg" hidden></div>
-            <p class="bst-explain bst-if-locks" hidden>
-                Staking holds your wallet's SATORI and lets this neuron predict with it on the Satori contract once a day.
-                Rewards go to your wallet. Unstaking takes 24 to 48h (tokens are free to move at the start of the next full UTC day).
-            </p>
-            <p class="bst-explain bst-if-free">
+            <p class="bst-explain">
                 Staking lets this neuron predict with your wallet's SATORI on the Satori contract once a day.
                 Rewards go to your wallet.
             </p>
@@ -1586,18 +1578,9 @@
     // Page load
     /* ── Stake on Base ─────────────────────────────────── */
     // On-chain state drives the card, not the saved setting: the wallet is
-    // staked (delegated) to this neuron's alias, to another address, unstaking
-    // (tokens still locked, as the chain reports), or free. One action per state.
+    // staked (delegated) to this neuron's alias, to another address, or free.
+    // One action per state.
     const bst = { predict: null, balances: null };
-    // Whether staking locks the wallet's tokens is the chain's to say too
-    // (stake.lock_free: false while the hub is the token's controller, true once
-    // it is lock-free). A lock is put in words only where the chain locks;
-    // lock-free, or before the chain is read, the page says nothing of one.
-    const bstLocks = (stake) => !!stake && stake.lock_free === false;
-    function bstLockWords(locks) {
-        document.querySelectorAll('#baseStakeCard .bst-if-locks').forEach((el) => { el.hidden = !locks; });
-        document.querySelectorAll('#baseStakeCard .bst-if-free').forEach((el) => { el.hidden = locks; });
-    }
     const bstFmt = (n, digits) => Number(n).toLocaleString(undefined, { maximumFractionDigits: digits });
     const bstShort = (a) => a ? a.slice(0, 6) + '…' + a.slice(-4) : '…';
 
@@ -1696,7 +1679,7 @@
         const label = document.getElementById('stkBasePillLabel');
         pill.classList.toggle('is-active', state === 'staked');
         label.textContent = {
-            loading: 'Contract stake…', staked: 'Staked on contract', unstaking: 'Unstaking on contract',
+            loading: 'Contract stake…', staked: 'Staked on contract',
             elsewhere: 'Staked elsewhere', idle: 'Staked, not predicting', off: 'No contract stake', error: 'Contract stake unknown',
         }[state] || 'Contract stake…';
     }
@@ -1721,7 +1704,6 @@
             }
             return;
         }
-        bstLockWords(bstLocks(s));
         const satori = (w && !w.error) ? w.satori : null;
         const noGas = !!(w && !w.error && !(w.eth > 0));
         const gasReason = 'Your wallet needs a little Base ETH to pay for this.';
@@ -1735,20 +1717,12 @@
                 [['Start predicting', 'primary', () => baseStake(true), closed]]);
         } else if (toThis) {
             bstSet('staked', satori === 0 ? 'Staked, with no SATORI to predict with' : 'Staked and predicting',
-                [satori != null ? bstFmt(satori, 8) + ' SATORI staked.' : '', bstLocks(s) ? 'Tokens are held while staked.' : '']
-                    .filter(Boolean).join(' '),
+                satori != null ? bstFmt(satori, 8) + ' SATORI staked.' : '',
                 [['Unstake', 'danger', () => bstConfirm(true), noGas]]);
         } else if (s.staked) {
             bstSet('elsewhere', 'Staked with another address',
                 'Your wallet is staked, but not with this neuron, so this neuron cannot predict with it.',
                 [['Stake with this neuron', 'primary', () => baseStake(true), noGas || closed]]);
-        } else if (s.locked) {
-            const when = s.unlock_ts
-                ? new Date(s.unlock_ts * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' })
-                : null;
-            bstSet('unstaking', 'Unstaking',
-                when ? 'Your tokens are free to move from about ' + when + '.' : 'Your tokens are free to move in 24 to 48h.',
-                [['Stake again', 'primary', () => baseStake(true), noGas || closed]]);
         } else {
             bstSet('off', 'Not staked', 'Your tokens are free to move. This neuron is not predicting on the Satori contract.',
                 [['Stake', 'primary', () => baseStake(true), noGas || closed]]);
@@ -1813,7 +1787,7 @@
             }
             bstMsg(enabled
                 ? 'Staked. This neuron predicts on the Satori contract once a day.'
-                : 'Unstaked.' + (bstLocks(j.stake) ? ' Your tokens are free to move in 24 to 48h.' : ''), 'success');
+                : 'Unstaked.', 'success');
             bst.predict = Object.assign({}, bst.predict, { enabled: j.enabled, stake: j.stake });
             bstRenderState();
             bstGet('/api/wallet/base/balances').then((b) => { bst.balances = b; bstRenderGas(); }).catch(() => {});

@@ -165,58 +165,18 @@ def test_reason_generic_without_wallet_or_on_rpc_error():
     assert bp.no_power_reason(DelegateOf(error=RuntimeError("rpc")), ALIAS, WALLET) == generic
 
 
-# -- Lock-free: whether staking locks the wallet's SATORI is the chain's to say --
-
-HUB = "0x195083eE270ad89459e8dbF2d40fDFc85fb21327"
-CONTROLLER = "0x17EB2cA2C8bc04e4b2872cEe7a276CD4D8f10e62"  # not the hub: SatoriController on Base Sepolia
-ROUND = 20_000
+# -- Stake status: a wallet that delegates is staked --
 
 
-def _chain(controller, delegate=ZERO, lock=0, hub=HUB):
-    """A BasePredictor over a faked chain: the token's controller, the wallet's
-    delegate and the round its transfer lock runs through."""
+def _chain(delegate=ZERO):
+    """A BasePredictor over a faked chain: the wallet's delegate."""
     from types import SimpleNamespace
-
-    def view(value):
-        return lambda *args: SimpleNamespace(call=lambda: value)
-
     p = bp.BasePredictor.__new__(bp.BasePredictor)
-    p.client = SimpleNamespace(latest_timestamp=lambda: ROUND * bp.TIME_UNIT_SECONDS + 3600)
-    p.rewards = SimpleNamespace(functions=SimpleNamespace(predictionDelegateInfo=view((delegate, 0))))
-    p.token = SimpleNamespace(functions=SimpleNamespace(
-        transferLockedUntil=view(lock), controller=view(controller)))
-    p.hub = SimpleNamespace(address=hub) if hub else None
+    p.rewards = SimpleNamespace(functions=SimpleNamespace(
+        predictionDelegateInfo=lambda address: SimpleNamespace(call=lambda: (delegate, 0))))
     return p
 
 
-def test_the_token_abi_reads_the_controller():
-    from eth_utils import function_abi_to_4byte_selector
-    entry = next(e for e in bp.TOKEN_ABI if e["name"] == "controller")
-    assert function_abi_to_4byte_selector(entry).hex() == "f77c4791"  # controller()
-    assert [o["type"] for o in entry["outputs"]] == ["address"]
-
-
-def test_the_chain_locks_while_the_hub_is_the_tokens_controller():
-    # Base until its upgrade: a staked wallet is locked for as long as it is staked
-    s = _chain(controller=HUB.lower(), delegate=ALIAS, lock=bp._LOCK_INDEFINITE).stake_status(WALLET)
-    assert s["lock_free"] is False
-    assert (s["staked"], s["locked"], s["indefinite"]) == (True, True, True)
-
-
-def test_the_chain_is_lock_free_once_the_controller_is_another_contract():
-    # Base Sepolia since its upgrade: staking sets no lock
-    s = _chain(controller=CONTROLLER, delegate=ALIAS).stake_status(WALLET)
-    assert s["lock_free"] is True
-    assert (s["staked"], s["locked"], s["indefinite"]) == (True, False, False)
-
-
-def test_a_lock_the_chain_still_reports_is_shown_on_either_side():
-    # the wallet's own lock is read as before: locked through round ROUND, free at ROUND + 1
-    for controller in (HUB, CONTROLLER):
-        s = _chain(controller=controller, lock=ROUND).stake_status(WALLET)
-        assert (s["staked"], s["locked"], s["unlock_round"]) == (False, True, ROUND)
-        assert s["unlock_ts"] == (ROUND + 1) * bp.TIME_UNIT_SECONDS
-
-
-def test_lock_free_is_not_read_without_the_hubs_address():
-    assert _chain(controller=CONTROLLER, hub=None).stake_status(WALLET)["lock_free"] is None
+def test_stake_status_says_whether_the_wallet_is_staked():
+    assert _chain(delegate=ALIAS).stake_status(WALLET) == {"staked": True}
+    assert _chain().stake_status(WALLET) == {"staked": False}
