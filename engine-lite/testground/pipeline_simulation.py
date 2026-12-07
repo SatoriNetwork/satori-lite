@@ -37,7 +37,7 @@ from satoriengine.veda.adapters.xgboost import xgb as xgbModule
 from satoriengine.veda.training import queue_manager
 from satorilib.satori_nostr import SatoriNostr, SatoriNostrConfig
 from satorilib.satori_nostr.models import (
-    DatastreamMetadata, DatastreamObservation, InboundObservation)
+    DatastreamMetadata, DatastreamObservation, InboundObservation, pack_history, pack_history_index)
 from satorineuron.network_db import NetworkDB
 from satorineuron.relay_ids import relay_stream_ids
 from nostr_sdk import Keys
@@ -607,8 +607,8 @@ def training():
 
 
 def inputs():
-    """Central's other streams as inputs, with the real neuron, engine and store: central is asked for the
-    streams' past one call a step, a model finds the stream that leads its own, and that one is followed."""
+    """Central's other streams as inputs, with the real neuron, engine and store: the streams' past is read
+    from a relay one stream a step, a model finds the stream that leads its own, and that one is followed."""
     say('== inputs: a neuron explores central\'s other streams, a model takes one as an input, it is followed')
     publisher, n = 'e' * 64, 3000
     rng = np.random.default_rng(71)
@@ -621,17 +621,29 @@ def inputs():
     times = [end - (n - i) * HOUR + 7 for i in range(n + 1)]       # the last one is the live value
 
     class Central(FakeServer):
+        """Only for the newest 1,000 values a new model starts with (_backfillCentralHistory)."""
         histories = {name: list(zip(times[:n], values[:n])) for name, values in series.items()}
-        asked = []
-
-        def observationsHistory(self, uuid, limit=1000, since=None, before=None):
-            self.asked.append((uuid, since, before))
-            return [{'stream_uuid': uuid, 'value': str(v), 'observed_at': str(t), 'ts': t, 'hash': f'{uuid}-{t}'}
-                    for t, v in self.histories[uuid[len('central-'):]]
-                    if (since is None or t > since) and (before is None or t < before)][-limit:]
 
         def getObservationsHistory(self, uuid, limit=1000):
-            return self.observationsHistory(uuid, limit)
+            return FakeServer.getObservationsHistory(self, uuid)[-limit:]
+
+    class Relay:
+        """A held relay with the streams' past as their publisher keeps it there: each stream's index and
+        its pieces (windows of 500 hours), in satorilib's own packing."""
+        asked = []
+
+        def __init__(self):
+            self.events = {}
+            for name, rows in Central.histories.items():
+                pieces = {}
+                for t, v in rows:
+                    pieces.setdefault(f'{name}:{500 * HOUR}:{int(t // (500 * HOUR))}', []).append((float(t), float(v)))
+                self.events.update({d: pack_history(inside) for d, inside in pieces.items()})
+                self.events[name] = pack_history_index({d: len(inside) for d, inside in pieces.items()})
+
+        async def get_stream_history(self, author, ds):
+            Relay.asked.append(list(ds))
+            return {d: self.events[d] for d in ds if d in self.events} if author == publisher else {}
 
     def neuronOf():
         neuron = makeNeuron('inputs', 'f' * 64, publisher)
@@ -639,6 +651,9 @@ def inputs():
         neuron._networkPlan = {'publisher': publisher, 'streams': [
             {'name': name, 'cadence_seconds': HOUR} for name in series]}
         neuron._networkHeld = ['sim']
+        # The neuron's own reading of a relay, with no network loop to run it on here.
+        reader = types.SimpleNamespace(_networkClients={'sim': Relay()})
+        neuron._networkHistoryOf = lambda *a: asyncio.run(start.StartupDag._networkStreamHistory(reader, *a))
         return neuron
 
     neuron = neuronOf()
@@ -652,15 +667,16 @@ def inputs():
     check(model is not None and len(model.data) == 1001, 'the predicted stream starts with central\'s newest 1,000 values')
     steps = 0
     while steps < 60:
-        before = len(Central.asked)
+        before = len(Relay.asked)
         neuron._networkExploreOnce()
         steps += 1
-        if len(Central.asked) == before:
+        if len(Relay.asked) == before:
             break
     uuid = lambda name: relay_stream_ids(name, publisher)[0].uuid
     held = {name: STORAGE.getStreamRowCount(uuid(name)) for name in series}
     check(held == {'target': n + 1, 'lead': n, 'walk1': n, 'walk2': n} and len(model.data) == n + 1,
-          f'after {len(Central.asked)} calls, one a step, every stream holds central\'s whole past: {held}')
+          f'after {steps - 1} looks, one stream a step ({len(Relay.asked)} requests to the relay), every stream '
+          f'holds its whole past: {held}')
     engine = neuron.ensureEngine()
     check(sorted(engine.inputs) == sorted(uuid(name) for name in ('lead', 'walk1', 'walk2')),
           'the three streams it does not predict are on the engine\'s hands as inputs, with no model')

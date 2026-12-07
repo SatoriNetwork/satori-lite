@@ -4,96 +4,83 @@ A neuron predicts some of central's streams and receives only those over the
 relays. A model may also take other streams as inputs (the engine's
 NeighboursAdapter), so the neuron gets to know the rest of central's list:
 
-- it asks central for their past, one call at a time and slowly, and keeps it
-  in the engine's store (and the older past of the streams it predicts);
+- it reads their past from the relays it holds, one stream at a time and
+  slowly, and keeps it in the engine's store (and the past of the streams it
+  predicts). The streams' publisher stores that past there as an index and
+  pieces it signs (satorilib KIND_STREAM_HISTORY), so central is not asked;
 - the engine's search tries them as inputs of each stream it predicts;
 - a stream that a model in use takes as an input is followed on the relays as
   an input alone: its values are kept, with no model and no prediction of it.
 
-Only the rules are here; start.py does the asking and the following.
+Only the rules are here; start.py does the reading and the following.
 """
 
+import bisect
 import hashlib
 
-EXPLORE_EVERY = 600.0               # seconds between calls to central: the pace of the whole network's exploring
-PAGE = 1000                         # values a call asks for (central's most)
-VALUES = 5000                       # values of a stream to reach: what the engine reads of one (INPUT_VALUES)
-AGAIN_AFTER = 7 * 86400.0           # an explored stream is brought up to date, and a call that gave nothing is tried again, this often
+EXPLORE_EVERY = 600.0               # seconds between looks at a stream: the pace of the whole network's reading of history
+AGAIN_AFTER = 7 * 86400.0           # a stream is looked at again this long after a look that took all there was
+SOON = 86400.0                      # and this long after one that found no history of it, or not all of it
+PIECES_A_LOOK = 20                  # pieces a look asks for: one request to a relay
 KEEP_FOLLOWING = 7 * 86400.0        # an input stays followed this long after a model last used it
-SAME_VALUE = 30.0                   # central's row of a value and the publisher's own may be seconds apart: one value
+SAME_VALUE = 30.0                   # central's time of a value and the publisher's own may be seconds apart: one value
 
 
 def order(key: str, names) -> list:
-    """The names in this neuron's own order, its key's, so the network's calls
+    """The names in this neuron's own order, its key's, so the network's looks
     spread over central's streams."""
     return sorted(names, key=lambda name: hashlib.sha256(
         f'explore-stream|{key}|{name}'.encode()).digest())
 
 
-def nextCall(key: str, listed, predicted, held: dict, explored: dict, now: float):
-    """The next call to central, as (stream name, what to ask for), or None
-    when there is nothing to ask.
+def nextLook(key: str, listed, predicted, explored: dict, now: float):
+    """The stream to look at now, or None when none is due.
 
     listed: the names on central's list. predicted: those this neuron
-    predicts (it receives their values). held: {name: (how many values the
-    store holds, the oldest's time, the newest's time)}. explored: {name:
-    {'at': when its newest values were last asked for, 'older': when a call
-    for older values last gave none}}.
-
-    What to ask for: 'newest' (a stream never asked for), 'older' (the values
-    before the oldest held), 'since' (the values after the newest held). In
-    this order:
-    1. a predicted stream short of VALUES: older;
-    2. another stream never asked for: newest;
-    3. another stream not asked for in AGAIN_AFTER: since (newest when the
-       store holds none of it);
-    4. another stream short of VALUES: older.
-    A call for older values that gave none is tried again after AGAIN_AFTER.
-    """
+    predicts. explored: {name: {'next': when it is looked at again, 'seen':
+    {piece: the values it held when taken}}}. A stream never looked at is
+    due. First those it predicts, then the others, each in the neuron's own
+    order."""
     names = order(key, listed)
-    count = lambda name: (held.get(name) or (0, None, None))[0]
-
-    def older(name):
-        last = (explored.get(name) or {}).get('older')
-        return 0 < count(name) < VALUES and (last is None or now - last >= AGAIN_AFTER)
-
-    for name in names:
-        if name in predicted and older(name):
-            return name, 'older'
-    others = [name for name in names if name not in predicted]
-    for name in others:
-        if name not in explored:
-            return name, 'newest'
-    for name in others:
-        if now - (explored[name].get('at') or 0) >= AGAIN_AFTER:
-            return name, ('since' if count(name) > 0 else 'newest')
-    for name in others:
-        if older(name):
-            return name, 'older'
-    return None
+    due = [name for name in names if now >= ((explored.get(name) or {}).get('next') or 0)]
+    return next((name for name in due if name in predicted), due[0] if due else None)
 
 
-def keep(rows, kind: str, oldest, newest) -> list:
-    """Of the rows a call gave ([{'epoch': ...}, ...] or a frame's records):
-    those that are new to the store. Older than the oldest held for 'older',
-    newer than the newest held for 'since' and 'newest', with SAME_VALUE
-    between, so central's row of a value the publisher already sent is not
-    kept as a second value."""
-    if kind == 'older' and oldest is not None:
-        return [r for r in rows if r['epoch'] < oldest - SAME_VALUE]
-    if newest is not None:
-        return [r for r in rows if r['epoch'] > newest + SAME_VALUE]
-    return list(rows)
+def wanted(index: dict, seen: dict) -> list:
+    """The pieces to ask a relay for: those of the stream's index ({piece: the
+    values in it}) that do not hold what they held when last taken, the
+    newest windows first, PIECES_A_LOOK at most."""
+    def window(piece: str) -> int:
+        number = piece.rsplit(':', 1)[-1]       # a piece is named stream:window seconds:window number
+        return int(number) if number.isdigit() else -1
+    return sorted((piece for piece, count in index.items() if seen.get(piece) != count),
+                  key=lambda piece: (window(piece), piece), reverse=True)[:PIECES_A_LOOK]
 
 
-def noted(explored: dict, name: str, kind: str, given: int, kept: int, now: float) -> None:
-    """Writes into `explored` what a call that central answered gave: `given`
-    rows, `kept` of them new to the store."""
+def keep(rows, held: list) -> list:
+    """Of the rows a look gave ([(epoch, value), ...]): those with no value
+    held within SAME_VALUE of them (`held`: the store's epochs, sorted). So a
+    value that came over a relay is not kept a second time at central's time
+    of it, and a hole in what is held (hours the neuron was off) is filled."""
+    new = []
+    for epoch, value in rows:
+        at = bisect.bisect_left(held, epoch)
+        if all(abs(held[i] - epoch) > SAME_VALUE for i in (at - 1, at) if 0 <= i < len(held)):
+            new.append((epoch, value))
+    return new
+
+
+def noted(explored: dict, name: str, index, taken: dict, now: float) -> None:
+    """Writes into `explored` what a look gave. index: the stream's index as a
+    held relay had it (None or empty: none had one). taken: {piece: the
+    values in it} of the pieces received and kept."""
     entry = explored.setdefault(name, {})
-    if kind in ('newest', 'since'):
-        entry['at'] = now
-    if (kind == 'older' and kept == 0) or (kind == 'newest' and given < PAGE):
-        entry['older'] = now        # central has no older values (or does not know the word): not asked again soon
+    if not index:
+        entry['next'] = now + SOON
+        return
+    seen = {piece: count for piece, count in {**(entry.get('seen') or {}), **taken}.items() if piece in index}
+    entry['seen'] = seen
+    entry['next'] = now + (AGAIN_AFTER if seen == index else SOON)
 
 
 def followed(explored: dict, predicted, now: float) -> set:

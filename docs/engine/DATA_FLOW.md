@@ -403,16 +403,25 @@ stream, as the other extras are.
 **Where the other streams come from** (`neuron-lite/satorineuron/explore.py`,
 `StartupDag._networkExploreOnce`). The streams a neuron predicts have models, and
 their values are handed over as they are. The rest of central's list the neuron
-gets to know by asking central for their past, one call every 10 minutes
-(`/api/v1/observations/history`, 1,000 values a call, `before` for the older
-past), up to 5,000 values of each and of the streams it predicts. They are kept
-in the engine's store and on the engine's hands with no model
-(`Engine.holdInput`, `Engine.inputs`). A stream that a model in use takes as an
-input is followed on the relays as an input alone (`_networkInputs`,
+gets to know by reading their past from the relays it holds, one stream every
+10 minutes, and the past of the streams it predicts the same way. Central is
+not asked: the streams' publisher keeps each stream's past on the relays of
+central's plan as events it signs (satorilib `KIND_STREAM_HISTORY`, 34610;
+central-lite `stream_publisher/history.py`), an index (`d` = the stream's name,
+its pieces and how many values each holds) and pieces (a window of 500
+cadences, packed), the newest 5,500 cadences of a stream. A look
+(`_networkExploreLook`, `_networkStreamHistory`) reads the stream's index from
+the first relay held that has it, then in one request the pieces that do not
+hold what they held when last taken, and keeps the values that are not within
+30 s of one already held: so a value that came live is not kept twice, and a
+hole (hours the neuron was off) is filled. A stream is looked at again after a
+week, or after a day when no relay held had its history or not all of it came.
+The values are kept in the engine's store and on the engine's hands with no
+model (`Engine.holdInput`, `Engine.inputs`). A stream that a model in use takes
+as an input is followed on the relays as an input alone (`_networkInputs`,
 `_networkTakeInput`): no subscription row, no prediction, outside the stream
-cap, and for a week after a model last used it. An explored stream that is not
-followed is brought up to date once a week. Only a neuron on central's relay
-plan with the engine on "Automatic" explores.
+cap, and for a week after a model last used it. Only a neuron on central's
+relay plan with the engine on "Automatic" explores.
 
 **When TimesFM loads** (`adapters/timesfm/timesfm_adapter.py`). Building the
 adapter loads nothing, and until the model is there its forecast is the last

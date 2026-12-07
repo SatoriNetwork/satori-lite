@@ -433,6 +433,13 @@ max-pairwise-correlation filter can dedupe later).
 
 #### Sketch: publisher-served history over relay DMs (option 2)
 
+> Note (2026-12-07): kind 34610 is now taken. It is `KIND_STREAM_HISTORY`, a stream's past stored on relays by
+> its publisher as an index and packed pieces that any reader fetches (built for central's streams: satorilib
+> `satori_nostr/models.py`, central-lite `stream_publisher/history.py`). No request is sent and nobody
+> answers, so one publisher serves any number of readers. If the request and answer sketch below is ever
+> built, read its kinds as 34611 (request) and 24611 (chunks). A neuron that publishes its own stream could
+> also store its past with 34610, which would make this sketch unnecessary.
+
 Why this is the right lever: the relays cannot serve history (replaceable
 events), but the *publishing neuron* keeps everything it ever published in its
 own networkDB (`_networkPublishObservation` saves each observation locally
