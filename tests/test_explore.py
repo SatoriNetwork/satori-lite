@@ -50,6 +50,23 @@ class TestTheNextLook:
         assert self._next(explored=explored) is None
         assert explore.order('b' * 64, LISTED) != explore.order(KEY, LISTED)    # another neuron, another order
 
+    def test_the_inputs_central_hints_for_its_streams_come_before_the_others(self):
+        others = explore.order(KEY, ['eth', 'gold', 'silver'])
+        last = others[-1]
+        explored = {'btc': {'next': NOW + WEEK}}
+        assert self._next(explored=explored) == others[0]
+        assert explore.nextLook(KEY, LISTED, {'btc'}, explored, NOW, hinted={last}) == last
+        assert explore.nextLook(KEY, LISTED, {'btc'}, {}, NOW, hinted={last}) == 'btc'      # its own streams still first
+        explored[last] = {'next': NOW + WEEK}                                               # a hinted one not due
+        assert explore.nextLook(KEY, LISTED, {'btc'}, explored, NOW, hinted={last}) == others[0]
+
+    def test_the_hints_are_those_of_the_streams_it_predicts(self):
+        streams = [{'name': 'btc', 'cadence_seconds': 3600, 'games': [], 'inputs': ['gold', 'eth', 'btc']},
+                   {'name': 'eth', 'inputs': ['silver']}, {'name': 'gold'}, 'not a stream', {'name': 'silver', 'inputs': None}]
+        assert explore.hints(streams, {'btc'}) == {'gold', 'eth'}
+        assert explore.hints(streams, {'btc', 'eth'}) == {'gold', 'silver'}     # one it predicts is read anyway
+        assert explore.hints(streams, {'gold'}) == set() and explore.hints(None, {'btc'}) == set()
+
     def test_a_stream_is_due_when_its_time_has_come(self):
         explored = {name: {'next': NOW + WEEK} for name in LISTED}
         explored['gold'] = {'next': NOW + DAY, 'used': NOW}
@@ -99,6 +116,44 @@ class TestWhatALookGave:
         assert explored['eth']['seen'] == {'b': 38, 'c': 1}
         explore.noted(explored, 'eth', {'b': 38}, {'b': 30}, NOW)       # a piece older than its index: read again
         assert explored['eth'] == {'next': NOW + DAY, 'seen': {'b': 30}}
+
+    def test_what_is_in_use_now(self):
+        told = {'uses': {'btc': ['gold'], 'eth': ['rain'], 'oil': ['wheat']}}
+        predicted = {'btc', 'eth', 'silver'}
+        # After a start no stream has a model yet: what was reported stands (but not of a stream it left).
+        assert explore.inUse({}, predicted, told) == {'btc': ['gold'], 'eth': ['rain']}
+        # btc's model is there and takes none any more; eth's is not there yet; silver's takes one.
+        assert explore.inUse({'btc': [], 'silver': ['gold']}, predicted, told) == {'eth': ['rain'], 'silver': ['gold']}
+        assert explore.inUse({'btc': ['oil']}, {'btc'}, {}) == {'btc': ['oil']}
+        assert explore.inUse({'btc': []}, {'btc'}, {}) == {}
+
+    def test_a_change_of_inputs_is_told_when_it_happens(self):
+        assert explore.toReport({}, {}, NOW) is None                                # nothing in use, nothing said
+        assert explore.toReport({'btc': ['gold']}, {}, NOW) == {'btc': ['gold']}
+        told = {}
+        explore.reportNoted(told, {'btc': ['gold']}, True, NOW)
+        assert told == {'uses': {'btc': ['gold']}, 'again': NOW + WEEK, 'next': 0}
+        assert explore.toReport({'btc': ['gold']}, told, NOW + HOUR) is None        # no change: not said again
+        assert explore.toReport({'btc': ['gold', 'oil']}, told, NOW + HOUR) == {'btc': ['gold', 'oil']}
+        assert explore.toReport({'btc': ['gold'], 'eth': ['rain']}, told, NOW + HOUR) == {'eth': ['rain']}
+        assert explore.toReport({}, told, NOW + HOUR) == {'btc': []}                # the model gives it up
+        assert explore.toReport({'eth': ['rain']}, told, NOW + HOUR) == {'btc': [], 'eth': ['rain']}
+
+    def test_what_is_still_in_use_is_told_again_each_week(self):
+        told = {'uses': {'btc': ['gold'], 'eth': ['rain']}, 'again': NOW + WEEK, 'next': 0}
+        uses = {'btc': ['gold'], 'eth': ['rain']}
+        assert explore.toReport(uses, told, NOW + WEEK - HOUR) is None
+        assert explore.toReport(uses, told, NOW + WEEK) == uses
+        assert explore.toReport({'btc': ['gold']}, told, NOW + WEEK) == {'btc': ['gold'], 'eth': []}
+        explore.reportNoted(told, {}, True, NOW + WEEK)
+        assert told['uses'] == {} and explore.toReport({}, told, NOW + 3 * WEEK) is None    # nothing in use: nothing said
+
+    def test_a_report_central_did_not_take_is_tried_again_in_a_day(self):
+        told = {'uses': {'btc': ['gold']}, 'again': NOW + WEEK, 'next': 0}
+        explore.reportNoted(told, {'btc': ['oil']}, False, NOW)
+        assert told == {'uses': {'btc': ['gold']}, 'again': NOW + WEEK, 'next': NOW + DAY}
+        assert explore.toReport({'btc': ['oil']}, told, NOW + HOUR) is None
+        assert explore.toReport({'btc': ['oil']}, told, NOW + DAY) == {'btc': ['oil']}
 
     def test_an_input_is_followed_for_a_week_after_a_model_last_used_it(self):
         explored = {'eth': {'used': NOW - HOUR}, 'gold': {'used': NOW - WEEK}, 'silver': {'next': NOW},
@@ -152,6 +207,17 @@ class Relays:
         return index, {p: [r for r in self.rows[name] if piece(name, r[0]) == p] for p in ask if p not in self.withheld}
 
 
+class Central:
+    """Central's taking of the reports of inputs: what it was told, in order. `down`: it takes none."""
+
+    def __init__(self):
+        self.told, self.down = [], False
+
+    def reportInputs(self, uses):
+        self.told.append(uses)
+        return None if self.down else uses
+
+
 class Model:
     """A stream's model in the engine: what it forecasts with, and the rows it was given, which it stores
     as a real one does (`stores` False: one that fails to)."""
@@ -189,17 +255,19 @@ def neuron(monkeypatch):
     engine.dropInput = lambda u: engine.inputs.pop(u, None)
     meta = {}
     fake.__dict__.update(
-        nostrPubkey=KEY, relays=Relays(), _networkExplored=None, _networkInputs=set(),
+        nostrPubkey=KEY, relays=Relays(), server=Central(), _networkExplored=None, _networkInputs=set(),
         _networkPlan={'publisher': PUBLISHER, 'streams': [{'name': n, 'cadence_seconds': 3600} for n in LISTED]},
         networkDB=types.SimpleNamespace(
             get_active=lambda: [{'stream_name': 'btc', 'provider_pubkey': PUBLISHER},
                                 {'stream_name': 'eth', 'provider_pubkey': 'another'}],
             get_meta=meta.get, set_meta=meta.__setitem__),
         ensureEngine=lambda: engine, EXPLORE_META_KEY=StartupDag.EXPLORE_META_KEY,
+        REPORTED_META_KEY=StartupDag.REPORTED_META_KEY,
         _numericObservationValue=StartupDag._numericObservationValue, _safeEpoch=StartupDag._safeEpoch)
     fake.overRelays = True
     fake._networkCentralsOverRelays = lambda: fake.overRelays
     fake._networkSetInputs = lambda names: StartupDag._networkSetInputs(fake, names)
+    fake._networkReportInputs = lambda *a: StartupDag._networkReportInputs(fake, *a)
     fake._networkHistoryOf = lambda *a: fake.relays.of(*a)
     fake._networkExploreLook = lambda *a: StartupDag._networkExploreLook(fake, *a)
     fake.step = lambda: StartupDag._networkExploreOnce(fake)
@@ -317,6 +385,69 @@ class TestTheNeuronsStep:
         assert neuron.step() is False and neuron._networkInputs == {'gold'}
         neuron.now = NOW + WEEK + 2 * HOUR
         assert neuron.step() is True and neuron._networkInputs == set()
+
+    def test_the_inputs_its_models_use_are_told_to_central_when_they_change(self, neuron):
+        model = neuron.engine.streamModels[uuid('btc')] = Model(uses=['gold', 'btc', 'silver'], name='NeighboursAdapter')
+        neuron.engine.streamModels['a stream of another publisher'] = Model(uses=['gold'], name='NeighboursAdapter')
+        for _ in range(3):
+            neuron.step()
+        assert neuron.server.told == [{'btc': ['gold', 'silver']}]         # once, not at every step; never itself
+        model.extra.neighbours = [uuid('gold')]
+        neuron.step()
+        assert neuron.server.told[1:] == [{'btc': ['gold']}]
+        model.name = None                                                   # the last value again
+        neuron.step()
+        neuron.step()
+        assert neuron.server.told[2:] == [{'btc': []}]
+        # Kept over a restart: a new process does not say it all again.
+        neuron._networkExplored = None
+        neuron.step()
+        assert len(neuron.server.told) == 3
+
+    def test_a_restart_does_not_take_a_report_back(self, neuron):
+        model = neuron.engine.streamModels[uuid('btc')] = Model(uses=['gold'], name='NeighboursAdapter')
+        neuron.step()
+        assert neuron.server.told == [{'btc': ['gold']}]
+        # A new process: no stream has a model until its next value comes.
+        neuron.engine.streamModels.clear()
+        neuron._networkExplored = None
+        for _ in range(3):
+            neuron.step()
+        assert neuron.server.told == [{'btc': ['gold']}]
+        neuron.engine.streamModels[uuid('btc')] = model                    # the model is back, as it was
+        neuron.step()
+        assert neuron.server.told == [{'btc': ['gold']}]
+        # A stream it no longer predicts is taken back.
+        neuron.networkDB.get_active = lambda: []
+        neuron.step()
+        assert neuron.server.told[1:] == [{'btc': []}]
+
+    def test_a_report_central_does_not_take_is_told_again_a_day_later(self, neuron):
+        neuron.engine.streamModels[uuid('btc')] = Model(uses=['gold'], name='NeighboursAdapter')
+        neuron.server.down = True
+        for _ in range(3):
+            neuron.step()
+        assert neuron.server.told == [{'btc': ['gold']}]                    # one try, not one a step
+        neuron.server.down, neuron.now = False, NOW + DAY
+        neuron.step()
+        neuron.step()
+        assert neuron.server.told == [{'btc': ['gold']}] * 2
+        neuron.now = NOW + DAY + WEEK                                       # still in use a week on: said again
+        neuron.step()
+        assert neuron.server.told == [{'btc': ['gold']}] * 3
+
+    def test_with_a_satorilib_from_before_the_call_nothing_is_told_and_nothing_breaks(self, neuron):
+        neuron.engine.streamModels[uuid('btc')] = Model(uses=['gold'], name='NeighboursAdapter')
+        neuron.server = types.SimpleNamespace()
+        assert neuron.step() is True and neuron._networkInputs == {'gold'}
+
+    def test_a_hinted_input_is_read_before_the_other_streams(self, neuron):
+        others = explore.order(KEY, ['eth', 'gold', 'silver'])
+        neuron._networkPlan['streams'] = [
+            {'name': n, 'cadence_seconds': 3600, **({'inputs': [others[-1]]} if n == 'btc' else {})} for n in LISTED]
+        for _ in range(4):
+            neuron.step()
+        assert [name for name, _ in neuron.relays.asked] == ['btc', others[-1], others[0], others[1]]
 
     def test_what_was_explored_is_on_the_engines_hands_again_after_a_restart(self, neuron):
         _hold(neuron.storage, 'gold', neuron.relays.rows['gold'][-200:])

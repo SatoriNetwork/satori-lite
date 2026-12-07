@@ -423,6 +423,19 @@ as an input is followed on the relays as an input alone (`_networkInputs`,
 cap, and for a week after a model last used it. Only a neuron on central's
 relay plan with the engine on "Automatic" explores.
 
+**What neurons tell each other through central** (`_networkReportInputs`,
+`explore.inUse`, `explore.toReport`). A neuron tells central which inputs the
+models of the streams it predicts forecast with (`POST /api/v1/inputs/report`,
+`{stream: [inputs]}`, with its login): when that changes, and again each week
+while in use, never at every step. A restart takes nothing back: a report is
+taken back only by a model that is there and takes no input, or when the
+neuron no longer predicts the stream. Central hands back, on a stream of its
+list, the `inputs` enough neurons reported for it (central-lite
+`src/utils/inputs.py`). A neuron uses such a hint for one thing: the hinted
+inputs of the streams it predicts are read from the relays before the other
+streams (`explore.hints`, `explore.nextLook`). Whether a model takes a hinted
+stream is still decided by its own check on the neuron's own data.
+
 **When TimesFM loads** (`adapters/timesfm/timesfm_adapter.py`). Building the
 adapter loads nothing, and until the model is there its forecast is the last
 value. The model loads in a thread of its own the first time a stream asks

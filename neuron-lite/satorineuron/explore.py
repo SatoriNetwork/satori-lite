@@ -10,7 +10,10 @@ NeighboursAdapter), so the neuron gets to know the rest of central's list:
   pieces it signs (satorilib KIND_STREAM_HISTORY), so central is not asked;
 - the engine's search tries them as inputs of each stream it predicts;
 - a stream that a model in use takes as an input is followed on the relays as
-  an input alone: its values are kept, with no model and no prediction of it.
+  an input alone: its values are kept, with no model and no prediction of it;
+- the neuron tells central which inputs its models use, and central hands
+  back, with its stream list, the inputs enough neurons reported for a stream:
+  hints, which only decide what is read first.
 
 Only the rules are here; start.py does the reading and the following.
 """
@@ -33,17 +36,72 @@ def order(key: str, names) -> list:
         f'explore-stream|{key}|{name}'.encode()).digest())
 
 
-def nextLook(key: str, listed, predicted, explored: dict, now: float):
+def nextLook(key: str, listed, predicted, explored: dict, now: float, hinted=()):
     """The stream to look at now, or None when none is due.
 
     listed: the names on central's list. predicted: those this neuron
     predicts. explored: {name: {'next': when it is looked at again, 'seen':
-    {piece: the values it held when taken}}}. A stream never looked at is
-    due. First those it predicts, then the others, each in the neuron's own
-    order."""
+    {piece: the values it held when taken}}}. hinted: the inputs central
+    hints for the streams it predicts. A stream never looked at is due.
+    First those it predicts, then the hinted, then the others, each in the
+    neuron's own order."""
     names = order(key, listed)
     due = [name for name in names if now >= ((explored.get(name) or {}).get('next') or 0)]
-    return next((name for name in due if name in predicted), due[0] if due else None)
+    for first in (predicted, hinted):
+        for name in due:
+            if name in first:
+                return name
+    return due[0] if due else None
+
+
+def hints(streams, predicted) -> set:
+    """The inputs central hints for the streams this neuron predicts, from
+    central's stream list ([{'name': ..., 'inputs': [...]}, ...]; an older
+    central names none)."""
+    return {name for stream in streams or () if isinstance(stream, dict) and stream.get('name') in predicted
+            for name in stream.get('inputs') or () if isinstance(name, str)} - set(predicted)
+
+
+def inUse(known: dict, predicted, reported: dict) -> dict:
+    """{stream: [inputs]} as it stands now, to compare with what central was
+    told. known: the streams this neuron predicts that have a model now,
+    each with the inputs the model forecasts with ([] where it takes none).
+    A stream it predicts that has no model yet (the first hour after a
+    start) stays as reported: only a model that is there and takes no input
+    takes a report back. One it no longer predicts is not in use."""
+    before = reported.get('uses') or {}
+    uses = {stream: inputs for stream, inputs in before.items() if stream in predicted and stream not in known}
+    uses.update({stream: inputs for stream, inputs in known.items() if inputs})
+    return uses
+
+
+def toReport(uses: dict, reported: dict, now: float):
+    """What to tell central now of the inputs this neuron's models use, as
+    {stream: [inputs]} (an empty list: none any more), or None for nothing.
+
+    uses: {stream: [inputs]} now. reported: {'uses': what central last took,
+    'again': when all of it is said again, 'next': no call before this}.
+    A change is told when it happens; what is still in use is told again
+    every AGAIN_AFTER, since central counts a report for two weeks."""
+    if now < (reported.get('next') or 0):
+        return None
+    before = reported.get('uses') or {}
+    changed = {stream: uses.get(stream, []) for stream in {*uses, *before}
+               if uses.get(stream, []) != before.get(stream, [])}
+    if uses and now >= (reported.get('again') or 0):
+        return dict(uses, **changed)
+    return changed or None
+
+
+def reportNoted(reported: dict, uses: dict, taken: bool, now: float) -> None:
+    """Writes into `reported` how a report went: central took it, or did not
+    (central down, or an older central that does not know the call), which
+    is tried again after SOON."""
+    if taken:
+        reported.update(uses={stream: list(inputs) for stream, inputs in uses.items() if inputs},
+                        again=now + AGAIN_AFTER, next=0)
+    else:
+        reported['next'] = now + SOON
 
 
 def wanted(index: dict, seen: dict) -> list:

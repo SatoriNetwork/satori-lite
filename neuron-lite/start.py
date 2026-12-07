@@ -1329,6 +1329,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
     # takes. The rules: satorineuron/explore.py.
 
     EXPLORE_META_KEY = 'explored_streams'
+    REPORTED_META_KEY = 'reported_inputs'
 
     async def _networkExploreLoop(self) -> None:
         """One step of exploring every explore.EXPLORE_EVERY, from a moment
@@ -1382,11 +1383,17 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         explored, now = self._networkExplored, time.time()
         # The streams a model forecasts with now.
         names = {uuid: name for name, uuid in uuids.items()}
-        for model in list(engine.streamModels.values()):
+        known = {}      # the streams it predicts that have a model now: the inputs it forecasts with
+        for streamUuid, model in list(engine.streamModels.items()):
+            taken = []
             if model.forecastsWith() == engines.NeighboursAdapter.__name__:
-                for uuid in model.extra.neighbours:
-                    if uuid in names:
-                        explored.setdefault(names[uuid], {})['used'] = now
+                taken = [names[uuid] for uuid in model.extra.neighbours if uuid in names]
+                for name in taken:
+                    explored.setdefault(name, {})['used'] = now
+            mine = names.get(streamUuid)
+            if mine in predicted:
+                known[mine] = sorted(set(taken) - {mine})
+        self._networkReportInputs(known, predicted, now)
         for name in listed:
             entry = explored.get(name) or {}
             # A stream whose values are gone from the store is read afresh.
@@ -1397,11 +1404,38 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 engine.dropInput(uuids[name])
             elif (entry.get('seen') or entry.get('used')) and uuids[name] not in engine.inputs:
                 engine.holdInput(uuids[name])
-        name = explore.nextLook(self.nostrPubkey or '', listed, predicted, explored, now)
+        name = explore.nextLook(self.nostrPubkey or '', listed, predicted, explored, now,
+                                explore.hints(plan['streams'], predicted))
         if name is not None:
             self._networkExploreLook(engine, publisher, name, uuids[name], name in predicted, explored, now)
         self.networkDB.set_meta(self.EXPLORE_META_KEY, json.dumps(explored))
         return self._networkSetInputs(explore.followed(explored, predicted, now) & set(listed))
+
+    def _networkReportInputs(self, known: dict, predicted, now: float) -> None:
+        """Tells central the inputs this neuron's models use, {stream:
+        [inputs]}, when that changed since central last took it, and again
+        each week while in use (explore.inUse, explore.toReport). `known`:
+        the streams it predicts that have a model now, with the model's
+        inputs. Central makes of the neurons' reports the hints it hands
+        out with its stream list."""
+        from satorineuron import explore
+
+        try:
+            reported = json.loads(self.networkDB.get_meta(self.REPORTED_META_KEY) or '{}')
+        except ValueError:
+            reported = {}
+        uses = explore.inUse(known, predicted, reported)
+        report = explore.toReport(uses, reported, now)
+        tell = getattr(self.server, 'reportInputs', None)       # a satorilib from before the call: nothing is told
+        if report is None or tell is None:
+            return
+        taken = tell(report) is not None
+        explore.reportNoted(reported, uses, taken, now)
+        self.networkDB.set_meta(self.REPORTED_META_KEY, json.dumps(reported))
+        said = ', '.join(f"{stream}: {' '.join(inputs) or 'none'}" for stream, inputs in sorted(report.items()))
+        logging.info(
+            f'Network: inputs in use told to central ({said})' if taken
+            else 'Network: central did not take the inputs in use, told again in a day', color='green')
 
     def _networkSetInputs(self, names: set) -> bool:
         changed = names != self._networkInputs

@@ -624,8 +624,14 @@ def inputs():
         """Only for the newest 1,000 values a new model starts with (_backfillCentralHistory)."""
         histories = {name: list(zip(times[:n], values[:n])) for name, values in series.items()}
 
+        told = []       # the reports of inputs it took
+
         def getObservationsHistory(self, uuid, limit=1000):
             return FakeServer.getObservationsHistory(self, uuid)[-limit:]
+
+        def reportInputs(self, uses):
+            self.told.append(uses)
+            return uses
 
     class Relay:
         """A held relay with the streams' past as their publisher keeps it there: each stream's index and
@@ -687,6 +693,9 @@ def inputs():
     streams, _ = asyncio.run(neuron._networkFollowed())
     check(changed and neuron._networkInputs == {'lead'} and streams == [(publisher, 'lead'), (publisher, 'target')],
           f'that stream is followed on the relays as an input: {sorted(neuron._networkInputs)}')
+    neuron._networkExploreOnce()
+    check(Central.told == [{'target': ['lead']}],
+          f'central is told the input the model uses, once: {Central.told}')
     lastValue = float(model.data['value'].iloc[-1])
     forecast = float(model._runForecast(model.stable)['pred'].iloc[0])
     neuron._networkTakeInput(live('lead', n))
@@ -696,8 +705,8 @@ def inputs():
     check(np.isfinite(forecast) and forecast != lastValue, f'the forecast is not the last value: {forecast:.3f}, {lastValue:.3f}')
     again = neuronOf()
     again._networkExploreOnce()
-    check(len(again.ensureEngine().inputs) == 3 and again._networkInputs == {'lead'},
-          'after a restart the inputs are on hand again and the stream is still followed')
+    check(len(again.ensureEngine().inputs) == 3 and again._networkInputs == {'lead'} and len(Central.told) == 1,
+          'after a restart the inputs are on hand again, the stream is still followed, and central is not told again')
 
 
 def main():
