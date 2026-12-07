@@ -46,6 +46,7 @@ def harness(monkeypatch):
         h._networkClients = {}
         h._networkSubscribed = {}
         h._networkPlan = {}
+        h._networkInputs = set()
         h._networkHeld = []
         h._networkWatch = start.RelayWatch()
         h._networkUnsent = {}

@@ -149,6 +149,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self._networkRecentSeqs: dict = {}  # (stream_name, provider_pubkey) -> seqs of the values last taken
         self._networkPlan: dict = {}  # central's relay plan for this neuron: relays (in order), keep, publisher
         self._centralStreamUuids: dict = {}  # stream name -> central's uuid of it (_backfillCentralHistory)
+        self._networkExplored: Optional[dict] = None  # what is known of central's streams as inputs (_networkExploreOnce)
+        self._networkInputs: set = set()  # names of central's streams followed as inputs alone
         self._networkHeld: list = []  # the relays of the plan this neuron holds now
         self._networkWatch = RelayWatch()  # what each held relay delivered, and which to leave
         self._networkUnsent: dict = {}  # stream_name -> (observation, metadata) no relay took yet
@@ -320,6 +322,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
 
         fetch_task = None
         watch_task = None
+        explore_task = None
         next_relay_publish_at = 0.0
         published_relays = None
         try:
@@ -355,6 +358,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 if watch_task is None or watch_task.done():
                     watch_task = asyncio.create_task(
                         self._networkWatchLoop(SatoriNostrConfig))
+                if explore_task is None or explore_task.done():
+                    explore_task = asyncio.create_task(self._networkExploreLoop())
                 if self.market is not None:
                     await self.market.pass_()
                 # Start the data source manager after the first reconcile
@@ -382,7 +387,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 # apart, so they do not all return to a relay in one moment.
                 await asyncio.sleep(3600 + random.uniform(0, 300))
         finally:
-            for task in (fetch_task, watch_task):
+            for task in (fetch_task, watch_task, explore_task):
                 if task is not None and not task.done():
                     task.cancel()
                     try:
@@ -859,7 +864,12 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         subs = await asyncio.to_thread(self.networkDB.get_active)
         channels = await asyncio.to_thread(
             self.networkDB.get_channels_as_sender)
-        streams = sorted({(s['provider_pubkey'], s['stream_name']) for s in subs})
+        streams = {(s['provider_pubkey'], s['stream_name']) for s in subs}
+        # And central's streams a model takes as an input (_networkExploreOnce).
+        publisher = (self._networkPlan or {}).get('publisher')
+        if publisher:
+            streams |= {(publisher, name) for name in self._networkInputs}
+        streams = sorted(streams)
         receivers = sorted({c['receiver_nostr_pubkey'] for c in channels
                             if c.get('receiver_nostr_pubkey')})
         return streams, receivers
@@ -1311,6 +1321,163 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             result[key] = (ts, s.is_likely_active(ts))
         return result
 
+    # ── Central's other streams as inputs ────────────────────────────────
+    # A model may take other streams as inputs (the engine's
+    # NeighboursAdapter). The neuron gets to know central's other streams by
+    # asking central for their past, slowly, and follows on the relays those
+    # a model in use takes. The rules: satorineuron/explore.py.
+
+    EXPLORE_META_KEY = 'explored_streams'
+
+    async def _networkExploreLoop(self) -> None:
+        """One step of exploring every explore.EXPLORE_EVERY, from a moment
+        of the neuron's own, so the network's calls to central are spread."""
+        from satorineuron import explore
+        await asyncio.sleep(random.uniform(0, explore.EXPLORE_EVERY))
+        while True:
+            try:
+                if await asyncio.to_thread(self._networkExploreOnce):
+                    await self._networkRefreshFollowed()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logging.warning(f'Network: exploring streams failed: {e}')
+            await asyncio.sleep(explore.EXPLORE_EVERY)
+
+    def _networkExploreOnce(self) -> bool:
+        """One step of exploring central's other streams as inputs: the
+        streams models take are noted, the explored ones are put on the
+        engine's hands, and central is asked one thing (explore.nextCall).
+        Returns whether the streams followed as inputs changed.
+
+        Only while central's streams come over relays (so only a neuron in
+        central's rollout) and the engine is on Automatic with a model that
+        takes other streams; otherwise nothing is asked and none is followed.
+        """
+        from satorineuron import explore
+        from satorineuron.relay_ids import relay_stream_ids
+        from satoriengine.veda import engine as engines
+
+        plan = self._networkPlan or {}
+        publisher = plan.get('publisher')
+        if (not self._networkCentralsOverRelays()
+                or engines.NeighboursAdapter is None
+                or engines.NeighboursAdapter not in engines.AUTO_EXTRAS
+                or engines._getPreferredAdapterSetting() != 'auto'):
+            return self._networkSetInputs(set())
+        engine = self.ensureEngine()
+        if engine is None:
+            return False
+        listed = [s['name'] for s in plan['streams'] if isinstance(s, dict) and s.get('name')]
+        uuids = {name: relay_stream_ids(name, publisher)[0].uuid for name in listed}
+        predicted = {s['stream_name'] for s in self.networkDB.get_active()
+                     if s['provider_pubkey'] == publisher}
+        if self._networkExplored is None:
+            try:
+                self._networkExplored = json.loads(self.networkDB.get_meta(self.EXPLORE_META_KEY) or '{}')
+            except ValueError:
+                self._networkExplored = {}
+        explored, now = self._networkExplored, time.time()
+        # The streams a model forecasts with now.
+        names = {uuid: name for name, uuid in uuids.items()}
+        for model in list(engine.streamModels.values()):
+            if model.forecastsWith() == engines.NeighboursAdapter.__name__:
+                for uuid in model.extra.neighbours:
+                    if uuid in names:
+                        explored.setdefault(names[uuid], {})['used'] = now
+        # What was explored is on the engine's hands for the models' search.
+        for name in listed:
+            if name in predicted:
+                engine.dropInput(uuids[name])
+            elif name in explored and uuids[name] not in engine.inputs:
+                engine.holdInput(uuids[name])
+        storage = engine.storage
+        held = {name: (storage.getStreamRowCount(uuid), storage.getOldestStreamTimestamp(uuid),
+                       storage.getLatestStreamTimestamp(uuid)) for name, uuid in uuids.items()}
+        call = explore.nextCall(self.nostrPubkey or '', listed, predicted, held, explored, now)
+        if call is not None:
+            name, kind = call
+            self._networkExploreAsk(
+                engine, name, kind, uuids[name], held[name], name in predicted, explored, now)
+        self.networkDB.set_meta(self.EXPLORE_META_KEY, json.dumps(explored))
+        return self._networkSetInputs(explore.followed(explored, predicted, now) & set(listed))
+
+    def _networkSetInputs(self, names: set) -> bool:
+        changed = names != self._networkInputs
+        if changed:
+            logging.info(
+                'Network: streams followed as inputs: ' + (', '.join(sorted(names)) or 'none'),
+                color='green')
+        self._networkInputs = names
+        return changed
+
+    def _networkExploreAsk(self, engine, name: str, kind: str, uuid: str, held: tuple,
+                           predicted: bool, explored: dict, now: float) -> None:
+        """Asks central for one part of a stream's past (explore.nextCall's
+        `kind`) and keeps what is new: through the stream's model when it has
+        one, else in the engine's store and on its hands as an input. A call
+        central does not answer changes nothing, and is made again."""
+        import pandas as pd
+        from satorineuron import explore
+        from satoriengine.data_helper import batch_to_stream_frames
+
+        _, oldest, newest = held
+        if name not in self._centralStreamUuids:
+            self._centralStreamUuids = {
+                o['stream']['name']: o['stream']['uuid']
+                for o in self.server.getObservationsBatch(limit=1000) or []
+                if o.get('stream')}
+        central = self._centralStreamUuids.get(name)
+        if central is None:
+            if self._centralStreamUuids:        # central answered, and has no values of it yet
+                explored.setdefault(name, {})['at'] = now
+            return
+        rows = self.server.observationsHistory(
+            central, limit=explore.PAGE,
+            since=newest if kind == 'since' else None,
+            before=oldest if kind == 'older' else None)
+        if rows is None:
+            return
+        frame = batch_to_stream_frames(rows).get(central)
+        given = [] if frame is None else frame.to_dict('records')
+        new = explore.keep(given, kind, oldest, newest)
+        before = engine.storage.getStreamRowCount(uuid)
+        if new:
+            new = pd.DataFrame(new)
+            model = engine.streamModels.get(uuid)
+            if model is not None:
+                model.ingestForRelay(pd.DataFrame({
+                    'date_time': pd.to_datetime(new['epoch'], unit='s', utc=True),
+                    'value': new['value'], 'id': new['id']}))
+            else:
+                engine.storage.storeStreamData(uuid, new)
+                if not predicted:
+                    engine.holdInput(uuid)
+        # What the store really took: a call that added nothing is not made
+        # again at the next step, whatever the reason.
+        kept = engine.storage.getStreamRowCount(uuid) - before
+        explore.noted(explored, name, kind, len(given), kept, now)
+        logging.info(
+            f'Network: explored {name} ({kind}): {kept} of {len(given)} values from central kept',
+            color='green')
+
+    def _networkTakeInput(self, obs) -> None:
+        """A value of a stream followed as an input alone: into the engine's
+        store and onto its hands, with no model and no prediction of it. The
+        same value from another relay is the same row of the store."""
+        import pandas as pd
+        from satorineuron.relay_ids import relay_stream_ids
+
+        value = self._numericObservationValue(obs.observation.value)
+        epoch = self._safeEpoch(obs.observation.timestamp)
+        engine = self.ensureEngine()
+        if value is None or epoch is None or engine is None:
+            return
+        uuid = relay_stream_ids(obs.stream_name, obs.nostr_pubkey)[0].uuid
+        if engine.storage.storeStreamData(uuid, pd.DataFrame({
+                'epoch': [epoch], 'value': [value], 'id': [str(obs.observation.seq_num)]})):
+            engine.holdInput(uuid)
+
     async def _networkListen(self, relay_url: str):
         """Listen for observations on a relay and save them to the DB.
 
@@ -1326,6 +1493,10 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                     self.networkDB.is_subscribed,
                     obs.stream_name, obs.nostr_pubkey)
                 if not subscribed:
+                    if (obs.observation is not None
+                            and obs.stream_name in self._networkInputs
+                            and obs.nostr_pubkey == self._networkPlan.get('publisher')):
+                        await asyncio.to_thread(self._networkTakeInput, obs)
                     continue
                 if (obs.observation is not None
                         and obs.nostr_pubkey == self._networkPlan.get('publisher')):

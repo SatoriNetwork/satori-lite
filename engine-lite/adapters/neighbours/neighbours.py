@@ -1,0 +1,326 @@
+"""Other streams as inputs: for a stream with a horizon, a ridge on the stream's
+own changes and on the recent changes of up to MAX_INPUTS other streams this
+neuron holds, the ones a search finds to lower the error on the stream's past.
+
+Tested offline before it was written here (forecast-data/results/
+inputs-search-2, tasks/todo.md 2026-12-06): on streams with nothing to find it
+is used in under 0.5% of the weeks, and where other streams lead it finds them.
+The search below is that one. It gave the tested file's answers on the
+same values (inputs-search-2/same_as_tested.py), and tests/engine/
+test_neighbours_unit.py pins some of them.
+"""
+from typing import Callable, Union
+import os
+import joblib
+import numpy as np
+import pandas as pd
+from satorilib.logging import info, debug, warning, error
+from satoriengine.veda.adapters.interface import (
+    ModelAdapter, TrainingResult,
+    CHECK_MIN_ROWS as _MIN_FIT, CHECK_PERIODS as _PERIODS,
+    CHECK_MAX_ERROR as _MAX_ERROR, CHECK_MIN_WINS as _MIN_WINS, CHECK_HISTORY as _HISTORY)
+from satoriengine.veda.adapters.xgboost.xgb import XgbAdapter
+
+# Bumped when the saved model's meaning changes.
+_SCHEMA_VERSION = 1
+
+_HOUR = 3600 * 10 ** 9
+# What another stream gives: its change over the last 1, 2, 3 and 24 hours.
+_LAGS = (1, 2, 3, 24)
+# A neighbour's value counts only if it is this much older than the row it is
+# used on. The values of an hour arrive in any order, so a model trained on
+# same hour values would be given older ones when it forecasts.
+_DELAY = 30 * 60 * 10 ** 9
+# And no older than this past that: an older one is no value.
+_FRESH = 3 * _HOUR
+# The stream's own inputs: the default model's changes and "over" columns.
+_OWN = [f'change{lag}' for lag in (1, 2, 3, 5, 8, 13, 21, 34, 55)] + ['over_day', 'over_week', 'over_same_time']
+_ALPHA = 100.0
+_MAX_INPUTS = 3         # neighbours in one model
+_MIN_GAIN = 0.01        # a round must lower the error over the stretches by this share
+_BLOCKS = 5             # stretches a candidate is judged on
+_MIN_ROWS = 200         # fewer full rows to fit on: not tried
+
+
+def _ns(times) -> np.ndarray:
+    """Times as UTC nanoseconds."""
+    return pd.DatetimeIndex(pd.to_datetime(times, utc=True)).asi8
+
+
+def _asOf(pt: np.ndarray, pv: np.ndarray, at: np.ndarray) -> np.ndarray:
+    """The stream's newest value at or before each time `at`, NaN where it
+    has none that is fresh."""
+    i = np.searchsorted(pt, at, side='right') - 1
+    has = i >= 0
+    j = np.where(has, i, 0)
+    return np.where(has & (at - pt[j] <= _FRESH), pv[j], np.nan)
+
+
+def _changes(pt: np.ndarray, pv: np.ndarray, rowNs: np.ndarray) -> np.ndarray:
+    """(rows, len(_LAGS)): the stream's change over the last hours, as known
+    _DELAY before each row's time."""
+    at = rowNs - _DELAY
+    now = _asOf(pt, pv, at)
+    return np.stack([now - _asOf(pt, pv, at - lag * _HOUR) for lag in _LAGS], axis=1)
+
+
+def _x(T: dict, chosen: list, rows: np.ndarray) -> np.ndarray:
+    return np.hstack([T['own'][rows]] + [T['nb'][rows, c] for c in chosen]) if chosen else T['own'][rows]
+
+
+def _ridge(T: dict, chosen: list, train: np.ndarray) -> Union[np.ndarray, None]:
+    """The weights of a ridge with no constant (with nothing to go on it says
+    the last value), each column in units of its own spread on the rows of
+    the fit. None with too few full rows."""
+    x = _x(T, chosen, train)
+    full = np.isfinite(x).all(axis=1)
+    if full.sum() < _MIN_ROWS:
+        return None
+    x, y = x[full], T['y'][train][full]
+    spread = x.std(axis=0)
+    spread[~(spread > 0)] = 1.0
+    a = x / spread
+    return np.linalg.solve(a.T @ a + _ALPHA * np.eye(a.shape[1]), a.T @ y) / spread
+
+
+def _say(T: dict, chosen: list, weights: np.ndarray, rows: np.ndarray) -> np.ndarray:
+    return np.nan_to_num(_x(T, chosen, rows)) @ weights
+
+
+def _stretches(T: dict, fit: np.ndarray) -> list:
+    """[(the rows a stretch is forecast from, the stretch)]: the fit's rows in
+    _BLOCKS stretches. A stretch is forecast from the rows answered before it
+    starts and the rows that start after its last answer, so no row of the
+    fit shares an answer's hours with it."""
+    out = []
+    for block in np.array_split(fit, _BLOCKS):
+        before = T['targetNs'][fit] <= T['rowNs'][block[0]]
+        after = T['rowNs'][fit] >= T['targetNs'][block].max()
+        out.append((fit[before | after], block))
+    return out
+
+
+def _error(T: dict, chosen: list, stretches: list) -> Union[float, None]:
+    """The error of a ridge on these neighbours over all the stretches. None
+    where it cannot be fitted."""
+    error_ = 0.0
+    for train, block in stretches:
+        weights = _ridge(T, chosen, train)
+        if weights is None:
+            return None
+        error_ += float(np.abs(T['y'][block] - _say(T, chosen, weights, block)).sum())
+    return error_
+
+
+def _select(T: dict, fit: np.ndarray, candidates: list) -> list:
+    """The neighbours to use, in the order found: each round tries every
+    candidate as one more input and keeps the one with the lowest error over
+    the stretches, while that is at least _MIN_GAIN lower than the best so
+    far (the last value or the ridge on the own inputs alone, whichever is
+    better)."""
+    candidates, chosen = sorted(candidates), []
+    if len(fit) < _MIN_ROWS + _BLOCKS:
+        return chosen
+    stretches = _stretches(T, fit)
+    best = float(np.abs(T['y'][fit]).sum())
+    own = _error(T, [], stretches)
+    if own is not None:
+        best = min(best, own)
+    while len(chosen) < _MAX_INPUTS:
+        tried = []
+        for c in candidates:
+            if c in chosen:
+                continue
+            error_ = _error(T, chosen + [c], stretches)
+            if error_ is not None:
+                tried.append((error_, c))
+        if not tried:
+            break
+        error_, c = min(tried)
+        if not error_ <= best * (1 - _MIN_GAIN):
+            break
+        chosen, best = chosen + [c], error_
+    return chosen
+
+
+def _search(T: dict, fit: np.ndarray, candidates: list, rows: np.ndarray) -> tuple:
+    """(the changes expected for `rows`, the neighbours used, the weights).
+    Zeros with no neighbour worth using."""
+    chosen = _select(T, fit, candidates)
+    weights = _ridge(T, chosen, fit) if chosen else None
+    if weights is None:
+        return np.zeros(len(rows)), [], None
+    return _say(T, chosen, weights, rows), chosen, weights
+
+
+def _checked(T: dict, fit: np.ndarray, candidates: list) -> tuple:
+    """The engine's check (XgbAdapter._check's way), on the whole procedure:
+    the newest half of the rows in _PERIODS periods, each forecast by a search
+    of only the rows answered by its start. (Whether it passed: the error at
+    most _MAX_ERROR of the last value's and lower in _MIN_WINS of the
+    periods; the error as a share of the last value's over the periods it
+    looked at; the periods won.) It stops once it can no longer pass."""
+    error_, last, wins = 0.0, 0.0, 0
+    for done, period in enumerate(np.array_split(fit[len(fit) // 2:], _PERIODS), 1):
+        known = fit[T['targetNs'][fit] <= T['rowNs'][period[0]]]
+        said = _search(T, known, candidates, period)[0]
+        y = T['y'][period]
+        periodError, periodLast = float(np.abs(y - said).sum()), float(np.abs(y).sum())
+        error_, last, wins = error_ + periodError, last + periodLast, wins + (periodError < periodLast)
+        if done - wins > _PERIODS - _MIN_WINS:
+            break
+    share = error_ / last if last > 0 else np.inf
+    return bool(done == _PERIODS and share <= _MAX_ERROR and wins >= _MIN_WINS), share, wins
+
+
+class NeighboursAdapter(ModelAdapter):
+
+    checksItself = True     # _checked, inside fit
+
+    # Set by the Engine: given a stream's uuid, the values of the other
+    # streams this neuron holds, as {uuid: DataFrame with date_time and value}.
+    others: Union[Callable[[str], dict], None] = None
+
+    @staticmethod
+    def condition(*args, **kwargs) -> float:
+        return 1.0 if NeighboursAdapter.others is not None else 0
+
+    def __init__(self, **kwargs):
+        super().__init__()
+        self.uid: str = str(kwargs.get('uid') or '')
+        # The ridge's weights: the own inputs, then len(_LAGS) for each neighbour.
+        self.model: Union[np.ndarray, None] = None
+        self.modelError: float = None
+        # The uuids of the streams it takes as inputs, in the weights' order.
+        self.neighbours: list = []
+        self.horizonSeconds: Union[int, None] = None
+        # It did not beat the last value (_checked): it gives the last value.
+        self.belowFloor: bool = False
+        self.wins: int = 0
+
+    # What is saved beside the weights.
+    _SAVED = ('modelError', 'neighbours', 'horizonSeconds', 'belowFloor', 'wins')
+
+    def load(self, modelPath: str, **kwargs) -> Union[None, np.ndarray]:
+        try:
+            saved = joblib.load(modelPath)
+            if saved.get('schema_version') != _SCHEMA_VERSION or saved.get('inputs') != (_OWN, _LAGS):
+                warning(f"Refusing to load a model of other inputs. Will retrain. Path: {modelPath}")
+                return None
+            state = {name: saved[name] for name in self._SAVED}
+            self.model = saved['weights']
+            for name, value in state.items():
+                setattr(self, name, value)
+            return self.model
+        except Exception as e:
+            debug(f"No model loaded from {modelPath}: {e}")
+            return None
+
+    def save(self, modelpath: str, **kwargs) -> bool:
+        try:
+            os.makedirs(os.path.dirname(modelpath), exist_ok=True)
+            state = {name: getattr(self, name) for name in self._SAVED}
+            state.update(weights=self.model, inputs=(_OWN, _LAGS), schema_version=_SCHEMA_VERSION)
+            joblib.dump(state, modelpath)
+            return True
+        except Exception as e:
+            error(f"Failed to save model to {modelpath}: {e}")
+            return False
+
+    def compare(self, other: Union[ModelAdapter, None] = None, **kwargs) -> bool:
+        return self.model is not None
+
+    def score(self, **kwargs) -> float:
+        """ The error of its check over the last value's: below 1 is better. """
+        return np.inf if self.modelError is None else self.modelError
+
+    def _held(self, only: Union[list, None] = None) -> dict:
+        """{uuid: (times in ns, values)} of the other streams this neuron
+        holds (`only`: of these), oldest first, finite values only."""
+        held = {}
+        source = type(self).others
+        for uuid, frame in (source(self.uid) if source is not None else {}).items():
+            if uuid == self.uid or (only is not None and uuid not in only):
+                continue
+            try:
+                values = pd.to_numeric(frame['value'], errors='coerce').to_numpy(dtype=float)
+                times = _ns(frame['date_time'])
+            except Exception:
+                continue
+            keep = np.isfinite(values)
+            times, values = times[keep], values[keep]
+            if len(values) == 0:
+                continue
+            order = np.argsort(times, kind='stable')
+            held[uuid] = (times[order], values[order])
+        return held
+
+    def _table(self, data: pd.DataFrame, horizonSeconds: int, held: dict) -> tuple:
+        """(what the search reads, the uuids of its neighbours by column,
+        the last observed value): the default model's own rows and target,
+        and each held stream's changes as known _DELAY before each row."""
+        own = XgbAdapter()
+        dataset, _ = own._manageData(data, horizonSeconds)
+        rowNs = _ns(own._rowTimes)
+        y = dataset['tomorrow'].to_numpy(dtype=float)
+        targetNs = np.where(np.isfinite(y), _ns(own._targetTimes), np.iinfo('int64').max)
+        uuids = sorted(held)
+        return dict(
+            own=dataset[_OWN].to_numpy(dtype=float), y=y, rowNs=rowNs, targetNs=targetNs,
+            nb=(np.stack([_changes(*held[u], rowNs) for u in uuids], axis=1) if uuids
+                else np.zeros((len(y), 0, len(_LAGS))))), uuids, own._lastObservedValue
+
+    def fit(self, data: pd.DataFrame, horizonSeconds: Union[int, None] = None, **kwargs) -> TrainingResult:
+        """
+        Search the other streams on the stream's past, check the whole search
+        there, then fit on all of it. No model without a horizon, with no
+        other stream, or with too few answered values.
+        """
+        self.model, self.neighbours, self.belowFloor = None, [], False
+        self.horizonSeconds = horizonSeconds
+        held = self._held() if horizonSeconds is not None else {}
+        if not held:
+            return TrainingResult(1, self)
+        T, uuids, _ = self._table(data, horizonSeconds, held)
+        fit = np.flatnonzero(np.isfinite(T['y']))[-_HISTORY:]
+        if len(fit) < _MIN_FIT:
+            return TrainingResult(1, self)
+        candidates = list(range(len(uuids)))
+        passed, self.modelError, self.wins = _checked(T, fit, candidates)
+        _, chosen, weights = _search(T, fit, candidates, fit[:0])
+        self.belowFloor = not passed or weights is None
+        if weights is not None:
+            self.model, self.neighbours = weights, [uuids[c] for c in chosen]
+        info(
+            f"Stream {self.uid[:8]} searched {len(uuids)} other streams on {len(fit)} values: "
+            + (f"error {self.modelError:.3f} of the last value's, better in {self.wins} of {_PERIODS}"
+               if passed else "did not beat the last value on the stream's past")
+            + (f"; uses {', '.join(u[:8] for u in self.neighbours)}" if not self.belowFloor else ''),
+            color='green')
+        return TrainingResult(1, self)
+
+    def predict(self, data: pd.DataFrame, horizonSeconds: Union[int, None] = None, **kwargs) -> Union[pd.DataFrame, None]:
+        """The last value plus the change the ridge expects, from the stream's
+        own newest row and its neighbours' values as known _DELAY before it.
+        A neighbour with no fresh value adds nothing. With no model that beat
+        the last value, the last value."""
+        if len(data) == 0:
+            return None
+        usable = self.model is not None and not self.belowFloor and self.horizonSeconds == horizonSeconds
+        if not usable:
+            return pd.DataFrame({
+                'date_time': [pd.Timestamp.now(tz='UTC') + pd.Timedelta(seconds=horizonSeconds or 0)],
+                'pred': [float(data['value'].iloc[-1])]})
+        held = self._held(only=self.neighbours)
+        own = XgbAdapter()
+        dataset, _ = own._manageData(data, horizonSeconds)
+        if dataset is None or own._lastObservedValue is None:
+            return None
+        rowNs = _ns(own._rowTimes)[-1:]
+        x = np.concatenate([dataset[_OWN].to_numpy(dtype=float)[-1]] + [
+            _changes(*held[u], rowNs)[0] if u in held else np.full(len(_LAGS), np.nan)
+            for u in self.neighbours])
+        change = float(np.nan_to_num(x) @ self.model)
+        return pd.DataFrame({
+            'date_time': [pd.Timestamp(dataset.index[-1]) + pd.Timedelta(seconds=horizonSeconds)],
+            'pred': [own._lastObservedValue + change]})

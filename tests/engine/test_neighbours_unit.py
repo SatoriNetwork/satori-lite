@@ -1,0 +1,271 @@
+"""NeighboursAdapter: other streams this neuron holds as inputs of a stream's forecast.
+
+The search was tested offline before it was written into the engine (tasks/todo.md, 2026-12-06,
+forecast-data/results/inputs-search-2). TestTheTestedSearch pins answers that tested file gave.
+"""
+
+from types import SimpleNamespace
+from unittest import mock
+import threading
+import pytest
+import numpy as np
+import pandas as pd
+
+from satoriengine.veda import engine as engine_module
+from satoriengine.veda.engine import StreamModel
+from satoriengine.veda.adapters.starter.starter_model import StarterAdapter
+from satoriengine.veda.adapters.xgboost.xgb import XgbAdapter
+from satoriengine.veda.adapters.neighbours import NeighboursAdapter
+from satoriengine.veda.adapters.neighbours import neighbours as module
+
+DAY = 86400
+LEADS = {2: 0.3, 7: 0.2, 20: 0.1}       # neighbour number: the share of each change that repeats it a day later
+
+
+def _times(n):
+    return pd.date_range('2026-01-01 00:00:07', periods=n, freq='h', tz='UTC')
+
+
+def _frame(times, values):
+    return pd.DataFrame({'date_time': times, 'value': values, 'id': [str(i) for i in range(len(values))]})
+
+
+def _lead(seed, n=3000, m=81):
+    """(values, each neighbour's values): shares of each change repeat three neighbours' changes of 24 h
+    earlier, the others are random walks (the made up streams of the offline test)."""
+    rng = lambda *more: np.random.default_rng([seed, *more])
+    change = np.sqrt(1 - sum(LEADS.values())) * rng().normal(0, 1, n)
+    peers = [100 + np.cumsum(rng(k).normal(0, 1, n)) for k in range(1, m + 1)]
+    for index, share in LEADS.items():
+        led = rng(1000 + index).normal(0, 1, n)
+        change[24:] += np.sqrt(share) * led[:-24]
+        peers[index] = 100 + np.cumsum(led)
+    return 100 + np.cumsum(change), peers
+
+
+def _walks(seed, n=1500, m=9):
+    rng = lambda *more: np.random.default_rng([seed, *more])
+    walk = lambda r: 100 + np.cumsum(r.normal(0, 1, n))
+    return walk(rng()), [walk(rng(k)) for k in range(1, m + 1)]
+
+
+def _held(peers, upTo):
+    """What the engine hands the adapter: {uuid: frame} of the other streams' values so far."""
+    t = _times(len(peers[0]))
+    return {f'n{k:03d}': _frame(t[:upTo], p[:upTo]) for k, p in enumerate(peers)}
+
+
+@pytest.fixture
+def others(monkeypatch):
+    """Sets the streams the adapter may read, for one test."""
+    def give(held):
+        monkeypatch.setattr(NeighboursAdapter, 'others', staticmethod(lambda uid: held))
+    monkeypatch.setattr(module, 'info', lambda *a, **k: None)
+    return give
+
+
+def _fitted(values, peers, upTo, others):
+    others(_held(peers, upTo))
+    data = _frame(_times(len(values))[:upTo], values[:upTo])
+    adapter = NeighboursAdapter(uid='mine')
+    adapter.fit(data=data, horizonSeconds=DAY)
+    return adapter, data
+
+
+def _forecast(adapter, data):
+    return float(adapter.predict(data=data, horizonSeconds=DAY)['pred'].iloc[0])
+
+
+class TestTheTestedSearch:
+    """The answers of the frozen offline search on the same values (inputs-search-2/same_as_tested.py)."""
+
+    @pytest.mark.parametrize('seed, neighbours, change', [
+        (48000, ['n002', 'n020', 'n007'], 4.997463392),
+        (48001, ['n002', 'n007', 'n020'], 1.089060707)])
+    def test_it_finds_the_planted_streams_and_gives_the_tested_forecast(self, others, seed, neighbours, change):
+        values, peers = _lead(seed)
+        adapter, data = _fitted(values, peers, 2501, others)
+        assert adapter.neighbours == neighbours
+        assert not adapter.belowFloor and adapter.wins >= 4 and adapter.modelError <= 0.90
+        assert _forecast(adapter, data) - values[2500] == pytest.approx(change, abs=1e-6)
+
+
+class TestWhenItGivesTheLastValue:
+
+    def test_with_nothing_to_find(self, others):
+        values, peers = _walks(5)
+        adapter, data = _fitted(values, peers, 1500, others)
+        assert adapter.model is None or adapter.belowFloor
+        assert _forecast(adapter, data) == values[1499]
+
+    def test_without_a_horizon(self, others):
+        values, peers = _lead(48000, n=1500, m=21)
+        others(_held(peers, 1500))
+        data = _frame(_times(1500), values)
+        adapter = NeighboursAdapter(uid='mine')
+        adapter.fit(data=data, horizonSeconds=None)
+        assert adapter.model is None
+        assert float(adapter.predict(data=data, horizonSeconds=None)['pred'].iloc[0]) == values[-1]
+
+    def test_with_no_other_stream(self, others):
+        values, _ = _walks(5)
+        others({})
+        data = _frame(_times(1500), values)
+        adapter = NeighboursAdapter(uid='mine')
+        adapter.fit(data=data, horizonSeconds=DAY)
+        assert adapter.model is None and _forecast(adapter, data) == values[-1]
+
+    def test_with_too_few_values(self, others):
+        values, peers = _lead(48000, n=300, m=21)
+        adapter, data = _fitted(values, peers, 300, others)
+        assert adapter.model is None and _forecast(adapter, data) == values[-1]
+
+    def test_at_another_horizon_than_it_was_fitted_at(self, others):
+        values, peers = _lead(48000, n=2000, m=21)
+        adapter, data = _fitted(values, peers, 2000, others)
+        assert not adapter.belowFloor
+        assert float(adapter.predict(data=data, horizonSeconds=3600)['pred'].iloc[0]) == values[1999]
+
+    def test_it_is_passed_over_while_no_engine_gives_it_streams(self, monkeypatch):
+        monkeypatch.setattr(NeighboursAdapter, 'others', None)
+        assert NeighboursAdapter.condition(data=None, cpu=4) == 0
+        monkeypatch.setattr(NeighboursAdapter, 'others', staticmethod(lambda uid: {}))
+        assert NeighboursAdapter.condition(data=None, cpu=4) == 1
+
+
+class TestWhatItReadsOfANeighbour:
+
+    def test_a_value_under_30_minutes_old_is_not_read(self):
+        rows = _times(100).asi8
+        marks = np.arange(100.0) ** 2            # value number k is k squared: a change tells which one was read
+        for minutes, newest in ((20, 49), (40, 50)):
+            neighbour = rows - minutes * 60 * 10 ** 9
+            assert module._changes(neighbour, marks, rows[[50]])[0, 0] == newest ** 2 - (newest - 1) ** 2
+
+    def test_a_value_over_three_hours_old_is_no_value(self):
+        rows = _times(100).asi8
+        assert np.isnan(module._changes(rows[:40], np.arange(40.0), rows[[50]])).all()
+
+    def test_what_a_neighbour_does_later_changes_nothing(self, others):
+        values, peers = _lead(48000, n=2600, m=21)
+        adapter, data = _fitted(values, peers, 2501, others)
+        first = (list(adapter.neighbours), adapter.model.copy(), _forecast(adapter, data))
+        later = [np.concatenate([p[:2501], p[2501:] * 3 + 50]) for p in peers]
+        again, _ = _fitted(values, later, 2600, others)     # the same own values, the neighbours' later ones on hand
+        again.fit(data=data, horizonSeconds=DAY)
+        assert again.neighbours == first[0] and np.array_equal(again.model, first[1])
+        assert _forecast(again, data) == first[2]
+
+    def test_a_neighbour_that_is_gone_adds_nothing(self, others):
+        values, peers = _lead(48000, n=2000, m=21)
+        adapter, data = _fitted(values, peers, 2000, others)
+        whole = _forecast(adapter, data)
+        own = float(np.nan_to_num(adapter._table(data, DAY, {})[0]['own'][-1]) @ adapter.model[:len(module._OWN)])
+        others({})
+        assert _forecast(adapter, data) == pytest.approx(values[1999] + own)
+        assert _forecast(adapter, data) != whole
+
+
+class TestTheSameValuesGiveTheSameModel:
+
+    def test_two_fits(self, others):
+        values, peers = _lead(48001, n=2000, m=21)
+        one, data = _fitted(values, peers, 2000, others)
+        two, _ = _fitted(values, peers, 2000, others)
+        assert one.neighbours == two.neighbours and np.array_equal(one.model, two.model)
+
+    def test_saved_and_loaded(self, others, tmp_path):
+        values, peers = _lead(48001, n=2000, m=21)
+        adapter, data = _fitted(values, peers, 2000, others)
+        path = str(tmp_path / 'NeighboursAdapter.joblib')
+        assert adapter.save(path)
+        loaded = NeighboursAdapter(uid='mine')
+        assert loaded.load(path) is not None
+        assert loaded.neighbours == adapter.neighbours and loaded.horizonSeconds == DAY
+        assert _forecast(loaded, data) == _forecast(adapter, data)
+
+    def test_a_file_of_other_inputs_is_not_loaded(self, tmp_path):
+        import joblib
+        path = str(tmp_path / 'NeighboursAdapter.joblib')
+        joblib.dump({'schema_version': 0, 'weights': np.zeros(3)}, path)
+        assert NeighboursAdapter(uid='mine').load(path) is None
+        assert NeighboursAdapter(uid='mine').load(str(tmp_path / 'none.joblib')) is None
+
+
+class TestInTheEngine:
+    """On Automatic, where the default model gives the last value, the engine tries it as an extra."""
+
+    REAL_EXTRAS = list(engine_module.AUTO_EXTRAS)
+
+    @pytest.fixture(autouse=True)
+    def _a_temporary_folder(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(StreamModel, 'modelPath', lambda m: str(tmp_path / f'{m.adapter.__name__}.joblib'))
+        monkeypatch.setattr(engine_module, 'AUTO_EXTRAS', [NeighboursAdapter])
+
+    def _model(self, data):
+        m = StreamModel.__new__(StreamModel)
+        m._modelLock = threading.RLock()
+        m.streamUuid = m.predictionStreamUuid = 'mine'
+        m.horizonSeconds, m.cpu, m.failedAdapters = DAY, 4, []
+        m.preferredAdapters = m.defaultAdapters = [XgbAdapter, StarterAdapter]
+        m.data = data
+        m.adapter, m.pilot, m.stable = XgbAdapter, XgbAdapter(uid='mine'), None
+        return m
+
+    def test_it_comes_after_ets_and_before_timesfm(self):
+        from satoriengine.veda.adapters.ets.ets_model import ETSAdapter
+        assert self.REAL_EXTRAS[:2] == [ETSAdapter, NeighboursAdapter]
+        assert [a.__name__ for a in self.REAL_EXTRAS[2:]] in ([], ['TimesFmAdapter'])
+
+    def test_the_stream_forecasts_with_it_and_again_after_a_restart(self, others):
+        values, peers = _lead(48000, n=2000, m=21)
+        others(_held(peers, 2000))
+        m = self._model(_frame(_times(2000), values))
+        m._single_training_iteration()
+        assert m.forecastsWith() == 'NeighboursAdapter'
+        forecast = m._runForecast(m.stable)['pred'].iloc[0]
+        assert forecast != values[-1]
+        again = self._model(m.data)
+        del again.adapter, again.pilot
+        again.storage = SimpleNamespace(getStreamDataForEngine=lambda uuid: m.data)
+        again.initializeFromServer()
+        assert again.forecastsWith() == 'NeighboursAdapter'
+        assert again._runForecast(again.stable)['pred'].iloc[0] == forecast
+
+    def test_with_nothing_to_find_the_stream_gives_the_last_value(self, others):
+        values, peers = _walks(5)
+        others(_held(peers, 1500))
+        m = self._model(_frame(_times(1500), values))
+        m._single_training_iteration()
+        assert m.extra is None and m.forecastsWith() is None
+        assert m._runForecast(m.stable)['pred'].iloc[0] == values[-1]
+
+    def test_the_engine_hands_it_the_other_streams_it_holds(self, monkeypatch):
+        monkeypatch.setattr(NeighboursAdapter, 'others', None)
+        with mock.patch.object(engine_module.EngineStorageManager, 'getInstance', return_value=None):
+            engine = engine_module.Engine()
+        assert NeighboursAdapter.others == engine.otherStreams
+        frame = _frame(_times(3), [1.0, 2.0, 3.0])
+        engine.streamModels = {
+            'mine': SimpleNamespace(data=frame), 'other': SimpleNamespace(data=frame),
+            'empty': SimpleNamespace(data=frame[:0]), engine_module.DEFAULT_STREAM_UUID: SimpleNamespace(data=frame)}
+        assert list(engine.otherStreams('mine')) == ['other']
+
+    def test_a_stream_held_as_an_input_alone_is_handed_over_too(self, monkeypatch):
+        monkeypatch.setattr(NeighboursAdapter, 'others', None)
+        stored = {'input': _frame(_times(6000), np.arange(6000.0)), 'mine': _frame(_times(3), [1.0, 2.0, 3.0])}
+        storage = SimpleNamespace(getStreamDataForEngine=lambda uuid: stored.get(uuid, _frame(_times(0), [])))
+        with mock.patch.object(engine_module.EngineStorageManager, 'getInstance', return_value=storage):
+            engine = engine_module.Engine()
+        engine.streamModels = {'mine': SimpleNamespace(data=stored['mine'])}
+        assert engine.holdInput('input') == engine_module.INPUT_VALUES == 5000
+        assert engine.holdInput('nothing stored') == 0
+        held = engine.otherStreams('mine')
+        assert list(held) == ['input']                      # one with no values is not handed over
+        assert held['input']['value'].tolist() == list(np.arange(1000.0, 6000.0))    # its newest
+        assert list(engine.otherStreams('input')) == ['mine']
+        stored['input'] = _frame(_times(6001), np.arange(6001.0))
+        engine.holdInput('input')                           # read again after a value was stored
+        assert engine.otherStreams('mine')['input']['value'].iloc[-1] == 6000.0
+        engine.dropInput('input')
+        assert engine.otherStreams('mine') == {}

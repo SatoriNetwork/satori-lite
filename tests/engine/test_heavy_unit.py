@@ -1619,9 +1619,10 @@ class TestAutomaticTriesTheExtras:
     def _last(m):
         return m.data['value'].iloc[-1]
 
-    def test_automatic_tries_ets_then_timesfm(self):
+    def test_automatic_tries_ets_then_other_streams_then_timesfm(self):
         timesfm_adapter = pytest.importorskip('satoriengine.veda.adapters.timesfm.timesfm_adapter')
-        assert self.REAL_EXTRAS == [ETSAdapter, timesfm_adapter.TimesFmAdapter]
+        from satoriengine.veda.adapters.neighbours import NeighboursAdapter
+        assert self.REAL_EXTRAS == [ETSAdapter, NeighboursAdapter, timesfm_adapter.TimesFmAdapter]
 
     def test_an_extra_whose_condition_is_not_met_is_passed_over(self):
         self.First.condition = staticmethod(lambda **kwargs: 0.0)     # too few values, or not on this machine

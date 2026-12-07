@@ -18,6 +18,7 @@ Limits, set before the first run (2026-12-02). A case fails when:
 
 Run in a throwaway container with no network (see the scratchpad's stress.sh):
     python engine_stress.py [adapter ...]      # auto xgboost ets timesfm starter
+    python engine_stress.py neighbours         # Automatic with NeighboursAdapter, see run()
 """
 import json
 import logging
@@ -161,7 +162,14 @@ def run(adapter):
     from satorilib.concepts.structs import Stream, StreamId
     import psutil
 
-    engineModule._getPreferredAdapterSetting = lambda: adapter
+    engineModule._getPreferredAdapterSetting = lambda: 'auto' if adapter == 'neighbours' else adapter
+    held = {}
+    if adapter == 'neighbours':
+        # Automatic with NeighboursAdapter alone beside it, and two other
+        # streams held for every case: the case's own values 26 hours early
+        # (so it is found and forecasts on every kind of data) and a walk.
+        engineModule.AUTO_EXTRAS = [engineModule.NeighboursAdapter]
+        engineModule.NeighboursAdapter.others = staticmethod(lambda uid: held)
     engineModule.StreamModel._loadTrainingDelay = lambda self: 0
     queued = []
     queue_manager.get_training_manager = lambda: types.SimpleNamespace(queue_training=queued.append)
@@ -213,6 +221,13 @@ def run(adapter):
             if bad:
                 t, v = trouble(bad, t, v, rng)
             uuid = f'{adapter}-{number}-{horizon}'
+            if adapter == 'neighbours':
+                held.clear()
+                held['early'] = pd.DataFrame({
+                    'date_time': pd.to_datetime(np.asarray(t, dtype=float) - 26 * 3600, unit='s', utc=True), 'value': v})
+                held['walk'] = pd.DataFrame({
+                    'date_time': pd.to_datetime(np.asarray(t, dtype=float), unit='s', utc=True),
+                    'value': 100 + np.cumsum(np.random.default_rng(number + 1).normal(0, 1, len(v)))})
             found, forecasts, begun = [], [], time.monotonic()
             had, rssBefore = len(errors), process.memory_info().rss
             signal.alarm(MAX_CASE_SECONDS)

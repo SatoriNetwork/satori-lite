@@ -1690,7 +1690,7 @@ const ADAPTER_RADIOS = {auto: 'adapterAuto', ets: 'adapterEts', xgboost: 'adapte
 const ADAPTER_LABELS = {auto: 'Automatic', ets: 'ETS', xgboost: 'XGBoost', timesfm: 'TimesFM'};
 // Maps the engine's adapter class name (active_adapter from /api/engine/streams)
 // to a friendly label, so the per-stream meta can show what is really running.
-const ADAPTER_CLASS_LABELS = {ETSAdapter: 'ETS', XgbAdapter: 'Automatic', XgbTreesAdapter: 'XGBoost', TimesFmAdapter: 'TimesFM', StarterAdapter: 'Starter'};
+const ADAPTER_CLASS_LABELS = {ETSAdapter: 'ETS', XgbAdapter: 'Automatic', XgbTreesAdapter: 'XGBoost', TimesFmAdapter: 'TimesFM', NeighboursAdapter: 'Related streams', StarterAdapter: 'Starter'};
 
 function syncAdapterCardActive() {
     const selected = document.querySelector('input[name="adapterChoice"]:checked');

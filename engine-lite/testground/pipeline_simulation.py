@@ -124,6 +124,7 @@ def makeNeuron(name, pubkey, publisher=None):
     neuron._networkPlan = {'publisher': publisher} if publisher else {}
     neuron._networkHeld = []
     neuron._networkWatch = start.RelayWatch()
+    neuron._networkExplored, neuron._networkInputs = None, set()
     neuron._engineLock = threading.RLock()
     neuron.aiengine = None
     neuron.subscriptions, neuron.publications = [], []
@@ -605,8 +606,86 @@ def training():
     xgbModule.XgbAdapter._train = staticmethod(realFit)
 
 
+def inputs():
+    """Central's other streams as inputs, with the real neuron, engine and store: central is asked for the
+    streams' past one call a step, a model finds the stream that leads its own, and that one is followed."""
+    say('== inputs: a neuron explores central\'s other streams, a model takes one as an input, it is followed')
+    publisher, n = 'e' * 64, 3000
+    rng = np.random.default_rng(71)
+    led = rng.normal(0, 1, n + 1)
+    change = np.sqrt(0.5) * rng.normal(0, 1, n + 1)
+    change[24:] += np.sqrt(0.5) * led[:-24]         # half of each change repeats `lead`'s of a day before
+    series = {'target': 100 + np.cumsum(change), 'lead': 100 + np.cumsum(led),
+              'walk1': 100 + np.cumsum(rng.normal(0, 1, n + 1)), 'walk2': 100 + np.cumsum(rng.normal(0, 1, n + 1))}
+    end = START + 200 * 24 * HOUR
+    times = [end - (n - i) * HOUR + 7 for i in range(n + 1)]       # the last one is the live value
+
+    class Central(FakeServer):
+        histories = {name: list(zip(times[:n], values[:n])) for name, values in series.items()}
+        asked = []
+
+        def observationsHistory(self, uuid, limit=1000, since=None, before=None):
+            self.asked.append((uuid, since, before))
+            return [{'stream_uuid': uuid, 'value': str(v), 'observed_at': str(t), 'ts': t, 'hash': f'{uuid}-{t}'}
+                    for t, v in self.histories[uuid[len('central-'):]]
+                    if (since is None or t > since) and (before is None or t < before)][-limit:]
+
+        def getObservationsHistory(self, uuid, limit=1000):
+            return self.observationsHistory(uuid, limit)
+
+    def neuronOf():
+        neuron = makeNeuron('inputs', 'f' * 64, publisher)
+        neuron.server = Central()
+        neuron._networkPlan = {'publisher': publisher, 'streams': [
+            {'name': name, 'cadence_seconds': HOUR} for name in series]}
+        neuron._networkHeld = ['sim']
+        return neuron
+
+    neuron = neuronOf()
+    follow(neuron, 'target', publisher)
+    live = lambda name, at: types.SimpleNamespace(
+        stream_name=name, nostr_pubkey=publisher,
+        observation=types.SimpleNamespace(timestamp=times[at], value=float(series[name][at]), seq_num=at))
+    first = live('target', n).observation
+    neuron._relayPredict('target', publisher, first, first.value)
+    model = modelOf(neuron, 'target', publisher)
+    check(model is not None and len(model.data) == 1001, 'the predicted stream starts with central\'s newest 1,000 values')
+    steps = 0
+    while steps < 60:
+        before = len(Central.asked)
+        neuron._networkExploreOnce()
+        steps += 1
+        if len(Central.asked) == before:
+            break
+    uuid = lambda name: relay_stream_ids(name, publisher)[0].uuid
+    held = {name: STORAGE.getStreamRowCount(uuid(name)) for name in series}
+    check(held == {'target': n + 1, 'lead': n, 'walk1': n, 'walk2': n} and len(model.data) == n + 1,
+          f'after {len(Central.asked)} calls, one a step, every stream holds central\'s whole past: {held}')
+    engine = neuron.ensureEngine()
+    check(sorted(engine.inputs) == sorted(uuid(name) for name in ('lead', 'walk1', 'walk2')),
+          'the three streams it does not predict are on the engine\'s hands as inputs, with no model')
+    model._single_training_iteration()
+    check(model.forecastsWith() == 'NeighboursAdapter' and model.extra.neighbours == [uuid('lead')],
+          f'the model of the predicted stream finds the stream that leads it: forecasts with {model.forecastsWith()}')
+    changed = neuron._networkExploreOnce()
+    streams, _ = asyncio.run(neuron._networkFollowed())
+    check(changed and neuron._networkInputs == {'lead'} and streams == [(publisher, 'lead'), (publisher, 'target')],
+          f'that stream is followed on the relays as an input: {sorted(neuron._networkInputs)}')
+    lastValue = float(model.data['value'].iloc[-1])
+    forecast = float(model._runForecast(model.stable)['pred'].iloc[0])
+    neuron._networkTakeInput(live('lead', n))
+    check(float(engine.inputs[uuid('lead')]['value'].iloc[-1]) == float(series['lead'][n])
+          and modelOf(neuron, 'lead', publisher) is None,
+          'a value of it from a relay is kept, with no model and no prediction of it')
+    check(np.isfinite(forecast) and forecast != lastValue, f'the forecast is not the last value: {forecast:.3f}, {lastValue:.3f}')
+    again = neuronOf()
+    again._networkExploreOnce()
+    check(len(again.ensureEngine().inputs) == 3 and again._networkInputs == {'lead'},
+          'after a restart the inputs are on hand again and the stream is still followed')
+
+
 def main():
-    parts = sys.argv[1:] or ['flow', 'busy', 'faults', 'cadence', 'training', 'sizes']
+    parts = sys.argv[1:] or ['flow', 'busy', 'faults', 'cadence', 'training', 'inputs', 'sizes']
     if engineModule.TimesFmAdapter is not None:
         # TimesFM loads in a thread of its own. Here it is loaded before the
         # first part, so that every stream meets it the same way.
@@ -618,8 +697,8 @@ def main():
     for part in parts:
         begun = time.monotonic()
         try:
-            if part in ('training', 'sizes'):
-                {'training': training, 'sizes': sizes}[part]()
+            if part in ('training', 'sizes', 'inputs'):
+                {'training': training, 'sizes': sizes, 'inputs': inputs}[part]()
             else:
                 asyncio.run({'flow': flow, 'busy': busy, 'faults': faults,
                              'cadence': cadence}[part]())

@@ -15,7 +15,7 @@ from satorilib.server import SatoriServerClient
 from satoriengine.veda.data import StreamForecast
 from satoriengine.veda.adapters import (
     ModelAdapter, StarterAdapter, XgbAdapter, XgbTreesAdapter, XgbChronosAdapter, ETSAdapter,
-    TimesFmAdapter, beatsLastValue)
+    TimesFmAdapter, NeighboursAdapter, beatsLastValue)
 from satoriengine.veda.storage import EngineStorageManager
 
 
@@ -44,9 +44,12 @@ AUTO_ADAPTERS = [XgbAdapter, StarterAdapter]
 # lowest error: the adapters' errors are measured on different forecasts.
 # XgbTreesAdapter was tried here too and left out (2026-12-05): where it
 # forecast on the real streams its error was 1.12 of the last value's.
+# NeighboursAdapter (other streams this neuron holds as inputs) comes after
+# ETS: it was tested where the two before it gave the last value
+# (tasks/todo.md, 2026-12-06).
 # TimesFM is last: it is the heavy one, and tried only on a machine that can
 # hold it (TimesFmAdapter.readiness).
-AUTO_EXTRAS = [a for a in (ETSAdapter, TimesFmAdapter) if a is not None]
+AUTO_EXTRAS = [a for a in (ETSAdapter, NeighboursAdapter, TimesFmAdapter) if a is not None]
 
 # Universal minimum-observations threshold. Any stream with fewer than this
 # many rows is forced onto StarterAdapter regardless of user preference or
@@ -61,6 +64,10 @@ CENTRAL_HORIZON_SECONDS = 24 * 3600
 
 # A model with a horizon trains only once its history spans this many of them.
 MIN_HORIZONS_FOR_TRAINED_MODEL = 3
+
+# How many of its newest values a stream held as an input alone keeps on hand
+# (Engine.holdInput): what a model reads of a stream (interface.CHECK_HISTORY).
+INPUT_VALUES = 5000
 
 # Only expose adapters whose dependency loaded successfully.
 VALID_ADAPTER_CHOICES = ['auto'] + [
@@ -146,6 +153,36 @@ class Engine:
         # Prediction queue for batch submission
         self.predictionQueue: list[dict] = []
         self.predictionQueueLock: threading.Lock = threading.Lock()
+        # The values of streams held as inputs alone, by uuid: no model and no
+        # forecast of them (holdInput).
+        self.inputs: dict[str, pd.DataFrame] = {}
+        if NeighboursAdapter is not None:
+            NeighboursAdapter.others = self.otherStreams
+
+    def holdInput(self, streamUuid: str) -> int:
+        """Keeps a stream's values on hand as an input of the other streams'
+        models, with no model of its own: the newest INPUT_VALUES of what the
+        store holds of it, read again at each call (after values were stored).
+        Returns how many."""
+        values = self.storage.getStreamDataForEngine(streamUuid)
+        self.inputs[streamUuid] = values.tail(INPUT_VALUES).reset_index(drop=True)
+        return len(self.inputs[streamUuid])
+
+    def dropInput(self, streamUuid: str) -> None:
+        self.inputs.pop(streamUuid, None)
+
+    def otherStreams(self, streamUuid: str) -> dict:
+        """The values of the other streams this neuron holds, as {uuid:
+        DataFrame with date_time and value}: what a model that takes other
+        streams as inputs may read (NeighboursAdapter). Those with a model,
+        and those held as inputs alone."""
+        held = {
+            uuid: values for uuid, values in list(self.inputs.items())
+            if uuid != streamUuid and len(values) > 0}
+        held.update({
+            uuid: model.data for uuid, model in list(self.streamModels.items())
+            if uuid not in (streamUuid, DEFAULT_STREAM_UUID) and len(getattr(model, 'data', ())) > 0})
+        return held
 
     def initializeFromNeuron(self):
         """Initialize the models of the neuron's stream assignments"""
@@ -824,6 +861,8 @@ class StreamModel:
         model = None if stable is None else self._forecaster(stable)
         if isinstance(model, XgbAdapter):
             return type(model).__name__ if model.model is not None and not model.belowFloor else None
+        if model is not None and model is self.extra:
+            return type(model).__name__      # it forecasts only while it passes (_usesExtra)
         return None if getattr(model, 'checksItself', True) else type(model).__name__
 
     def _train(self):

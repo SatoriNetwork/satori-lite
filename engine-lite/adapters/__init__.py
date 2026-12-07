@@ -19,3 +19,9 @@ try:
     from satoriengine.veda.adapters.timesfm import TimesFmAdapter
 except ImportError:
     TimesFmAdapter = None
+
+# NeighboursAdapter: other streams as inputs. It needs nothing beyond numpy.
+try:
+    from satoriengine.veda.adapters.neighbours import NeighboursAdapter
+except ImportError:
+    NeighboursAdapter = None

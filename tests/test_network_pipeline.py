@@ -50,6 +50,7 @@ def harness(monkeypatch):
         h._networkListeners = {}
         h._networkRecentSeqs = {}
         h._networkPlan = {}
+        h._networkInputs = set()
         h._networkHeld = []
         h._networkWatch = start.RelayWatch()
         h._networkUnsent = {}
@@ -951,6 +952,28 @@ class TestFollowedStreams:
             [make_observation(stream_name='eth'), make_observation(stream_name='gold')])
         asyncio.run(harness._networkListen('ws://relay-a'))
         assert processed == ['gold']
+
+    def test_a_stream_followed_as_an_input_is_asked_for_and_kept_without_a_prediction(self, harness):
+        """One of central's streams a model takes as an input (_networkExploreOnce): the relays are asked
+        for it, and its values go to the engine alone."""
+        self._subscribe(harness, 'gold', 'central-pub')
+        harness._networkPlan = {'publisher': 'central-pub'}
+        harness._networkInputs = {'silver'}
+        streams, _ = asyncio.run(harness._networkFollowed())
+        assert streams == [('central-pub', 'gold'), ('central-pub', 'silver')]
+        processed, taken = [], []
+
+        async def process(obs):
+            processed.append(obs.stream_name)
+        harness._networkProcessObservation = process
+        harness._networkTakeInput = lambda obs: taken.append(obs.stream_name)
+        harness._networkClients['ws://relay-a'] = _RelayOf([
+            make_observation(stream_name='silver', pubkey='central-pub'),
+            make_observation(stream_name='silver', pubkey='another'),       # not central's: dropped
+            make_observation(stream_name='copper', pubkey='central-pub'),   # not an input: dropped
+            make_observation(stream_name='gold', pubkey='central-pub')])
+        asyncio.run(harness._networkListen('ws://relay-a'))
+        assert (processed, taken) == (['gold'], ['silver'])
 
 
 # ── Central's relay plan: a neuron holds the relays central gave it ──

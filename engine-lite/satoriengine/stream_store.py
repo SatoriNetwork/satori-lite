@@ -198,6 +198,13 @@ class StreamStore:
                 "SELECT MAX(epoch) FROM observations WHERE stream_uuid = ?",
                 (stream_uuid,)).fetchone()[0]
 
+    def oldest_epoch(self, stream_uuid: str) -> float | None:
+        """The oldest stored observation's epoch, None if it has none."""
+        with self._lock:
+            return self._conn.execute(
+                "SELECT MIN(epoch) FROM observations WHERE stream_uuid = ?",
+                (stream_uuid,)).fetchone()[0]
+
     def row_count(self, stream_uuid: str) -> int:
         """Number of stored observations for a stream."""
         with self._lock:

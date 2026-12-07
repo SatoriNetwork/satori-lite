@@ -68,6 +68,10 @@ class EngineStorageManager:
         """The newest observation's epoch seconds, None if it has none."""
         return self.stream_store.latest_epoch(streamUuid)
 
+    def getOldestStreamTimestamp(self, streamUuid: str) -> Optional[float]:
+        """The oldest observation's epoch seconds, None if it has none."""
+        return self.stream_store.oldest_epoch(streamUuid)
+
     # ==================== Prediction Data Methods ====================
 
     def storePrediction(

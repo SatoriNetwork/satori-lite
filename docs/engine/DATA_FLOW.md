@@ -337,6 +337,7 @@ it keeps a model from making a stream worse, it does not make a model better.
 | Adapter | How it is checked |
 |---|---|
 | `XgbAdapter`, `XgbTreesAdapter` | In `fit` (`_check`): each period is forecast by a model trained only on rows answered before it. The verdict (`belowFloor`) is saved with the model |
+| `NeighboursAdapter` | In `fit` (`_checked`), the same way: each period is forecast by a search and a fit of only the rows answered before it, so choosing the other streams is inside the check |
 | `StarterAdapter` | It is the last value |
 | ETS, TimesFM, any other (`checksItself` is False) | By the engine after each training turn (`StreamModel._checkStable`, `beatsLastValue`): 40 forecasts from the past, each from only the values up to its own (the last 5000 of them). It runs on a copy and outside the stream's lock, so a prediction never waits for it. The verdict (`_passedCheck`) is kept over a restart by a file beside the model (`<Adapter>.passed`) |
 
@@ -348,7 +349,8 @@ than luck.
 
 **What "Automatic" tries beside its own model.** Where the default model gives
 the last value, a stream on "Automatic" tries the adapters of `AUTO_EXTRAS`
-(`engine.py`: ETS, then TimesFM where the stream has 350 values and the machine
+(`engine.py`: ETS, then `NeighboursAdapter` where the stream has a horizon and the
+neuron holds other streams, then TimesFM where the stream has 350 values and the machine
 can hold the model. `XgbTreesAdapter` was tried there on 2026-12-05 and
 left out: where it forecast on the real streams its error was 1.12 of the last
 value's) in that order, each newly fitted on
@@ -378,6 +380,39 @@ so they are inexact on a stream with gaps. ETS has one setting, no trend (a
 trend runs on for the whole horizon), and keeps its fitted state over a
 restart; its `modelError` is still a one step error. TimesFM does not train: it is in the training queue only for
 its check. A copy of the TimesFM adapter shares the one loaded model.
+
+**Other streams as inputs** (`adapters/neighbours/neighbours.py`, `NeighboursAdapter`).
+For a stream with a horizon: a ridge with no constant on the stream's own 12
+changes (the default model's) and on the changes over the last 1, 2, 3 and 24
+hours of up to 3 other streams the neuron holds. `Engine.otherStreams` hands
+it the values of the other models in `streamModels` (`NeighboursAdapter.others`).
+A neighbour's value counts only if it is at least 30 minutes older than the row
+it is used on, and no more than 3 hours older than that: the values of an hour
+arrive in any order, so a model trained on same hour values would be given
+older ones when it forecasts. Which streams: each round tries every other
+stream as one more input and keeps the one with the lowest error over 5
+stretches of the past (each forecast from the others), while that is at least
+1% lower than the best so far. Nothing in it is random. It reads the newest
+5,000 answered rows. A neighbour with no fresh value at a forecast adds
+nothing. Tested offline before it was built (`tasks/todo.md`, 2026-12-06): on
+streams with nothing to find it was used in under 0.5% of the weeks; on crypto
+it almost never passes; on 10 temperature stations the error fell from 0.987
+to 0.969 of the last value's. It is made anew at each training turn of the
+stream, as the other extras are.
+
+**Where the other streams come from** (`neuron-lite/satorineuron/explore.py`,
+`StartupDag._networkExploreOnce`). The streams a neuron predicts have models, and
+their values are handed over as they are. The rest of central's list the neuron
+gets to know by asking central for their past, one call every 10 minutes
+(`/api/v1/observations/history`, 1,000 values a call, `before` for the older
+past), up to 5,000 values of each and of the streams it predicts. They are kept
+in the engine's store and on the engine's hands with no model
+(`Engine.holdInput`, `Engine.inputs`). A stream that a model in use takes as an
+input is followed on the relays as an input alone (`_networkInputs`,
+`_networkTakeInput`): no subscription row, no prediction, outside the stream
+cap, and for a week after a model last used it. An explored stream that is not
+followed is brought up to date once a week. Only a neuron on central's relay
+plan with the engine on "Automatic" explores.
 
 **When TimesFM loads** (`adapters/timesfm/timesfm_adapter.py`). Building the
 adapter loads nothing, and until the model is there its forecast is the last
@@ -568,6 +603,7 @@ once on first startup per node; subsequent restarts hit the sentinel and skip.
 | `engine-lite/adapters/xgboost/preprocess.py` | `xgbDataPreprocess` — XGB DataFrame preprocessing |
 | `engine-lite/adapters/starter/starter_model.py` | `StarterAdapter` — simple-stats fallback (≤10 rows) |
 | `engine-lite/adapters/ets/ets_model.py` | `ETSAdapter` — Holt-Winters (statsmodels), refits on every predict |
+| `engine-lite/adapters/neighbours/neighbours.py` | `NeighboursAdapter`: other streams the neuron holds as inputs, found by a search |
 | `engine-lite/satoriengine/veda/training/queue_manager.py` | Shared single-worker training queue |
 | `engine-lite/testground/engine_testground.py` | End-to-end playground: ingest → normalize → persist → engine → predict |
 | `engine-lite/testground/central_batch_sample.json` | Captured 74-observation batch for offline testing |
