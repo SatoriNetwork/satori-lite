@@ -82,3 +82,18 @@ def mock_response():
     response.raise_for_status = Mock(side_effect=raise_for_status)
 
     return response
+
+
+@pytest.fixture(autouse=True)
+def timesfm_is_never_loaded(monkeypatch):
+    """No test loads TimesFM (1.3 GB, in a thread of its own) by the way: for
+    every test it is off, as on a machine that was too slow for it. A test of
+    the loading sets what it needs on the adapter itself."""
+    try:
+        from satoriengine.veda.adapters.timesfm.timesfm_adapter import TimesFmAdapter
+    except ImportError:
+        return
+    for name, value in (
+        ('_shared_model', None), ('_shared_batch', None), ('_loader', None), ('_off', True), ('_retryAt', 0.0),
+    ):
+        monkeypatch.setattr(TimesFmAdapter, name, value)

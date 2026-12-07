@@ -348,7 +348,8 @@ than luck.
 
 **What "Automatic" tries beside its own model.** Where the default model gives
 the last value, a stream on "Automatic" tries the adapters of `AUTO_EXTRAS`
-(`engine.py`: ETS only. `XgbTreesAdapter` was tried there on 2026-12-05 and
+(`engine.py`: ETS, then TimesFM where the stream has 350 values and the machine
+can hold the model. `XgbTreesAdapter` was tried there on 2026-12-05 and
 left out: where it forecast on the real streams its error was 1.12 of the last
 value's) in that order, each newly fitted on
 the same values in the same training turn (`StreamModel._tryExtras`, outside
@@ -359,7 +360,11 @@ the last value. The order is fixed and it is the first that passes, not the
 lowest error: the adapters' errors are measured on different forecasts. The
 extra is kept over a restart by its own model file and its `<Adapter>.passed`
 file, which holds the horizon. Where the default model passes, no extra is
-fitted. A stream with an adapter chosen in Settings tries none.
+fitted. A stream with an adapter chosen in Settings tries none. An extra whose
+`condition` the stream or the machine does not meet is passed over. While one
+is still loading (`readiness()` is None) nothing is changed and the turn is
+tried again at the stream's next turn; the check of a chosen adapter waits the
+same way.
 
 **What a user can choose** (the page "Prediction engine", `engine.preferred_adapter`):
 "Automatic" (`auto`, the default model above and what it tries beside it), "XGBoost" (`XgbTreesAdapter`: the
@@ -373,6 +378,26 @@ so they are inexact on a stream with gaps. ETS has one setting, no trend (a
 trend runs on for the whole horizon), and keeps its fitted state over a
 restart; its `modelError` is still a one step error. TimesFM does not train: it is in the training queue only for
 its check. A copy of the TimesFM adapter shares the one loaded model.
+
+**When TimesFM loads** (`adapters/timesfm/timesfm_adapter.py`). Building the
+adapter loads nothing, and until the model is there its forecast is the last
+value. The model loads in a thread of its own the first time a stream asks
+`TimesFmAdapter.readiness()`: a stream of 350 values on "Automatic" whose
+default model and ETS both gave the last value, or one with TimesFM chosen.
+The machine needs 4 GB of free memory, swap not counted, the less of the
+machine's and of what the container's limit leaves (`freeMemoryGigs`); it is
+looked at again after a random wait of up to 60 s, as neurons on one machine
+all see the same free memory. Loading takes about 2.1 GB at its peak and holds
+1.3 GB. A trial check right after loading (40 forecasts in one call) must take
+at most 15 s, else TimesFM is off until the next start. A load that failed is
+not tried again for an hour. The weights are pinned to one revision
+(`TIMESFM_REVISION`), an 800 MB download the first time. The numeric threads of
+the process are then held to half the usable cores, at most 4 (`usableCores`
+counts the container's limit): a check takes 5.4 s on one core, 1.5 s on four
+and 1.2 s on twelve. The 40 forecasts of a check go to the model in one call
+(`predictMany`), which gives the same numbers as one by one in a fraction of
+the time, and no forecast waits for another: the model keeps nothing between
+calls.
 
 **History.** One of central's streams with under 200 values
 (`StartupDag.BACKFILL_BELOW`) gets up to 1000 from central's

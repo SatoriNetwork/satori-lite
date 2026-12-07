@@ -548,7 +548,7 @@ def training():
                 badForecasts += 1
                 what = f'none or not finite ({value})'
             else:
-                what = 'last value' if value == last else 'model'
+                what = 'last value' if value == last else (model.forecastsWith() or 'model')
             turnFits.append((mark, kind, count, seconds))
             say(f'{mark:6d}  {kind:12s}  {model.adapter.__name__:15s}  '
                 f'{str(model._queued):6s}  {count:4d}  {seconds:7.2f}  {what}')
@@ -607,6 +607,14 @@ def training():
 
 def main():
     parts = sys.argv[1:] or ['flow', 'busy', 'faults', 'cadence', 'training', 'sizes']
+    if engineModule.TimesFmAdapter is not None:
+        # TimesFM loads in a thread of its own. Here it is loaded before the
+        # first part, so that every stream meets it the same way.
+        from satoriengine.veda.adapters.timesfm import timesfm_adapter
+        timesfm_adapter.TIMESFM_LOAD_WAIT_SECONDS = 0
+        while engineModule.TimesFmAdapter.readiness() is None:
+            time.sleep(0.2)
+        say(f'TimesFM is loaded: {engineModule.TimesFmAdapter.readiness()}')
     for part in parts:
         begun = time.monotonic()
         try:

@@ -44,7 +44,9 @@ AUTO_ADAPTERS = [XgbAdapter, StarterAdapter]
 # lowest error: the adapters' errors are measured on different forecasts.
 # XgbTreesAdapter was tried here too and left out (2026-12-05): where it
 # forecast on the real streams its error was 1.12 of the last value's.
-AUTO_EXTRAS = [a for a in (ETSAdapter,) if a is not None]
+# TimesFM is last: it is the heavy one, and tried only on a machine that can
+# hold it (TimesFmAdapter.readiness).
+AUTO_EXTRAS = [a for a in (ETSAdapter, TimesFmAdapter) if a is not None]
 
 # Universal minimum-observations threshold. Any stream with fewer than this
 # many rows is forced onto StarterAdapter regardless of user preference or
@@ -92,8 +94,8 @@ def buildPreferredAdapters() -> list:
     if chosen is None:
         return auto or [StarterAdapter]
     # Chosen first, then the auto chain (XGBoost -> Starter) as a fallback so a
-    # stream the chosen adapter declines (e.g. TimesFM below its 350-point /
-    # 2 GB floor) lands on a real trained adapter instead of being forced back
+    # stream the chosen adapter declines (e.g. TimesFM below its 350 values, or on
+    # a machine that cannot hold it) lands on a real trained adapter instead of being forced back
     # onto the chosen one by chooseAdapter's condition-agnostic fallback loop.
     result = [chosen]
     for a in auto:
@@ -605,6 +607,7 @@ class StreamModel:
             except Exception:
                 continue
             self.extra, self._extraHorizon = model, self.horizonSeconds
+            adapter.readiness()     # a large model starts to load now, not at the first new value
             return
 
     def _keepExtra(self, model: Union[ModelAdapter, None], horizon: Union[int, None]) -> None:
@@ -625,16 +628,23 @@ class StreamModel:
             except OSError as e:
                 warning(f"Could not keep the check's verdict for {self.streamUuid[:8]}: {e}")
 
-    def _tryExtras(self, data: pd.DataFrame, horizon: Union[int, None]) -> None:
+    def _tryExtras(self, data: pd.DataFrame, horizon: Union[int, None]) -> bool:
         """For a stream on Automatic whose default model gives the last value:
         each of AUTO_EXTRAS in turn, newly fitted on the same values, until
         one beats the last value on the stream's past (its own check, or
         beatsLastValue on a copy). That one forecasts (_forecaster); with none
         the forecast stays the last value. Outside the lock, as the check of
-        a chosen adapter is. One that raises is passed over."""
-        found = None
+        a chosen adapter is. One that raises, or whose condition the stream
+        or the machine does not meet, is passed over. False, and nothing is
+        changed, while one is still loading: the turn is tried again."""
+        found, tried = None, []
         for adapter in AUTO_EXTRAS:
             try:
+                if adapter.condition(data=data, cpu=self.cpu) != 1:
+                    continue
+                if adapter.readiness() is None:
+                    return False
+                tried.append(adapter.__name__)
                 model = adapter(uid=self.streamUuid)
                 model.fit(data=data, horizonSeconds=horizon)
                 if getattr(adapter, 'checksItself', False):
@@ -653,9 +663,10 @@ class StreamModel:
                 f"Stream {self.streamUuid[:8]}: the default model gives the last value; "
                 + (f"{type(found).__name__} beat the last value on the stream's past and is used"
                    if found is not None else
-                   "none of " + ", ".join(a.__name__ for a in AUTO_EXTRAS)
-                   + " beat it on the stream's past, the last value is used"),
+                   (" and ".join(tried) or "no other model")
+                   + " did not beat it on the stream's past, the last value is used"),
                 color='green')
+        return True
 
     def _fallbackPath(self) -> str:
         """The default model's file for this stream, the one modelPath gives
@@ -740,8 +751,8 @@ class StreamModel:
             if turn == self._turnDone:
                 return
         finished = self._train()
-        self._checkStable()
-        if finished:
+        checked = self._checkStable()
+        if finished and checked is not False:
             self._turnDone = turn
 
     def _checkStable(self):
@@ -752,7 +763,9 @@ class StreamModel:
         forecasts from the past must not change what the stable model
         remembers of the newest values. For a stream on Automatic it is the
         other way round: the default model checks itself, and where it gives
-        the last value the extras are tried (_tryExtras)."""
+        the last value the extras are tried (_tryExtras). False where it
+        could not be told yet, a large model still loading: the turn is tried
+        again (_single_training_iteration)."""
         with self._modelLock:
             model, data, horizon = self.stable, self.data, self.horizonSeconds
             if model is None:
@@ -766,10 +779,12 @@ class StreamModel:
             # On Automatic: the default model forecasts where it passed its
             # own check, and the extras are tried where it did not.
             if needed:
-                self._tryExtras(data, horizon)
-            elif tries:
+                return self._tryExtras(data, horizon)
+            if tries:
                 self._keepExtra(None, horizon)
             return
+        if type(model).readiness() is None:
+            return False
         try:
             passed = beatsLastValue(model, data, self.horizonSeconds)
         except Exception as e:

@@ -168,6 +168,14 @@ def run(adapter):
     engineModule.StreamModel.modelPath = lambda self: os.path.join(
         tmp, 'models', self.predictionStreamUuid, f'{self.adapter.__name__}.joblib')
 
+    if adapter in ('auto', 'timesfm') and engineModule.TimesFmAdapter is not None:
+        # TimesFM loads in a thread of its own. Here it is loaded before the
+        # first case, so that every case meets it the same way.
+        from satoriengine.veda.adapters.timesfm import timesfm_adapter
+        timesfm_adapter.TIMESFM_LOAD_WAIT_SECONDS = 0
+        while engineModule.TimesFmAdapter.readiness() is None:
+            time.sleep(0.2)
+
     errors = []
 
     class Catch(logging.Handler):
@@ -259,19 +267,21 @@ def run(adapter):
                     found.append(f'after a restart the forecast is {b}, it was {a}')
                 restart = 'same' if same else 'differs'
                 used = model.adapter.__name__
+                gave = model.forecastsWith() or 'the last value'
             except Timeout:
+                gave = '?'
                 found.append(f'the case took over {MAX_CASE_SECONDS} s')
                 restart, used = 'not reached', getattr(getattr(locals().get('model'), 'adapter', None), '__name__', '?')
             except Exception as e:
                 found.append(f'{type(e).__name__} left the engine: {str(e)[:120]}')
-                restart, used = 'not reached', '?'
+                restart, used, gave = 'not reached', '?', '?'
             finally:
                 signal.alarm(0)
             for message in dict.fromkeys(errors[had:]):
                 found.append(f'error logged: {message}')
             results.append({
                 'adapter': adapter, 'group': group, 'cadence': cadence, 'kind': kind, 'n': n, 'trouble': bad,
-                'horizon': '24 h' if horizon else 'next value', 'used': used, 'restart': restart,
+                'horizon': '24 h' if horizon else 'next value', 'used': used, 'gave': gave, 'restart': restart,
                 'none': sum(f is None for f in forecasts), 'forecasts': len(forecasts),
                 'seconds': round(time.monotonic() - begun, 2),
                 'memory MB': round((process.memory_info().rss - rssBefore) / 1e6, 1),
@@ -292,7 +302,8 @@ def main():
         used = sorted({r['used'] for r in mine})
         print(f'STRESS {adapter:8s} {len(mine)} cases, {len(failed)} failed, slowest {max(r["seconds"] for r in mine):.1f} s, '
               f'most memory in a case {max(r["memory MB"] for r in mine):.0f} MB, ran as {used}, '
-              f'restarts that differ {sum(r["restart"] == "differs" for r in mine)}')
+              f'restarts that differ {sum(r["restart"] == "differs" for r in mine)}, forecasts at the end from '
+              + ', '.join(f'{g} {sum(r["gave"] == g for r in mine)}' for g in sorted({r['gave'] for r in mine})))
     kinds = {}
     for r in results:
         for failure in r['failures']:

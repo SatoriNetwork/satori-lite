@@ -408,7 +408,7 @@ class TestOtherAdaptersHorizon:
 class TestTimesFmHorizon:
 
     @pytest.mark.parametrize('freq, steps, stride', [('1h', 24, 1), ('10min', 72, 2), ('1min', 120, 12)])
-    def test_a_fast_stream_is_thinned_to_the_steps_the_model_can_forecast(self, freq, steps, stride):
+    def test_a_fast_stream_is_thinned_to_the_steps_the_model_can_forecast(self, freq, steps, stride, monkeypatch):
         timesfm_adapter = pytest.importorskip('satoriengine.veda.adapters.timesfm.timesfm_adapter')
         asked = {}
 
@@ -417,8 +417,9 @@ class TestTimesFmHorizon:
                 asked.update(horizon=horizon, context=inputs[0])
                 return np.arange(horizon, dtype=float).reshape(1, -1), None
 
-        adapter = timesfm_adapter.TimesFmAdapter.__new__(timesfm_adapter.TimesFmAdapter)
-        adapter.contextLen, adapter.model = 100, Model()
+        monkeypatch.setattr(timesfm_adapter.TimesFmAdapter, '_shared_model', Model())
+        adapter = timesfm_adapter.TimesFmAdapter()
+        adapter.contextLen = 100
         forecast = adapter.predict(data=_make_df(list(range(2000)), freq=freq), horizonSeconds=DAY)
         assert asked['horizon'] == steps <= timesfm_adapter.TIMESFM_MAX_HORIZON
         # From the last value, in steps: the values kept are stride apart.
@@ -426,7 +427,7 @@ class TestTimesFmHorizon:
         assert forecast['pred'].iloc[0] == 1999 + (steps - 1) * stride     # the last step's
 
     @pytest.mark.parametrize('times, plus', [(1.0, 0.0), (1e-6, 0.0), (8e4, 0.0), (1.0, -500.0), (3.0, 7.0)])
-    def test_moving_or_scaling_a_stream_does_the_same_to_its_forecast(self, times, plus):
+    def test_moving_or_scaling_a_stream_does_the_same_to_its_forecast(self, times, plus, monkeypatch):
         timesfm_adapter = pytest.importorskip('satoriengine.veda.adapters.timesfm.timesfm_adapter')
 
         class Model:        # not linear: the mean of the squares, signed
@@ -434,28 +435,28 @@ class TestTimesFmHorizon:
                 x = inputs[0].astype(float)
                 return np.full((1, horizon), np.mean(np.sign(x) * x * x) / 10), None
 
-        adapter = timesfm_adapter.TimesFmAdapter.__new__(timesfm_adapter.TimesFmAdapter)
-        adapter.contextLen, adapter.model = 512, Model()
+        monkeypatch.setattr(timesfm_adapter.TimesFmAdapter, '_shared_model', Model())
+        adapter = timesfm_adapter.TimesFmAdapter()
         values = _temperature(4, 600)
         pred = adapter.predict(data=_hourly(values), horizonSeconds=DAY)['pred'].iloc[0]
         moved = adapter.predict(data=_hourly(values * times + plus), horizonSeconds=DAY)['pred'].iloc[0]
         assert pred != pytest.approx(values[-1])
         assert moved == pytest.approx(pred * times + plus, rel=1e-6, abs=1e-6 * abs(times))
 
-    def test_a_copy_shares_the_model(self):
+    def test_a_copy_shares_the_model(self, monkeypatch):
         # The engine copies its adapter for every stream, and a copy of the model is about 1 GB.
         import copy
         timesfm_adapter = pytest.importorskip('satoriengine.veda.adapters.timesfm.timesfm_adapter')
-        adapter = timesfm_adapter.TimesFmAdapter.__new__(timesfm_adapter.TimesFmAdapter)
-        adapter.contextLen, adapter.model = 512, [object()]
+        monkeypatch.setattr(timesfm_adapter.TimesFmAdapter, '_shared_model', [object()])
+        adapter = timesfm_adapter.TimesFmAdapter()
         again = copy.deepcopy(adapter)
         assert again is not adapter and again.model is adapter.model and again.contextLen == 512
 
-    def test_a_flat_stream_is_its_last_value(self):
+    def test_a_flat_stream_is_its_last_value(self, monkeypatch):
         timesfm_adapter = pytest.importorskip('satoriengine.veda.adapters.timesfm.timesfm_adapter')
-        adapter = timesfm_adapter.TimesFmAdapter.__new__(timesfm_adapter.TimesFmAdapter)
-        adapter.contextLen, adapter.model = 512, None
-        adapter.model = SimpleNamespace(forecast=lambda **k: 1 / 0)     # never asked
+        monkeypatch.setattr(
+            timesfm_adapter.TimesFmAdapter, '_shared_model', SimpleNamespace(forecast=lambda **k: 1 / 0))  # never asked
+        adapter = timesfm_adapter.TimesFmAdapter()
         assert adapter.predict(data=_hourly(np.full(400, -3.5)), horizonSeconds=DAY)['pred'].iloc[0] == -3.5
 
 
@@ -869,6 +870,15 @@ class TestTheEngineChecksAChosenAdapter:
         assert m._runForecast(m.stable)['pred'].iloc[0] == last
         m._passedCheck = _Told
         assert m._runForecast(m.stable)['pred'].iloc[0] == 42.0
+
+    def test_a_chosen_adapter_that_is_still_loading_keeps_its_verdict_and_is_checked_at_the_next_turn(self, monkeypatch):
+        m = self._model(None)
+        m.stable = self._told(m, off=1.2)               # it would fail the check
+        m._passedCheck = _Told                          # the verdict from before the restart
+        monkeypatch.setattr(_Told, 'readiness', classmethod(lambda cls: None))
+        assert m._checkStable() is False and m._passedCheck is _Told and m.stable.seen == []
+        monkeypatch.setattr(_Told, 'readiness', classmethod(lambda cls: True))
+        assert m._checkStable() is not False and m._passedCheck is None
 
     def test_adapters_that_check_themselves_are_not_checked_again(self):
         assert XgbAdapter.checksItself and XgbTreesAdapter.checksItself and StarterAdapter.checksItself
@@ -1609,8 +1619,40 @@ class TestAutomaticTriesTheExtras:
     def _last(m):
         return m.data['value'].iloc[-1]
 
-    def test_automatic_tries_ets_only(self):
-        assert self.REAL_EXTRAS == [ETSAdapter]
+    def test_automatic_tries_ets_then_timesfm(self):
+        timesfm_adapter = pytest.importorskip('satoriengine.veda.adapters.timesfm.timesfm_adapter')
+        assert self.REAL_EXTRAS == [ETSAdapter, timesfm_adapter.TimesFmAdapter]
+
+    def test_an_extra_whose_condition_is_not_met_is_passed_over(self):
+        self.First.condition = staticmethod(lambda **kwargs: 0.0)     # too few values, or not on this machine
+        m = self._turned()
+        assert self.First.made == [] and self._forecast(m) == 8.0 and m.forecastsWith() == 'Second'
+
+    def test_while_an_extra_is_loading_nothing_changes_and_the_turn_is_tried_again(self):
+        m = self._turned()
+        assert self._forecast(m) == 7.0 and len(self.First.made) == 1
+        self.First.beats = False
+        self.Second.readiness = classmethod(lambda cls: None)          # a large model, still loading
+        m.data = _hourly(self.WALK)
+        m._single_training_iteration()
+        # First no longer passes and Second cannot be asked yet: what was decided before stands.
+        assert self._forecast(m) == 7.0 and self.Second.made == []
+        assert (self.folder / 'First.passed').read_text() == str(DAY) and m._turnDone[0] == 1000
+        m._single_training_iteration()                  # the same values: the turn is tried again
+        assert len(self.First.made) == 3 and self.Second.made == []
+        self.Second.readiness = classmethod(lambda cls: True)          # it is loaded
+        m._single_training_iteration()
+        assert self._forecast(m) == 8.0 and m.forecastsWith() == 'Second' and m._turnDone[0] == 1001
+        m._single_training_iteration()                  # and then the turn is done
+        assert len(self.Second.made) == 1
+
+    def test_a_restart_asks_the_kept_extra_to_load(self):
+        asked = []
+        self.First.readiness = classmethod(lambda cls: asked.append(cls) or True)
+        m = self._turned()
+        asked.clear()
+        again = self._restarted(m)
+        assert asked == [self.First] and self._forecast(again) == 7.0
 
     def test_where_the_default_model_passed_no_extra_is_fitted_or_used(self):
         m = self._turned(self.PATTERN[:1000])
@@ -1753,3 +1795,194 @@ class TestAutomaticTriesTheExtras:
                 mock.patch('satoriengine.veda.engine.beatsLastValue', check):
             m._single_training_iteration()
         assert free == [True, True] and type(m.extra) is self.First
+
+
+class TestTimesFmLoadsOnlyWhereTheMachineCan:
+    """TimesFmAdapter.readiness: the model loads in a thread of its own, on a machine with the free memory
+    for it, and stays off where a check is too slow (numbers in tasks/todo.md, 2026-12-05)."""
+
+    @pytest.fixture(autouse=True)
+    def _a_machine(self, monkeypatch):
+        self.module = pytest.importorskip('satoriengine.veda.adapters.timesfm.timesfm_adapter')
+        self.Adapter = self.module.TimesFmAdapter
+        self.built, self.free = [], [8.0]
+        test = self
+
+        class Model:
+            def __init__(self, name):
+                self.name, self.calls = name, []
+
+            def forecast(self, horizon, inputs):
+                self.calls.append((horizon, len(inputs)))
+                return np.array([[float(i + 1)] * horizon for i in range(len(inputs))]), None
+
+        def build():
+            test.built.append((Model('one'), Model('batch')))
+            return test.built[-1]
+        monkeypatch.setattr(self.Adapter, '_off', False)
+        monkeypatch.setattr(self.Adapter, '_build', staticmethod(build))
+        monkeypatch.setattr(self.module, 'TIMESFM_LOAD_WAIT_SECONDS', 0)
+        monkeypatch.setattr(self.module, 'freeMemoryGigs', lambda: self.free.pop(0) if len(self.free) > 1 else self.free[0])
+
+    def _loaded(self):
+        asked = self.Adapter.readiness()
+        if self.Adapter._loader is not None:
+            self.Adapter._loader.join(10)
+        return asked
+
+    def test_building_the_adapter_loads_nothing_and_its_forecast_is_the_last_value(self):
+        adapter = self.Adapter(uid='a')
+        data = _hourly(_walk(1, 400))
+        assert adapter.predict(data=data, horizonSeconds=DAY)['pred'].iloc[0] == data['value'].iloc[-1]
+        assert adapter.fit(data=data).status == 1 and adapter.load('nowhere') is adapter
+        assert self.built == [] and self.Adapter._loader is None and adapter.model is None
+
+    def test_asking_starts_the_load_and_does_not_wait_for_it(self, monkeypatch):
+        import threading
+        go = threading.Event()
+        build = self.Adapter._build
+        monkeypatch.setattr(self.Adapter, '_build', staticmethod(lambda: go.wait(10) and build()))
+        assert self.Adapter.readiness() is None and self.Adapter.readiness() is None     # loading: ask again
+        assert self.Adapter.condition(data=range(400)) == 1.0
+        go.set()
+        self.Adapter._loader.join(10)
+        assert self.Adapter.readiness() is True and len(self.built) == 1
+        one, batch = self.built[0]
+        assert self.Adapter(uid='a').model is one and batch.calls == [(24, 40)]         # the trial check
+
+    def test_swap_does_not_count_and_too_little_free_memory_loads_nothing(self):
+        self.free = [3.9]
+        assert self.Adapter.condition(data=range(400), availableRamGigs=64.0) == 0.0
+        assert self._loaded() is False and self.built == [] and self.Adapter._loader is None
+        self.free = [4.0]
+        assert self.Adapter.condition(data=range(400), availableRamGigs=0.5) == 1.0
+
+    def test_free_memory_is_the_less_of_the_machine_and_the_container(self, tmp_path, monkeypatch):
+        import builtins
+        monkeypatch.undo()
+        files = {'/sys/fs/cgroup/memory.max': str(3 * 2 ** 30), '/sys/fs/cgroup/memory.current': str(2 ** 30)}
+        opened = builtins.open
+
+        def fake(path, *args, **kwargs):
+            if str(path).startswith('/sys/fs/cgroup/'):
+                if path not in files:
+                    raise FileNotFoundError(path)
+                target = tmp_path / 'cgroup'
+                target.write_text(files[path])
+                return opened(target)
+            return opened(path, *args, **kwargs)
+        with mock.patch.object(self.module.psutil, 'virtual_memory', lambda: SimpleNamespace(available=8e9)), \
+                mock.patch('builtins.open', fake):
+            assert self.module.freeMemoryGigs() == pytest.approx(2 * 2 ** 30 / 1e9)
+            files['/sys/fs/cgroup/memory.max'] = 'max'              # no limit on the container
+            assert self.module.freeMemoryGigs() == 8.0
+            files.clear()                                           # not in a container
+            assert self.module.freeMemoryGigs() == 8.0
+            files.update({'/sys/fs/cgroup/memory/memory.limit_in_bytes': str(2 ** 31),
+                          '/sys/fs/cgroup/memory/memory.usage_in_bytes': str(2 ** 30)})
+            assert self.module.freeMemoryGigs() == pytest.approx(2 ** 30 / 1e9)
+
+    @pytest.mark.parametrize('files, cores', [
+        ({}, 12),                                                                   # not in a container
+        ({'/sys/fs/cgroup/cpu.max': 'max 100000'}, 12),                             # no limit
+        ({'/sys/fs/cgroup/cpu.max': '200000 100000'}, 2),
+        ({'/sys/fs/cgroup/cpu.max': '50000 100000'}, 1),                            # half a core is one
+        ({'/sys/fs/cgroup/cpu/cpu.cfs_quota_us': '300000', '/sys/fs/cgroup/cpu/cpu.cfs_period_us': '100000'}, 3),
+        ({'/sys/fs/cgroup/cpu/cpu.cfs_quota_us': '-1', '/sys/fs/cgroup/cpu/cpu.cfs_period_us': '100000'}, 12),
+    ])
+    def test_the_cores_are_those_the_container_may_use(self, files, cores, tmp_path):
+        import builtins
+        opened = builtins.open
+
+        def fake(path, *args, **kwargs):
+            if str(path).startswith('/sys/fs/cgroup/'):
+                if path not in files:
+                    raise FileNotFoundError(path)
+                target = tmp_path / 'cgroup'
+                target.write_text(files[path])
+                return opened(target)
+            return opened(path, *args, **kwargs)
+        with mock.patch.object(self.module.os, 'sched_getaffinity', lambda pid: set(range(12)), create=True), \
+                mock.patch('builtins.open', fake):
+            assert self.module.usableCores() == cores
+
+    def test_too_few_values_does_not_start_the_load(self):
+        assert self.Adapter.condition(data=range(349)) == 0.0
+        assert self.Adapter._loader is None and self.built == []
+
+    def test_memory_gone_at_the_second_look_loads_nothing(self):
+        self.free = [8.0, 3.0]              # another neuron on the machine took it during the wait
+        assert self._loaded() is None
+        assert self.built == [] and self.Adapter._shared_model is None and self.Adapter.readiness() is False
+
+    def test_a_slow_trial_check_turns_it_off_until_the_next_start(self, monkeypatch):
+        monkeypatch.setattr(self.module, 'TIMESFM_MAX_CHECK_SECONDS', -1)
+        assert self._loaded() is None
+        assert len(self.built) == 1 and self.Adapter._off and self.Adapter._shared_model is None
+        assert self._loaded() is False and len(self.built) == 1
+        assert self.Adapter.condition(data=range(400)) == 0.0
+        self.Adapter._retryAt = 0.0         # and no later time brings it back
+        assert self._loaded() is False and len(self.built) == 1
+
+    def test_a_model_that_is_not_kept_leaves_the_memory_at_once(self, monkeypatch):
+        import gc, weakref
+
+        class Circle:                       # as the real model: it holds itself
+            def __init__(self):
+                self.me = self
+
+            def forecast(self, horizon, inputs):
+                return None, None
+        seen = []
+
+        def build():
+            one, batch = Circle(), Circle()
+            seen.extend([weakref.ref(one), weakref.ref(batch)])
+            return one, batch
+        monkeypatch.setattr(self.Adapter, '_build', staticmethod(build))
+        monkeypatch.setattr(self.module, 'TIMESFM_MAX_CHECK_SECONDS', -1)
+        gc.disable()
+        try:
+            assert self._loaded() is None and self.Adapter._off
+            assert len(seen) == 2 and all(ref() is None for ref in seen)
+        finally:
+            gc.enable()
+
+    def test_a_failed_load_is_not_tried_again_at_once(self, monkeypatch):
+        import time
+        calls = []
+        build = self.Adapter._build
+        monkeypatch.setattr(self.Adapter, '_build', staticmethod(lambda: calls.append(1) or 1 / 0))
+        assert self._loaded() is None
+        assert calls == [1] and self.Adapter._shared_model is None
+        assert self.Adapter._retryAt > time.monotonic() + 3000        # an hour
+        assert self._loaded() is False and self._loaded() is False and calls == [1]
+        monkeypatch.setattr(self.Adapter, '_build', staticmethod(build))
+        self.Adapter._retryAt = time.monotonic() - 1                    # the hour is over
+        assert self._loaded() is None and self.Adapter.readiness() is True
+
+    def test_a_check_asks_the_model_once_and_gets_what_one_by_one_gives(self):
+        self._loaded()
+        one, batch = self.built[0]
+        batch.calls.clear()
+        adapter, data = self.Adapter(uid='a'), _hourly(_walk(5, 1000))
+        frames = [data.iloc[:n] for n in (600, 700, 800)] + [_hourly(np.full(400, 2.0))]     # the last is flat
+        many = adapter.predictMany(frames, DAY)
+        assert batch.calls == [(24, 3)] and one.calls == []
+        steps = [float(np.mean(np.abs(np.diff(f['value'].to_numpy()[-512:])))) for f in frames[:3]]
+        assert many == pytest.approx([f['value'].iloc[-1] + (i + 1) * step
+                                      for i, (f, step) in enumerate(zip(frames[:3], steps))] + [2.0])
+        assert adapter.predict(data=frames[0], horizonSeconds=DAY)['pred'].iloc[0] == pytest.approx(many[0])
+        assert one.calls == [(24, 1)]
+
+    def test_the_check_against_the_last_value_goes_through_one_call(self):
+        self._loaded()
+        _, batch = self.built[0]
+        batch.calls.clear()
+        beatsLastValue(self.Adapter(uid='a'), _hourly(_walk(6, 1000)), DAY)
+        assert batch.calls == [(24, 40)]
+
+    def test_it_leaves_a_model_file_so_the_engine_finds_it_kept(self, tmp_path):
+        path = tmp_path / 'deep' / 'TimesFmAdapter.joblib'
+        assert self.Adapter(uid='a').save(str(path)) is True and path.is_file()
+        assert self.Adapter(uid='a').load(str(path)) is not None

@@ -54,13 +54,15 @@ def beatsLastValue(model: "ModelAdapter", data: pd.DataFrame, horizonSeconds: Op
         return False
     picked = answered[np.linspace(
         len(answered) // 2, len(answered) - 1, CHECK_FORECASTS).astype(int)]
+    # Every forecast is asked for first: a model that can make them in one
+    # call does (ModelAdapter.predictMany).
+    forecasts = iter(model.predictMany(
+        [data.iloc[max(0, row + 1 - CHECK_HISTORY):row + 1] for row in picked], horizonSeconds))
     error, lastValueError, wins = 0.0, 0.0, 0
     for period in np.array_split(picked, CHECK_PERIODS):
         periodError, periodLast = 0.0, 0.0
         for row in period:
-            forecast = model.predict(
-                data=data.iloc[max(0, row + 1 - CHECK_HISTORY):row + 1], horizonSeconds=horizonSeconds)
-            periodError += abs(values[answer[row]] - float(forecast['pred'].iloc[0]))
+            periodError += abs(values[answer[row]] - next(forecasts))
             periodLast += abs(values[answer[row]] - values[row])
         error += periodError
         lastValueError += periodLast
@@ -117,6 +119,20 @@ class ModelAdapter:
         ):
             return 0
         return 1
+
+    @classmethod
+    def readiness(cls) -> Union[bool, None]:
+        """Whether the adapter can forecast on this machine now. True: yes.
+        None: not yet, ask again (a large model is loading). False: no."""
+        return True
+
+    def predictMany(self, frames: list, horizonSeconds: Optional[int] = None) -> list:
+        """The forecast from each of the frames, as numbers, made in their
+        order. One by one here; an adapter that can make them in one call
+        does."""
+        return [
+            float(self.predict(data=data, horizonSeconds=horizonSeconds)['pred'].iloc[0])
+            for data in frames]
 
     def load(self, modelPath: str, *args, **kwargs) -> Union[None, "ModelAdapter"]:
         """
