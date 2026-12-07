@@ -1601,7 +1601,7 @@ def register_routes(app):
         cfg = base_config()
         return BasePredictor(
             rpc_url=cfg['rpcUrl'], engine_address=cfg['engine'], games_address=cfg['games'],
-            hub_address=cfg.get('hub'), rewards_address=cfg['rewards'], token_address=cfg['token'])
+            hub_address=cfg.get('hub'), rewards_address=cfg['rewards'])
 
     def _stake_status_after(predictor, wallet_addr, staked):
         """Stake status right after a (mined) stake/unstake tx. The public RPC is
@@ -1613,8 +1613,6 @@ def register_routes(app):
                 return status
             time.sleep(1)
         status['staked'] = staked
-        if not staked:
-            status['locked'] = True  # undelegating always locks until next round
         return status
 
     # Notifications from central (posted there by hand with SQL): shown as a
@@ -1667,7 +1665,7 @@ def register_routes(app):
     @app.route('/api/settings/base-predict', methods=['GET'])
     @login_required
     def api_get_base_predict():
-        """Toggle state + on-chain staking status (staked?, token lock/unlock)."""
+        """Toggle state + on-chain staking status (staked?)."""
         from satorineuron import config
         resp = {
             'enabled': bool(config.get().get('predict base on-chain', False)),
@@ -1732,8 +1730,8 @@ def register_routes(app):
                     startup.ensureBaseStreamsSync()
                 return jsonify({'success': True, 'enabled': True, 'setup': setup,
                                 'stake': _stake_status_after(predictor, wallet_addr, True)})
-            # Unstake: undelegate the wallet (tokens unlock after the next round, 24 to 48h) and
-            # stop predicting. Predictions stop as soon as the toggle is off.
+            # Unstake: undelegate the wallet and stop predicting. Predictions stop as soon as
+            # the toggle is off.
             result = predictor.ensure_undelegated(
                 wallet_key=wallet.account.key.to_0x_hex(), wallet_address=wallet_addr)
             config.add(data={'predict base on-chain': False})
