@@ -163,3 +163,20 @@ def test_reason_generic_without_wallet_or_on_rpc_error():
     generic = bp.no_power_reason(DelegateOf(ALIAS), ALIAS, None)
     assert "no prediction power" in generic
     assert bp.no_power_reason(DelegateOf(error=RuntimeError("rpc")), ALIAS, WALLET) == generic
+
+
+# -- Stake status: a wallet that delegates is staked --
+
+
+def _chain(delegate=ZERO):
+    """A BasePredictor over a faked chain: the wallet's delegate."""
+    from types import SimpleNamespace
+    p = bp.BasePredictor.__new__(bp.BasePredictor)
+    p.rewards = SimpleNamespace(functions=SimpleNamespace(
+        predictionDelegateInfo=lambda address: SimpleNamespace(call=lambda: (delegate, 0))))
+    return p
+
+
+def test_stake_status_says_whether_the_wallet_is_staked():
+    assert _chain(delegate=ALIAS).stake_status(WALLET) == {"staked": True}
+    assert _chain().stake_status(WALLET) == {"staked": False}

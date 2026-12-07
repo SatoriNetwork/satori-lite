@@ -142,7 +142,7 @@ class BaseClaimer:
 
     def token_balance(self, address: str) -> int:
         """Wei of SATORI at `address`. Staked SATORI stays in the wallet (it is
-        only delegated and transfer-locked), so this includes it."""
+        only delegated), so this includes it."""
         return int(self.token.functions.balanceOf(to_checksum_address(address)).call())
 
     def claim(self, private_key: str, lifetime_entitlement: int, proof: List[str]) -> str:
