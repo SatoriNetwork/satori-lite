@@ -780,7 +780,13 @@ class TestTrainingImprovement:
     def test_at_least_one_improvement(self):
         """Over 25 iterations with noisy data, at least one mutation should improve."""
         data = _linear_data(100, slope=1.0, noise=5.0)
-        scores, improvements = self._run_training_loop(data, iterations=25)
+        # each adapter's draws fixed: on the clock's (make_rng) the first of the 26 is the best
+        # one run in 26, and then no pilot improves on it
+        seeds = iter(range(26))
+        with mock.patch(
+                'satoriengine.veda.adapters.xgboost.xgb.make_rng',
+                side_effect=lambda: np.random.default_rng(next(seeds))):
+            scores, improvements = self._run_training_loop(data, iterations=25)
         assert improvements >= 1, \
             f"No improvements in 25 iterations. Scores: {[f'{s:.4f}' for s in scores]}"
 
