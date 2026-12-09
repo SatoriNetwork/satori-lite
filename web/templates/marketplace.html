@@ -1055,16 +1055,6 @@
                 <span>Subscribed</span>
                 <span class="mkt-sub-count" id="mktSubCount">0</span>
             </button>
-            <button class="mkt-sub-toggle" id="mktPredToggle"
-                    type="button" role="switch" aria-checked="false"
-                    onclick="togglePredictions(this)"
-                    title="Show only prediction streams (forecasts of another stream)">
-                <span class="mkt-sub-check" aria-hidden="true">
-                    <i class="material-icons">check</i>
-                </span>
-                <span>Predictions</span>
-                <span class="mkt-sub-count" id="mktPredCount">0</span>
-            </button>
             <div class="mkt-price" role="group" aria-label="Price filter">
                 <button class="is-active" data-price="all"  onclick="setPriceFilter('all', this)">All</button>
                 <button data-price="free" onclick="setPriceFilter('free', this)">Free</button>
@@ -1140,6 +1130,8 @@
 
 <input type="hidden" id="nostrPubkey" value="{{ nostr_pubkey or '' }}">
 
+{% include 'partials/satori_network.html' %}
+
 <div id="statusToast" class="toast position-fixed bottom-0 end-0 m-3" role="alert" style="z-index:1100;">
     <div class="toast-header">
         <strong class="me-auto" style="font-size:0.8rem;font-weight:600;">Satori</strong>
@@ -1163,11 +1155,12 @@
 
     // ── State ───────────────────────────────────────────
     let allStreams = [];
+    let networkSummary = null;       // satori_network of /api/network/streams
+    let discovering = false;         // the neuron has a discovery run under way
     let CLASSIFICATIONS = [];
     let activeClass = null;          // null = All
     let priceFilter = 'all';         // 'all' | 'free' | 'paid'
     let subOnly = false;             // show only streams the user is subscribed to
-    let predOnly = localStorage.getItem('mkt-pred-only') === '1'; // off by default → predictions hidden
     let priceUnit = localStorage.getItem('mkt-price-unit') || 'sats'; // 'sats' | 'satori'
     let activeSegment = 'streams';   // 'streams' | 'predictions' (disabled)
     let currentPage = 1;
@@ -1179,11 +1172,6 @@
         document.querySelectorAll('.mkt-unit button').forEach(b => {
             b.classList.toggle('is-active', b.dataset.unit === priceUnit);
         });
-        const predBtn = document.getElementById('mktPredToggle');
-        if (predBtn) {
-            predBtn.classList.toggle('is-active', predOnly);
-            predBtn.setAttribute('aria-checked', predOnly ? 'true' : 'false');
-        }
     });
 
     // ── Boot ────────────────────────────────────────────
@@ -1258,15 +1246,6 @@
         renderStreams();
     }
 
-    function togglePredictions(btn) {
-        predOnly = !predOnly;
-        currentPage = 1;
-        try { localStorage.setItem('mkt-pred-only', predOnly ? '1' : '0'); } catch(e) {}
-        btn.classList.toggle('is-active', predOnly);
-        btn.setAttribute('aria-checked', predOnly ? 'true' : 'false');
-        renderStreams();
-    }
-
     function setPriceUnit(val, btn) {
         priceUnit = val;
         try { localStorage.setItem('mkt-price-unit', val); } catch(e) {}
@@ -1305,6 +1284,8 @@
         const resp = await fetch('/api/network/streams');
         const data = await resp.json();
         allStreams = data.streams || [];
+        networkSummary = data.satori_network || null;
+        discovering = !!data.discovering;
         updateConnState(!!data.connected);
     }
 
@@ -1329,11 +1310,10 @@
             try {
                 await fetch('/api/network/discover', { method: 'POST' });
             } catch(e) { /* ignore — fall back to whatever cache yields */ }
-            // Poll while discovery completes (parallelized, but per-relay
-            // freshness across hundreds of streams still takes a few seconds).
-            const delays = [1500, 2000, 2500, 3000, 4000, 5000, 7000]; // ~25s total
-            for (const d of delays) {
-                await new Promise(r => setTimeout(r, d));
+            // Poll until the neuron says the run is over (it lists every
+            // relay's whole catalog), two minutes at most.
+            for (let i = 0; i < 60 && (i === 0 || discovering); i++) {
+                await new Promise(r => setTimeout(r, 2000));
                 try {
                     const before = allStreams.length;
                     await fetchStreamsOnce();
@@ -1450,20 +1430,6 @@
         return g.pubs.some(p => p.subscribed);
     }
 
-    // A group is a prediction card if any publisher in it declares a source
-    // stream — i.e. it forecasts another stream. The flag is set by the
-    // predict flow (web/routes.py:api_network_predict) and surfaces through
-    // the kind-34600 announcement metadata.
-    function isPredictionGroup(g) {
-        return g.pubs.some(p => p.metadata && p.metadata.source_stream_name);
-    }
-
-    function streamMatchesPredictionToggle(g) {
-        // Off (default): exclude prediction cards.
-        // On: show only prediction cards.
-        return predOnly ? isPredictionGroup(g) : !isPredictionGroup(g);
-    }
-
     function streamMatchesSearch(g, q) {
         if (!q) return true;
         q = q.toLowerCase();
@@ -1500,7 +1466,7 @@
     function streamsSignature(q) {
         const parts = [
             q, activeClass || '', priceFilter, priceUnit,
-            subOnly ? '1' : '0', predOnly ? '1' : '0',
+            subOnly ? '1' : '0',
             currentPage, pageSize,
         ];
         // Per-stream identity + the fields that actually change card content.
@@ -1512,6 +1478,7 @@
                 s.is_mine ? 1 : 0,
                 s.active ? 1 : 0,
                 s.price_per_obs || 0,
+                s.central ? 1 : 0,
                 s.relay_url || '');
         }
         return parts.join('|');
@@ -1593,15 +1560,10 @@
         const subCountEl = document.getElementById('mktSubCount');
         if (subCountEl) subCountEl.textContent = subscribedGroups;
 
-        const predictionGroups = groups.filter(isPredictionGroup).length;
-        const predCountEl = document.getElementById('mktPredCount');
-        if (predCountEl) predCountEl.textContent = predictionGroups;
-
         const filtered = groups.filter(g =>
             streamMatchesClass(g, activeClass) &&
             streamMatchesPrice(g, priceFilter) &&
             streamMatchesSubscribed(g) &&
-            streamMatchesPredictionToggle(g) &&
             streamMatchesSearch(g, q));
 
         const subbed = filtered.filter(g => g.rep.subscribed).length;
@@ -1703,7 +1665,7 @@
         const priceChip = (p.price_per_obs > 0)
             ? `<span class="mkt-card-price"><i class="material-icons">bolt</i>${escapeHtml(formatPrice(p.price_per_obs))}</span>`
             : `<span class="mkt-card-price is-free"><i class="material-icons">check_circle</i>Free</span>`;
-        return classBadge + priceChip;
+        return (p.central ? SatoriNetwork.mark : '') + classBadge + priceChip;
     }
 
     function renderPubAction(p) {
@@ -1807,7 +1769,7 @@
                     <div class="mkt-card-name" title="${escapeHtml(s.name || s.stream_name)}">${escapeHtml(s.name || s.stream_name)}</div>
                     <div class="mkt-card-stream" title="${escapeHtml(s.stream_name)}">${escapeHtml(s.stream_name)}</div>
                 </div>
-                ${s.central ? '<span class="mkt-card-class" title="Signed with the Satori Network\'s own key">Satori Network</span>' : ''}
+                ${s.central ? SatoriNetwork.mark : ''}
                 ${classBadge}
             </div>
             <div class="mkt-card-desc">${escapeHtml(s.description || 'No description provided.')}</div>
@@ -1869,6 +1831,15 @@
     }
 
     async function doUnsubscribe(name, pubkey, btn) {
+        // Leaving a Satori Network stream that is being predicted can lower
+        // the reward: ask first when it drops the neuron below what central counts.
+        const leaving = allStreams.find(
+            s => s.stream_name === name && s.nostr_pubkey === pubkey);
+        const earns = leaving && leaving.central && leaving.predicting;
+        if (earns && SatoriNetwork.wouldFallShort(networkSummary)
+                && !await SatoriNetwork.confirmLeave(leaving.name || name, 'unsubscribe', networkSummary)) {
+            return;
+        }
         btn.disabled = true; btn.textContent = '…';
         try {
             const resp = await fetch('/api/network/unsubscribe', {
@@ -1881,8 +1852,10 @@
             for (const s of allStreams) {
                 if (s.stream_name === name && s.nostr_pubkey === pubkey) {
                     s.subscribed = false;
+                    s.predicting = false;
                 }
             }
+            if (earns && networkSummary) networkSummary.predicting -= 1;
         } catch (e) {
             showToast(e.message || 'Unsubscribe failed', true);
         }

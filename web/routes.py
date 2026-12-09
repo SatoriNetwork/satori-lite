@@ -153,6 +153,38 @@ def _is_central_stream(startup, provider_pubkey: str) -> bool:
     return bool(publisher) and provider_pubkey == publisher
 
 
+def _satori_network_summary(startup):
+    """What the pages tell of the Satori Network's streams, the ones that
+    earn rewards: `need`, how many of them central counts a day
+    (`streams_a_day`; every listed one when central gives no count);
+    `predicting`, how many this neuron predicts now; `spare`, how many more
+    central lists that the neuron can still take up at its hourly pass (not
+    ones the user unsubscribed from or stopped predicting). None when
+    central gave this neuron no stream list: the pages then show nothing."""
+    plan = getattr(startup, '_networkPlan', None) or {}
+    publisher = plan.get('publisher')
+    streams = plan.get('streams')
+    if not publisher or not isinstance(streams, list):
+        return None
+    listed = [s['name'] for s in streams if isinstance(s, dict) and s.get('name')]
+    if not listed:
+        return None
+    db = startup.networkDB
+    mine = {s['stream_name']: s for s in db.get_all()
+            if s['provider_pubkey'] == publisher}
+    predicted = {name for name, sub in mine.items()
+                 if sub['active'] and db.is_predicting(name, publisher)}
+    takeable = startup._networkChooseStreams(listed, mine, None)
+    count = plan.get('streams_a_day')
+    if not (isinstance(count, int) and not isinstance(count, bool) and count > 0):
+        count = len(listed)
+    return {
+        'need': min(count, len(listed)),
+        'predicting': len(predicted),
+        'spare': len([name for name in takeable if name not in predicted]),
+    }
+
+
 def get_or_create_session_wallet():
     """Get or create WalletManager for current session.
 
@@ -2611,17 +2643,25 @@ def register_routes(app):
             p['stream_name']
             for p in startup.networkDB.get_active_publications()
         }
+        my_pubkey = getattr(startup, 'nostrPubkey', None)
         streams = []
         for s in startup.networkStreams:
             s_copy = dict(s)
             s_copy['subscribed'] = startup.networkDB.is_subscribed(
                 s['stream_name'], s['nostr_pubkey'])
-            s_copy['is_mine'] = s['stream_name'] in my_pub_names
+            s_copy['is_mine'] = (s['nostr_pubkey'] == my_pubkey
+                                 and s['stream_name'] in my_pub_names)
             s_copy['central'] = _is_central_stream(startup, s['nostr_pubkey'])
+            s_copy['predicting'] = (
+                s_copy['central'] and s_copy['subscribed']
+                and startup.networkDB.is_predicting(
+                    s['stream_name'], s['nostr_pubkey']))
             streams.append(s_copy)
         return jsonify({
             'connected': connected,
+            'discovering': bool(getattr(startup, '_networkDiscovering', False)),
             'streams': streams,
+            'satori_network': _satori_network_summary(startup),
         })
 
     @app.route('/api/network/streams/relay', methods=['GET'])
@@ -2928,7 +2968,10 @@ def register_routes(app):
             sub['predicting'] = startup.networkDB.is_predicting(
                 sub['stream_name'], sub['provider_pubkey'])
             sub['central'] = _is_central_stream(startup, sub['provider_pubkey'])
-        return jsonify({'subscriptions': subs})
+        return jsonify({
+            'subscriptions': subs,
+            'satori_network': _satori_network_summary(startup),
+        })
 
     @app.route('/api/network/observations', methods=['GET'])
     @login_required

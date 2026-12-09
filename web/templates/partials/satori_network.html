@@ -1,0 +1,273 @@
+{# The Satori Network's own streams, the ones a neuron earns rewards by
+   predicting: the mark a stream carries, the meter of how many are predicted,
+   and the question asked before leaving one. Used by the Pub/Sub page and the
+   Marketplace. The numbers come from `satori_network` in /api/network/subscriptions
+   and /api/network/streams: {need, predicting, spare}, or null when central
+   gave this neuron no stream list (nothing is then shown). #}
+<style>
+    /* The mark on a stream the Satori Network publishes. */
+    .sn-mark {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.22rem;
+        flex-shrink: 0;
+        padding: 0.12rem 0.5rem 0.12rem 0.3rem;
+        border-radius: 999px;
+        border: 1px solid rgba(90, 90, 255, 0.38);
+        background: rgba(90, 90, 255, 0.12);
+        color: var(--text-primary);
+        font-size: 0.7rem;
+        font-weight: 600;
+        line-height: 1.5;
+        letter-spacing: 0;
+        text-transform: none;
+        white-space: nowrap;
+        vertical-align: middle;
+        cursor: help;
+    }
+    .sn-mark .material-icons { font-size: 13px; color: var(--accent-primary); }
+
+    /* The meter: one segment for each stream central counts a day. */
+    .sn-meter { display: inline-flex; gap: 3px; vertical-align: middle; }
+    .sn-meter i {
+        width: 14px;
+        height: 8px;
+        border-radius: 2px;
+        background: var(--accent-primary);
+    }
+    .sn-meter i.is-off {
+        background: transparent;
+        box-shadow: inset 0 0 0 1px rgba(217, 153, 38, 0.75);
+    }
+    .sn-meter i.is-going {
+        background: #d99926;
+        animation: sn-going 1.1s ease-in-out infinite alternate;
+    }
+    @keyframes sn-going { to { opacity: 0.25; } }
+    @media (prefers-reduced-motion: reduce) {
+        .sn-meter i.is-going { animation: none; opacity: 0.5; }
+    }
+
+    /* The line above a page's streams. */
+    .sn-strip {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 0.6rem 1.5rem;
+        padding: 0.85rem 1.15rem;
+        border-left: 2px solid var(--accent-primary);
+        background: rgba(90, 90, 255, 0.05);
+    }
+    .sn-strip.is-short {
+        border-left-color: #d99926;
+        background: rgba(217, 153, 38, 0.06);
+    }
+    .sn-strip-text { min-width: 0; flex: 1 1 22rem; }
+    .sn-strip-title {
+        display: flex;
+        align-items: center;
+        gap: 0.35rem;
+        font-size: 0.86rem;
+        font-weight: 600;
+        color: var(--text-primary);
+    }
+    .sn-strip-title .material-icons { font-size: 16px; color: var(--accent-primary); }
+    .sn-strip-note {
+        margin: 0.15rem 0 0;
+        max-width: 68ch;
+        font-size: 0.78rem;
+        line-height: 1.45;
+        color: var(--text-secondary);
+    }
+    .sn-strip-count {
+        display: flex;
+        align-items: center;
+        gap: 0.65rem;
+        font-size: 0.8rem;
+        color: var(--text-secondary);
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+    }
+    .sn-strip-count strong { color: var(--text-primary); font-weight: 700; }
+    .sn-strip.is-short .sn-strip-count strong { color: #d99926; }
+
+    /* The question asked before leaving a stream that earns. */
+    .sn-dialog {
+        width: min(27rem, calc(100vw - 2rem));
+        padding: 0;
+        border: 1px solid var(--border-color);
+        border-radius: 14px;
+        background: var(--bg-card);
+        color: var(--text-primary);
+        box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    }
+    .sn-dialog::backdrop { background: rgba(0, 0, 0, 0.6); backdrop-filter: blur(2px); }
+    .sn-dialog[open] { animation: sn-open 0.16s ease-out; }
+    @keyframes sn-open { from { opacity: 0; transform: translateY(6px); } }
+    @media (prefers-reduced-motion: reduce) { .sn-dialog[open] { animation: none; } }
+    .sn-dialog-body { padding: 1.25rem 1.3rem 1.1rem; }
+    .sn-dialog-title {
+        margin: 0 0 0.5rem;
+        font-size: 1.08rem;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+        overflow-wrap: anywhere;
+    }
+    .sn-dialog-text {
+        margin: 0;
+        font-size: 0.84rem;
+        line-height: 1.5;
+        color: var(--text-secondary);
+    }
+    .sn-dialog-text b { color: var(--text-primary); font-weight: 600; }
+    .sn-dialog-after {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 0.5rem 1rem;
+        margin: 0.95rem 0;
+        padding: 0.75rem 0.85rem;
+        border: 1px solid rgba(217, 153, 38, 0.28);
+        border-radius: 9px;
+        background: rgba(217, 153, 38, 0.06);
+        font-size: 0.8rem;
+        color: var(--text-primary);
+        font-variant-numeric: tabular-nums;
+    }
+    .sn-dialog-foot {
+        display: flex;
+        justify-content: flex-end;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+        padding: 0.85rem 1.3rem;
+        border-top: 1px solid var(--border-color);
+    }
+    .sn-btn {
+        padding: 0.5rem 0.95rem;
+        border-radius: 9px;
+        border: 1px solid var(--border-color);
+        background: transparent;
+        color: var(--text-secondary);
+        font-size: 0.82rem;
+        font-weight: 600;
+        cursor: pointer;
+        transition: color 0.12s, border-color 0.12s, filter 0.12s;
+    }
+    .sn-btn:hover { color: #d99926; border-color: rgba(217, 153, 38, 0.6); }
+    .sn-btn.is-keep {
+        background: var(--accent-gradient);
+        border-color: transparent;
+        color: var(--accent-on);
+    }
+    .sn-btn.is-keep:hover { filter: brightness(1.1); color: var(--accent-on); border-color: transparent; }
+    .sn-btn:focus-visible, .sn-mark:focus-visible {
+        outline: 2px solid var(--accent-primary);
+        outline-offset: 2px;
+    }
+</style>
+
+<dialog class="sn-dialog" id="snDialog" aria-labelledby="snDialogTitle">
+    <form method="dialog">
+        <div class="sn-dialog-body">
+            <h2 class="sn-dialog-title" id="snDialogTitle"></h2>
+            <p class="sn-dialog-text" id="snDialogWhy"></p>
+            <div class="sn-dialog-after">
+                <span id="snDialogAfter"></span>
+                <span id="snDialogMeter"></span>
+            </div>
+            <p class="sn-dialog-text" id="snDialogNext"></p>
+        </div>
+        <div class="sn-dialog-foot">
+            <button class="sn-btn" value="leave" id="snDialogLeave"></button>
+            <button class="sn-btn is-keep" value="keep" id="snDialogKeep" autofocus></button>
+        </div>
+    </form>
+</dialog>
+
+<script>
+    const SatoriNetwork = (() => {
+        const WHY = 'Published by the Satori Network and signed with its key. '
+            + 'Your neuron earns rewards by predicting these streams.';
+        const mark = '<span class="sn-mark" title="' + WHY + '">'
+            + '<i class="material-icons" aria-hidden="true">verified</i>Satori Network</span>';
+
+        // `lit` segments of `need`; `going`: the last lit one is about to go.
+        function meter(lit, need, going) {
+            lit = Math.max(0, Math.min(lit, need));
+            let html = '';
+            for (let i = 0; i < need; i++) {
+                html += '<i' + (i < lit ? (going && i === lit - 1 ? ' class="is-going"' : '')
+                                        : ' class="is-off"') + '></i>';
+            }
+            return '<span class="sn-meter" role="img" aria-label="' + lit + ' of ' + need + '">' + html + '</span>';
+        }
+
+        // The line above a page's streams. `summary` is `satori_network`.
+        function renderStrip(el, summary) {
+            if (!el) return;
+            if (!summary) { el.hidden = true; return; }
+            const lit = Math.min(summary.predicting, summary.need);
+            const short = lit < summary.need;
+            let note = 'Your neuron earns rewards by predicting these. Each of the '
+                + summary.need + ' is an equal share of its daily reward.';
+            if (short) {
+                const missing = summary.need - lit;
+                note = summary.spare > 0
+                    ? 'Your neuron is ' + missing + ' short and takes up more within the hour. '
+                      + 'Until then its daily reward is smaller.'
+                    : 'Your neuron is ' + missing + ' short and no other Satori Network stream is left to take up. '
+                      + 'Predict the ones you stopped to earn the full reward.';
+            }
+            el.hidden = false;
+            el.className = 'sn-strip' + (short ? ' is-short' : '');
+            el.innerHTML =
+                '<div class="sn-strip-text">'
+                + '<div class="sn-strip-title"><i class="material-icons" aria-hidden="true">verified</i>'
+                + 'Satori Network streams</div>'
+                + '<p class="sn-strip-note">' + note + '</p></div>'
+                + '<div class="sn-strip-count">' + meter(lit, summary.need)
+                + '<span>Predicting <strong>' + lit + ' of ' + summary.need + '</strong></span></div>';
+        }
+
+        // Whether leaving one predicted stream drops the neuron below what central counts.
+        function wouldFallShort(summary) {
+            return !!summary && summary.predicting - 1 < summary.need;
+        }
+
+        // Ask before leaving a Satori Network stream. `action`: 'unsubscribe'
+        // or 'stop' (predicting). Resolves true when the user goes on.
+        function confirmLeave(name, action, summary) {
+            const dialog = document.getElementById('snDialog');
+            const after = Math.max(0, Math.min(summary.predicting, summary.need) - 1);
+            const stop = action === 'stop';
+            document.getElementById('snDialogTitle').textContent =
+                (stop ? 'Stop predicting ' : 'Unsubscribe from ') + name + '?';
+            const why = document.getElementById('snDialogWhy');
+            why.textContent = ' is a Satori Network stream. Your neuron earns rewards by predicting '
+                + summary.need + ' of them, each an equal share of its daily reward.';
+            const strong = document.createElement('b');
+            strong.textContent = name;
+            why.prepend(strong);
+            document.getElementById('snDialogAfter').textContent =
+                'After this: predicting ' + after + ' of ' + summary.need;
+            document.getElementById('snDialogMeter').innerHTML =
+                meter(Math.min(summary.predicting, summary.need), summary.need, true);
+            document.getElementById('snDialogNext').textContent = summary.spare > 0
+                ? 'Your neuron takes up another Satori Network stream within the hour. '
+                  + 'Today\'s reward can still come out smaller.'
+                : 'No other Satori Network stream is left to take its place, so the reward stays smaller '
+                  + 'until you predict this one again.';
+            document.getElementById('snDialogLeave').textContent = stop ? 'Stop predicting' : 'Unsubscribe';
+            document.getElementById('snDialogKeep').textContent = stop ? 'Keep predicting' : 'Keep subscription';
+            return new Promise(resolve => {
+                dialog.returnValue = 'keep';
+                dialog.addEventListener('close', () => resolve(dialog.returnValue === 'leave'), {once: true});
+                dialog.showModal();
+            });
+        }
+
+        return {mark, meter, renderStrip, wouldFallShort, confirmLeave};
+    })();
+</script>

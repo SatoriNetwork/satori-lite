@@ -344,13 +344,28 @@ class TestCheckFreshness:
         assert active is False
         assert last_obs is None
 
-    def test_saves_observation_during_check(self, harness):
+    def test_saves_observation_of_a_followed_stream(self, harness):
+        harness.networkDB.subscribe({
+            'stream_name': 'btc-price', 'nostr_pubkey': 'pub123'},
+            'wss://r1')
         obs = make_observation(event_id='evt_disc')
 
         check_freshness(harness, make_metadata(), obs)
 
         rows = harness.networkDB.get_observations('btc-price', 'pub123')
         assert len(rows) == 1
+
+    def test_does_not_save_a_stream_not_followed(self, harness):
+        """Discovery passes every stream of a relay: only followed ones
+        are kept."""
+        now = int(time.time())
+        obs = make_observation(event_id='evt_other', timestamp=now - 100)
+
+        last_obs, active = check_freshness(
+            harness, make_metadata(cadence_seconds=3600), obs)
+
+        assert (last_obs, active) == (now - 100, True)
+        assert harness.networkDB.get_observations('btc-price', 'pub123') == []
 
     def test_no_cadence_always_active(self, harness):
         now = int(time.time())
@@ -379,6 +394,30 @@ class TestCheckFreshness:
         assert active is True
         assert last_obs == now - 100
         assert harness.networkDB.get_observations('btc-price', 'pub123') == []
+
+
+# ── TestIsPrediction ─────────────────────────────────────────────────
+
+class TestIsPrediction:
+    """Which listed streams discovery leaves out."""
+
+    def test_a_data_stream_is_kept(self):
+        assert not StartupDag._networkIsPrediction(make_metadata())
+
+    def test_a_pred_name_is_left_out(self):
+        assert StartupDag._networkIsPrediction(
+            make_metadata(stream_name='btc-price_pred'))
+
+    def test_a_stream_naming_its_source_is_left_out(self):
+        meta = make_metadata(stream_name='my-forecast')
+        meta.metadata = {'source_stream_name': 'btc-price'}
+        assert StartupDag._networkIsPrediction(meta)
+
+    def test_an_announcement_of_odd_types_does_not_raise(self):
+        meta = make_metadata()
+        meta.metadata = 'not a dict'
+        meta.stream_name = 7
+        assert not StartupDag._networkIsPrediction(meta)
 
 
 # ── TestFetchDataSources ─────────────────────────────────────────────

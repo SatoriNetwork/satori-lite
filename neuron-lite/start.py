@@ -170,6 +170,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self._dataSourceTasks: dict = {}  # stream_name -> (asyncio.Task, cadence)
         self._networkFirstRun: bool = True
         self.networkStreams: list = []  # All discovered streams across relays
+        self._networkDiscovering: bool = False  # a discovery run is under way
         self.networkDB = self._initNetworkDB()
         self.latestObservationTime: float = 0
         self.configRewardAddress: str = None
@@ -1290,7 +1291,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
 
     async def _networkCheckFreshnessBatch(self, client, streams) -> dict:
         """Whether each of a relay's streams is publishing, by its latest
-        observation there, which is saved when this neuron can read it.
+        observation there, which is saved when this neuron follows the stream
+        and can read it (discovery passes every stream of the relay).
 
         One relay round trip per 200 providers. Returns {(nostr_pubkey,
         stream_name): (last_obs_time, is_active)}.
@@ -1312,7 +1314,10 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             if obs and obs.observation:
                 ts = obs.observation.timestamp
                 try:
-                    await self._networkProcessObservation(obs)
+                    if await asyncio.to_thread(
+                            self.networkDB.is_subscribed,
+                            obs.stream_name, obs.nostr_pubkey):
+                        await self._networkProcessObservation(obs)
                 except Exception:
                     pass
             else:
@@ -4506,6 +4511,18 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 f'Network: publish failed for {stream_name}: {e}')
             return False
 
+    @staticmethod
+    def _networkIsPrediction(stream) -> bool:
+        """Whether a listed stream is a neuron's forecast of another stream.
+        Discovery leaves these out: they are most of a relay's catalog, and
+        nobody looks for them one by one."""
+        # An announcement is anyone's JSON: neither field is sure to be
+        # of the type the neuron writes.
+        meta = stream.metadata
+        return (str(stream.stream_name).endswith('_pred')
+                or (isinstance(meta, dict)
+                    and bool(meta.get('source_stream_name'))))
+
     async def _networkDiscover(self, ConfigClass):
         """On-demand discovery: connect to all relays, find all streams.
 
@@ -4539,7 +4556,9 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             if not client:
                 continue
             try:
-                streams = await client.discover_datastreams(limit=None)
+                streams = [
+                    s for s in await client.discover_datastreams(limit=None)
+                    if not self._networkIsPrediction(s)]
                 fresh = await self._networkCheckFreshnessBatch(
                     client, streams)
                 for s in streams:
@@ -4567,7 +4586,9 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             return []
         result = []
         try:
-            streams = await client.discover_datastreams(limit=None)
+            streams = [
+                s for s in await client.discover_datastreams(limit=None)
+                if not self._networkIsPrediction(s)]
             fresh = await self._networkCheckFreshnessBatch(client, streams)
             for s in streams:
                 d = s.to_dict()
@@ -4905,8 +4926,22 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         loop = getattr(self, '_networkLoop', None)
         if loop is None or loop.is_closed():
             return
-        asyncio.run_coroutine_threadsafe(
-            self._networkDiscover(SatoriNostrConfig), loop)
+        # One run at a time: a run lists the relay's whole catalog, and
+        # every load of the streams page asks for one.
+        if self._networkDiscovering:
+            return
+        self._networkDiscovering = True
+
+        async def run():
+            try:
+                await self._networkDiscover(SatoriNostrConfig)
+            finally:
+                self._networkDiscovering = False
+        try:
+            asyncio.run_coroutine_threadsafe(run(), loop)
+        except Exception:
+            self._networkDiscovering = False
+            raise
 
     async def _networkReconcile(self, ConfigClass):
         """Single reconciliation pass.

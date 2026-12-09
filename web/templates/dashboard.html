@@ -1973,6 +1973,7 @@
                     </div>
                 </div>
                 <div class="card-body">
+                    <div id="subsNetworkStrip" hidden></div>
                     <div id="subsEmpty" class="text-center text-muted py-3">
                         No active subscriptions.
                     </div>
@@ -2294,6 +2295,8 @@
 
 </div>
 
+
+{% include 'partials/satori_network.html' %}
 
 <!-- Status Messages -->
 <div class="position-fixed bottom-0 end-0 p-3" style="z-index: 11">
@@ -3377,7 +3380,18 @@
         loadNetworkSubscriptions();
     }
 
+    // Leaving a Satori Network stream that is being predicted can lower the
+    // reward: ask first when it drops the neuron below what central counts.
+    async function leavingNetworkStream(sub, action) {
+        if (!sub || !sub.central || !sub.active || !sub.predicting) return true;
+        if (!SatoriNetwork.wouldFallShort(subsNetwork)) return true;
+        return SatoriNetwork.confirmLeave(sub.name || sub.stream_name, action, subsNetwork);
+    }
+
     async function networkUnsubscribe(streamName, pubkey, btn) {
+        const sub = subsAllItems.find(
+            s => s.stream_name === streamName && s.provider_pubkey === pubkey);
+        if (!await leavingNetworkStream(sub, 'unsubscribe')) return;
         if (btn) btnLoading(btn);
         await fetch('/api/network/unsubscribe', {
             method: 'POST',
@@ -3399,6 +3413,9 @@
     }
 
     async function networkStopPredict(streamName, btn) {
+        const sub = subsAllItems.find(
+            s => s.stream_name === streamName && s.central && s.active);
+        if (!await leavingNetworkStream(sub, 'stop')) return;
         if (btn) btnLoading(btn);
         await fetch('/api/network/stop-predict', {
             method: 'POST',
@@ -3665,6 +3682,7 @@
     }
 
     let showInactiveSubs = false;
+    let subsNetwork = null;  // satori_network of /api/network/subscriptions
 
     function toggleInactiveSubs() {
         showInactiveSubs = !showInactiveSubs;
@@ -3715,7 +3733,7 @@
             };
             row.innerHTML =
                 '<td><strong>' + (s.name || s.stream_name) + '</strong>' +
-                (s.central ? ' <span class="badge bg-info text-dark" title="Signed with the Satori Network\'s own key">Satori Network</span>' : '') +
+                (s.central ? ' ' + SatoriNetwork.mark : '') +
                 '</td>' +
                 '<td><small class="text-muted">' + (s.relay_url || '-') + '</small></td>' +
                 '<td>' + formatCadence(s.cadence_seconds) + '</td>' +
@@ -3740,6 +3758,9 @@
             const heroCount = document.getElementById('p2pSubsCount');
             const subsLen = (data.subscriptions || []).length;
             if (heroCount) heroCount.textContent = subsLen;
+            subsNetwork = data.satori_network || null;
+            SatoriNetwork.renderStrip(
+                document.getElementById('subsNetworkStrip'), subsNetwork);
 
             if (!data.subscriptions || data.subscriptions.length === 0) {
                 empty.style.display = 'block';
@@ -3748,7 +3769,9 @@
             }
             empty.style.display = 'none';
             table.style.display = 'block';
-            subsAllItems = data.subscriptions;
+            // The Satori Network's streams first (the sort keeps the rest in order).
+            const first = s => (s.central && s.active ? 0 : 1);
+            subsAllItems = data.subscriptions.slice().sort((a, b) => first(a) - first(b));
             renderSubsPage(subsCurrentPage);
         } catch (err) { /* ignore */ }
     }
