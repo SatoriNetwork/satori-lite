@@ -7,6 +7,8 @@ methods against a fake self (no full StartupDag construction).
 import types
 import threading
 
+import pytest
+
 import pandas as pd
 
 from satorilib.satori_nostr.models import DatastreamObservation
@@ -379,3 +381,32 @@ def test_central_is_polled_as_before_otherwise(monkeypatch):
     assert asked == 1
     assert sleeps[1] == 11 * 3600
     assert fake.latestObservationTime == 123.0
+
+
+def _run_checkin(monkeypatch, latest):
+    """checkinCheck through one of its 6 hour looks: whether it restarted, and whether central was asked."""
+    sleeps, restarts, asked = [], [], []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 2:
+            raise SystemExit
+
+    monkeypatch.setattr(start.time, 'sleep', sleep)
+    fake = types.SimpleNamespace(
+        latestObservationTime=latest,
+        server=types.SimpleNamespace(checkinCheck=lambda: asked.append(1) or True),   # central is down
+        triggerRestart=lambda: restarts.append(1))
+    with pytest.raises(SystemExit):
+        StartupDag.checkinCheck(fake)
+    return restarts, asked
+
+
+def test_central_being_down_does_not_restart_the_neuron(monkeypatch):
+    restarts, asked = _run_checkin(monkeypatch, latest=start.time.time())
+    assert restarts == [] and asked == []
+
+
+def test_a_poll_that_brought_nothing_for_a_day_still_restarts_it(monkeypatch):
+    restarts, _ = _run_checkin(monkeypatch, latest=start.time.time() - 25 * 3600)
+    assert restarts == [1]

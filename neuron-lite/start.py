@@ -3357,14 +3357,16 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self.pollObservationsThread.start()
 
     def checkinCheck(self):
+        """Every 6 hours: restart a neuron whose poll of central has brought
+        nothing for a day. Central being unreachable is no reason to restart:
+        a restart does not bring central back, and it costs the relay
+        connections, the hosted relay and what waits to be sent, which all
+        work without central."""
         while True:
-            time.sleep(60 * 60 * 6)  # Check every 6 hours
+            time.sleep(60 * 60 * 6)
             current_time = time.time()
             if self.latestObservationTime and (current_time - self.latestObservationTime > 60*60*24):
                 logging.warning("No observations in 24 hours, restarting", print=True)
-                self.triggerRestart()
-            if hasattr(self, 'server') and hasattr(self.server, 'checkinCheck') and self.server.checkinCheck():
-                logging.warning("Server check failed, restarting", print=True)
                 self.triggerRestart()
 
     def networkIsTest(self, network: str = None) -> bool:
