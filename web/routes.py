@@ -23,9 +23,6 @@ from threading import Lock
 from cryptography.fernet import Fernet
 from satorilib.config import get_api_url
 
-MUNDO_URL = os.environ.get('MUNDO_URL', 'https://mundo.satorinet.org')
-
-
 
 def _base_token_info() -> dict:
     """The Satori ERC-20 on Base + network params for MetaMask
@@ -58,29 +55,6 @@ def _base_claimer():
         token_address=cfg.get('token'))
 
 
-def _mundoRequestSimplePartial(network: str, inputCount: int, outputCount: int) -> dict:
-    """Call Mundo's request endpoint to get fee data for a partial transaction."""
-    resp = requests.get(
-        f'{MUNDO_URL}/simple_partial/request/{network}',
-        params={'inputCount': inputCount, 'outputCount': outputCount},
-        timeout=15)
-    resp.raise_for_status()
-    return resp.json()
-
-
-def _mundoBroadcastSimplePartial(
-    tx, reportedFeeSats: int, feeSatsReserved: int, network: str,
-) -> str:
-    """Call Mundo's broadcast endpoint with signOnly=true, returns signed tx hex."""
-    txData = tx if isinstance(tx, str) else tx.hex()
-    resp = requests.post(
-        f'{MUNDO_URL}/simple_partial/broadcast/{network}/{feeSatsReserved}/{reportedFeeSats}/0',
-        params={'signOnly': 'true'},
-        data=txData,
-        headers={'Content-Type': 'text/plain'},
-        timeout=30)
-    resp.raise_for_status()
-    return resp.text
 from flask import (
     render_template,
     redirect,
@@ -2688,13 +2662,7 @@ def register_routes(app):
     @app.route('/api/network/subscribe', methods=['POST'])
     @login_required
     def api_network_subscribe():
-        """Subscribe to a datastream.
-
-        When a `bounty_host_pubkey` field is present, this is also a
-        "join bounty" action — we persist the join, register the
-        corresponding prediction publication, and the engine starts DM'ing
-        predictions to that host on each observation.
-        """
+        """Subscribe to a datastream."""
         from satorineuron.network_db import getMaxTotalStreams
         startup = get_startup()
         if not startup:
@@ -2738,30 +2706,6 @@ def register_routes(app):
         startup.networkDB.subscribe(data, relay_url)
         startup.refreshFollowedSync()
 
-        bounty_host_pubkey = data.get('bounty_host_pubkey')
-        if bounty_host_pubkey:
-            stream_name = data['stream_name']
-            provider_pubkey = data['nostr_pubkey']
-            # Persist the (stream, host) join so the engine knows where to
-            # DM predictions when it predicts this stream.
-            startup.networkDB.join_bounty(
-                stream_name=stream_name,
-                stream_provider_pubkey=provider_pubkey,
-                host_pubkey=bounty_host_pubkey)
-            # Mirror the /api/network/predict behaviour: register a _pred
-            # publication so the prediction engine fires on new observations.
-            pred_name = stream_name + '_pred'
-            subs = startup.networkDB.get_active()
-            sub = next((s for s in subs
-                         if s['stream_name'] == stream_name
-                         and s['provider_pubkey'] == provider_pubkey), None)
-            startup.networkDB.add_publication(
-                stream_name=pred_name,
-                name=(f"Predictions for {sub.get('name') or stream_name}"
-                      if sub else f"Predictions for {stream_name}"),
-                cadence_seconds=sub.get('cadence_seconds') if sub else None,
-                source_stream_name=stream_name,
-                source_provider_pubkey=provider_pubkey)
         return jsonify({'success': True})
 
     @app.route('/api/network/unsubscribe', methods=['POST'])
@@ -2844,94 +2788,6 @@ def register_routes(app):
         startup.networkDB.remove_publication(pred_name)
         startup.tombstonePublicationSync(pred_name)
         return jsonify({'success': True})
-
-    @app.route('/api/bounty/submit-prediction', methods=['POST'])
-    @login_required
-    def api_bounty_submit_prediction():
-        """Submit a prediction to a bounty host via Nostr DM (predictor side).
-
-        Required fields: stream_name, stream_provider_pubkey, host_pubkey,
-        seq_num, predicted_value.
-        """
-        startup = get_startup()
-        if not startup:
-            return jsonify({'error': 'Startup not initialized'}), 503
-        data = request.get_json() or {}
-        required = ['stream_name', 'stream_provider_pubkey', 'host_pubkey',
-                     'seq_num', 'predicted_value']
-        missing = [f for f in required if f not in data]
-        if missing:
-            return jsonify({'error': f'Missing: {", ".join(missing)}'}), 400
-        import math
-        try:
-            predicted_value = float(data['predicted_value'])
-        except (ValueError, TypeError):
-            return jsonify({'error': 'predicted_value must be numeric'}), 400
-        if not math.isfinite(predicted_value):
-            return jsonify({'error': 'predicted_value must be finite'}), 400
-        startup.submitPredictionSync(
-            stream_name=data['stream_name'],
-            stream_provider_pubkey=data['stream_provider_pubkey'],
-            host_pubkey=data['host_pubkey'],
-            seq_num=int(data['seq_num']),
-            predicted_value=predicted_value,
-        )
-        return jsonify({'success': True, 'seq_num': data['seq_num']})
-
-    @app.route('/api/bounty/simulate-observation', methods=['POST'])
-    @login_required
-    def api_bounty_simulate_observation():
-        """Simulate receiving an observation and trigger engine + DM prediction.
-
-        For testing: injects an observation into the DB and runs the engine
-        path (predict → DM to bounty host) without relying on relay
-        delivery. Required: stream_name, provider_pubkey, seq_num, value.
-        """
-        import asyncio as _asyncio
-        startup = get_startup()
-        if not startup:
-            return jsonify({'error': 'Startup not initialized'}), 503
-        data = request.get_json() or {}
-        required = ['stream_name', 'provider_pubkey', 'seq_num', 'value']
-        missing = [f for f in required if f not in data]
-        if missing:
-            return jsonify({'error': f'Missing: {", ".join(missing)}'}), 400
-        stream_name = data['stream_name']
-        provider_pubkey = data['provider_pubkey']
-        seq_num = int(data['seq_num'])
-        value = data['value']
-        import time as _time
-        ts = int(_time.time())
-        # Save observation to DB
-        is_new = startup.networkDB.save_observation(
-            stream_name, provider_pubkey, str(value), None, seq_num, ts)
-        if not is_new:
-            return jsonify({'error': 'Observation already exists', 'seq_num': seq_num}), 409
-        # Check if predicting and run engine + DM submission
-        predicting = startup.networkDB.is_predicting(stream_name, provider_pubkey)
-        if not predicting:
-            return jsonify({'success': True, 'seq_num': seq_num,
-                            'predicted': False, 'reason': 'not predicting this stream'})
-        # Create a mock observation object for the engine
-        from satorilib.satori_nostr.models import DatastreamObservation
-        obs = DatastreamObservation(
-            stream_name=stream_name,
-            timestamp=ts,
-            value=value,
-            seq_num=seq_num,
-        )
-        # Run engine on the network loop
-        loop = getattr(startup, '_networkLoop', None)
-        if loop and not loop.is_closed():
-            future = _asyncio.run_coroutine_threadsafe(
-                startup._networkRunEngine(stream_name, provider_pubkey, obs),
-                loop)
-            try:
-                future.result(timeout=10)
-            except Exception as e:
-                return jsonify({'success': True, 'seq_num': seq_num,
-                                'predicted': True, 'engine_error': str(e)})
-        return jsonify({'success': True, 'seq_num': seq_num, 'predicted': True})
 
     @app.route('/api/network/publication/remove', methods=['POST'])
     @login_required
@@ -3380,35 +3236,12 @@ def register_routes(app):
             logger.error(f"Wallet download error: {e}")
             return jsonify({'error': str(e)}), 500
 
-    # ── Channel routes ────────────────────────────────────────────────────────
-
-    @app.route('/channels')
+    @app.route('/access')
     @login_required
-    def channels_page():
-        """Payment channels management page."""
+    def access_page():
+        """Who may read this neuron's private streams, and asking others."""
         from satorineuron import VERSION
-        return render_template('channels.html', version=VERSION)
-
-    @app.route('/bounties')
-    @login_required
-    def bounties_page():
-        """Prediction bounties page."""
-        from satorineuron import VERSION
-        return render_template('bounties.html', version=VERSION)
-
-    @app.route('/api/channels')
-    @login_required
-    def api_channels_list():
-        """Return all channels as JSON."""
-        startup = get_startup()
-        if not startup or not hasattr(startup, 'networkDB'):
-            return jsonify({'error': 'Not ready'}), 503
-        try:
-            sending = startup.networkDB.get_channels_as_sender()
-            receiving = startup.networkDB.get_channels_as_receiver()
-            return jsonify({'sending': sending, 'receiving': receiving})
-        except Exception as e:
-            return jsonify({'error': str(e)}), 500
+        return render_template('access.html', version=VERSION)
 
     @app.route('/api/market')
     @login_required
@@ -3422,301 +3255,6 @@ def register_routes(app):
             return jsonify(startup.marketStatusSync())
         except Exception as e:
             return jsonify({'selling': [], 'bought': [], 'error': str(e)})
-
-    @app.route('/api/channels/open', methods=['POST'])
-    @login_required
-    def api_channel_open():
-        """Open a new payment channel."""
-        startup = get_startup()
-        if not startup:
-            return jsonify({'error': 'Not ready'}), 503
-        data = request.get_json() or {}
-        receiver_pubkey = data.get('receiver_pubkey', '').strip()
-        receiver_nostr_pubkey = data.get('receiver_nostr_pubkey', '') or ''
-        try:
-            amount_sats = int(data.get('amount_sats', 0))
-            minutes = int(data['minutes']) if data.get('minutes') else None
-            blocks = int(data['blocks']) if data.get('blocks') else None
-        except (ValueError, TypeError) as e:
-            return jsonify({'error': f'Invalid parameter: {e}'}), 400
-        if not receiver_pubkey:
-            return jsonify({'error': 'receiver_pubkey required'}), 400
-        if amount_sats <= 0:
-            return jsonify({'error': 'amount_sats must be > 0'}), 400
-        if not minutes and not blocks:
-            return jsonify({'error': 'Provide minutes or blocks timeout'}), 400
-        loop = getattr(startup, '_networkLoop', None)
-        if loop is None or loop.is_closed():
-            return jsonify({'error': 'Network loop not running'}), 503
-        try:
-            future = asyncio.run_coroutine_threadsafe(
-                startup.openChannel(
-                    receiver_pubkey=receiver_pubkey,
-                    receiver_nostr_pubkey=receiver_nostr_pubkey,
-                    amount_sats=amount_sats,
-                    minutes=minutes,
-                    blocks=blocks),
-                loop)
-            p2sh_address = future.result(timeout=60)
-            return jsonify({'p2sh_address': p2sh_address})
-        except Exception as e:
-            msg = str(e)
-            if 'not enough satori' in msg.lower():
-                return jsonify({'error': 'Insufficient SATORIEVR balance. Add SATORIEVR to your alias before opening a channel.'}), 400
-            if 'bad params' in msg.lower():
-                return jsonify({'error': 'Invalid channel parameters. Check the amount and timeout values.'}), 400
-            if 'invalid' in msg.lower() or 'pubkey' in msg.lower():
-                return jsonify({'error': 'Invalid receiver public key.'}), 400
-            return jsonify({'error': msg}), 500
-
-    @app.route('/api/channels/pay', methods=['POST'])
-    @login_required
-    def api_channel_pay():
-        """Send a payment commitment over an existing channel."""
-        startup = get_startup()
-        if not startup:
-            return jsonify({'error': 'Not ready'}), 503
-        data = request.get_json() or {}
-        p2sh_address = data.get('p2sh_address', '').strip()
-        try:
-            pay_amount_sats = int(data.get('pay_amount_sats', 0))
-        except (ValueError, TypeError) as e:
-            return jsonify({'error': f'Invalid amount: {e}'}), 400
-        if not p2sh_address:
-            return jsonify({'error': 'p2sh_address required'}), 400
-        if pay_amount_sats <= 0:
-            return jsonify({'error': 'pay_amount_sats must be > 0'}), 400
-        loop = getattr(startup, '_networkLoop', None)
-        if loop is None or loop.is_closed():
-            return jsonify({'error': 'Network loop not running'}), 503
-        try:
-            future = asyncio.run_coroutine_threadsafe(
-                startup.sendChannelPayment(
-                    p2sh_address=p2sh_address,
-                    pay_amount_sats=pay_amount_sats),
-                loop)
-            future.result(timeout=30)
-            return jsonify({'ok': True})
-        except Exception as e:
-            return jsonify({'error': str(e)}), 500
-
-    @app.route('/api/channels/reclaim', methods=['POST'])
-    @login_required
-    def api_channel_reclaim():
-        """Reclaim funds from an expired channel."""
-        startup = get_startup()
-        if not startup:
-            return jsonify({'error': 'Not ready'}), 503
-        data = request.get_json() or {}
-        p2sh_address = data.get('p2sh_address', '').strip()
-        if not p2sh_address:
-            return jsonify({'error': 'p2sh_address required'}), 400
-        loop = getattr(startup, '_networkLoop', None)
-        if loop is None or loop.is_closed():
-            return jsonify({'error': 'Network loop not running'}), 503
-        try:
-            future = asyncio.run_coroutine_threadsafe(
-                startup.reclaimChannel(p2sh_address=p2sh_address),
-                loop)
-            txid = future.result(timeout=60)
-            if isinstance(txid, dict):
-                txid = txid.get('result') or txid.get('txid') or str(txid)
-            elif isinstance(txid, (list, tuple)):
-                txid = txid[0] if txid else ''
-            return jsonify({'txid': str(txid) if txid else ''})
-        except Exception as e:
-            return jsonify({'error': str(e)})
-
-    @app.route('/api/channels/claim', methods=['POST'])
-    @login_required
-    def api_channel_claim():
-        """Claim accumulated micropayments from a receiver channel."""
-        startup = get_startup()
-        if not startup:
-            return jsonify({'error': 'Not ready'}), 503
-        data = request.get_json() or {}
-        p2sh_address = data.get('p2sh_address', '').strip()
-        if not p2sh_address:
-            return jsonify({'error': 'p2sh_address required'}), 400
-        loop = getattr(startup, '_networkLoop', None)
-        if loop is None or loop.is_closed():
-            return jsonify({'error': 'Network loop not running'}), 503
-        try:
-            future = asyncio.run_coroutine_threadsafe(
-                startup.claimChannel(p2sh_address=p2sh_address),
-                loop)
-            txid = future.result(timeout=60)
-            if isinstance(txid, dict):
-                txid = txid.get('result') or txid.get('txid') or str(txid)
-            elif isinstance(txid, (list, tuple)):
-                txid = txid[0] if txid else ''
-            return jsonify({'txid': str(txid) if txid else ''})
-        except Exception as e:
-            return jsonify({'error': str(e)})
-
-    # ── Bounty routes ────────────────────────────────────────────────────
-
-    @app.route('/api/bounty/scoring-modules', methods=['GET'])
-    @login_required
-    def api_bounty_scoring_modules():
-        """Return list of available scoring module names from the scoring/ dir."""
-        import os as _os
-        from satorineuron.bounty_scoring import SCORING_DIR
-        try:
-            modules = sorted(
-                f[:-3] for f in _os.listdir(SCORING_DIR)
-                if f.endswith('.py') and not f.startswith('_'))
-        except FileNotFoundError:
-            modules = []
-        return jsonify({'modules': modules})
-
-    @app.route('/api/bounty', methods=['POST'])
-    @login_required
-    def api_bounty_create():
-        """Create and announce a prediction bounty."""
-        startup = get_startup()
-        if not startup:
-            return jsonify({'error': 'Not ready'}), 503
-        data = request.get_json() or {}
-        required = ['stream_name', 'stream_provider_pubkey',
-                    'pay_per_obs_sats', 'paid_predictors',
-                    'competing_predictors', 'scoring_metric']
-        for field in required:
-            if field not in data:
-                return jsonify({'error': f'missing {field}'}), 400
-        try:
-            pay = int(data['pay_per_obs_sats'])
-            paid = int(data['paid_predictors'])
-            competing = int(data['competing_predictors'])
-        except (ValueError, TypeError):
-            return jsonify({'error': 'invalid number fields'}), 400
-        if pay <= 0:
-            return jsonify({'error': 'pay_per_obs_sats must be positive'}), 400
-        import json as _json
-        startup.networkDB.add_bounty(
-            stream_name=data['stream_name'],
-            stream_provider_pubkey=data['stream_provider_pubkey'],
-            host_pubkey=startup.nostrPubkey,
-            pay_per_obs_sats=pay,
-            paid_predictors=paid,
-            competing_predictors=competing,
-            scoring_metric=data['scoring_metric'],
-            scoring_params=_json.dumps(data.get('scoring_params', {})),
-            horizon=int(data.get('horizon', 1)),
-            active=1,
-            timestamp=int(time.time()),
-        )
-        startup.announceBountySync(data)
-        return jsonify({'success': True})
-
-    @app.route('/api/bounty/close', methods=['POST'])
-    @login_required
-    def api_bounty_close():
-        """Close an active bounty."""
-        startup = get_startup()
-        if not startup:
-            return jsonify({'error': 'Not ready'}), 503
-        data = request.get_json() or {}
-        stream_name = data.get('stream_name', '').strip()
-        provider_pubkey = data.get('stream_provider_pubkey', '').strip()
-        if not stream_name or not provider_pubkey:
-            return jsonify({'error': 'missing fields'}), 400
-        startup.networkDB.close_bounty(
-            stream_name, provider_pubkey, startup.nostrPubkey)
-        startup.closeBountySync(stream_name, provider_pubkey)
-        return jsonify({'success': True})
-
-    @app.route('/api/bounty/leave', methods=['POST'])
-    @login_required
-    def api_bounty_leave():
-        """Leave a bounty the neuron has joined as a predictor."""
-        startup = get_startup()
-        if not startup:
-            return jsonify({'error': 'Not ready'}), 503
-        data = request.get_json() or {}
-        stream_name = data.get('stream_name', '').strip()
-        provider_pubkey = data.get('stream_provider_pubkey', '').strip()
-        host_pubkey = data.get('host_pubkey', '').strip()
-        if not stream_name or not provider_pubkey or not host_pubkey:
-            return jsonify({'error': 'missing fields'}), 400
-        startup.networkDB.leave_bounty(stream_name, provider_pubkey, host_pubkey)
-        return jsonify({'success': True})
-
-    @app.route('/api/bounties/mine', methods=['GET'])
-    @login_required
-    def api_bounties_mine():
-        """Return bounties hosted by this neuron."""
-        startup = get_startup()
-        if not startup:
-            return jsonify({'error': 'Not ready'}), 503
-        rows = startup.networkDB.get_bounties_hosted_by(startup.nostrPubkey)
-        return jsonify({'bounties': rows})
-
-    @app.route('/api/bounties', methods=['GET'])
-    @login_required
-    def api_bounties_all():
-        """Return all known bounties. Pass ?active=0 to include closed."""
-        startup = get_startup()
-        if not startup:
-            return jsonify({'error': 'Not ready'}), 503
-        active_only = request.args.get('active', '1') == '1'
-        rows = startup.networkDB.get_all_bounties(active_only=active_only)
-        return jsonify({'bounties': rows})
-
-    @app.route('/api/bounties/discover', methods=['GET'])
-    @login_required
-    def api_bounties_discover():
-        """Discover bounties from connected relays."""
-        startup = get_startup()
-        if not startup:
-            return jsonify({'error': 'Not ready'}), 503
-        my_pubkey = startup.nostrPubkey
-        joined = {
-            (r['stream_name'], r['stream_provider_pubkey'], r['host_pubkey'])
-            for r in startup.networkDB.get_all_joined_bounties()
-        }
-        bounties = startup.discoverBountiesSync()
-        for c in bounties:
-            key = (c['stream_name'], c['stream_provider_pubkey'], c['host_pubkey'])
-            c['is_mine'] = c['host_pubkey'] == my_pubkey
-            c['joined'] = key in joined
-        return jsonify({'bounties': bounties, 'my_pubkey': my_pubkey})
-
-    @app.route('/api/bounty/leaderboard', methods=['GET'])
-    @login_required
-    def api_bounty_leaderboard():
-        """Return per-predictor payment totals for a bounty."""
-        stream_name = request.args.get('stream_name')
-        provider_pubkey = request.args.get('provider_pubkey')
-        if not stream_name or not provider_pubkey:
-            return jsonify({'error': 'stream_name and provider_pubkey required'}), 400
-        startup = get_startup()
-        if not startup or not hasattr(startup, 'networkDB'):
-            return jsonify({'error': 'Not ready'}), 503
-        board = startup.networkDB.get_bounty_leaderboard(
-            stream_name, provider_pubkey)
-        return jsonify(board)
-
-    @app.route('/api/bounty/stats', methods=['GET'])
-    @login_required
-    def api_bounty_stats():
-        """Return payment consistency stats for a hosted bounty."""
-        stream_name = request.args.get('stream_name')
-        provider_pubkey = request.args.get('provider_pubkey')
-        host_pubkey = request.args.get('host_pubkey')
-        if not stream_name or not provider_pubkey or not host_pubkey:
-            return jsonify(
-                {'error': 'stream_name, provider_pubkey and host_pubkey required'}), 400
-        startup = get_startup()
-        if not startup or not hasattr(startup, 'networkDB'):
-            return jsonify({'error': 'Not ready'}), 503
-        if host_pubkey == 'self':
-            host_pubkey = startup.nostrPubkey
-        stats = startup.networkDB.get_host_payment_stats(
-            stream_name, provider_pubkey, host_pubkey)
-        if stats is None:
-            return jsonify({'error': 'Bounty not found'}), 404
-        return jsonify(stats)
 
     # ── Access request routes (approval-gated streams) ───────────────────────
 

@@ -1,0 +1,348 @@
+{% extends "base.html" %}
+{% block title %}Access | Satori{% endblock %}
+
+{% block content %}
+{% include "partials/navbar.html" %}
+
+<style>
+/* Buttons (as set-btn in settings) */
+.bnt-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  padding: 0.45rem 0.85rem;
+  border-radius: 9px;
+  border: 1px solid var(--border-color);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
+  white-space: nowrap;
+}
+.bnt-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+  border-color: var(--border-color-focus);
+  background: var(--bg-input);
+}
+.bnt-btn:disabled { cursor: not-allowed; opacity: 0.45; }
+.bnt-btn .material-icons { font-size: 15px; }
+.bnt-btn-primary {
+  background: var(--accent-gradient);
+  border-color: transparent;
+  color: #fff;
+}
+.bnt-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+  background: var(--accent-gradient);
+  transform: translateY(-1px);
+}
+.bnt-btn-ghost { background: transparent; }
+.bnt-btn-danger {
+  color: #ff6b7a;
+  border-color: rgba(220, 53, 69, 0.35);
+  background: rgba(220, 53, 69, 0.06);
+}
+.bnt-btn-danger:hover:not(:disabled) {
+  color: #ff3b50;
+  border-color: rgba(220, 53, 69, 0.55);
+  background: rgba(220, 53, 69, 0.1);
+  transform: translateY(-1px);
+}
+.bnt-btn-success {
+  color: #4ade80;
+  border-color: rgba(34, 197, 94, 0.35);
+  background: rgba(34, 197, 94, 0.06);
+}
+.bnt-btn-success:hover:not(:disabled) {
+  color: #22c55e;
+  border-color: rgba(34, 197, 94, 0.55);
+  background: rgba(34, 197, 94, 0.1);
+  transform: translateY(-1px);
+}
+.bnt-btn-icon { padding: 0.38rem 0.45rem; }
+</style>
+
+<div class="container-fluid py-4" style="max-width: 960px;">
+
+  <div class="mb-3">
+    <h4 class="mb-1">Access to private streams</h4>
+    <p class="text-muted small mb-0">
+      Approve who may read a private stream you publish, or ask a publisher for access to one of theirs.
+    </p>
+  </div>
+
+  <div id="alertArea"></div>
+
+    <!-- Pending requests (producer side) -->
+    <div class="card mb-4">
+      <div class="card-header d-flex align-items-center justify-content-between">
+        <span class="fw-600">Pending Access Requests <span class="badge bg-warning text-dark ms-1" id="pendingCount">0</span></span>
+        <button class="bnt-btn bnt-btn-ghost bnt-btn-icon" onclick="loadPendingRequests()">
+          <i class="material-icons align-middle" style="font-size:15px;">refresh</i>
+        </button>
+      </div>
+      <div class="card-body p-0">
+        <div class="table-responsive">
+          <table class="table table-hover mb-0">
+            <thead>
+              <tr>
+                <th>Stream</th>
+                <th>Requester</th>
+                <th>Message</th>
+                <th>Requested</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="pendingTable">
+              <tr><td colspan="5" class="text-muted text-center py-4">Loading…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Approved subscribers (producer side) -->
+    <div class="card mb-4">
+      <div class="card-header d-flex align-items-center justify-content-between">
+        <span class="fw-600">Approved Subscribers</span>
+        <div class="d-flex gap-2 align-items-center">
+          <select class="form-select form-select-sm" id="approvedStreamSelect" style="width:auto;" onchange="loadApproved()">
+            <option value="">Select stream</option>
+          </select>
+          <button class="bnt-btn bnt-btn-ghost bnt-btn-icon" onclick="loadApproved()">
+            <i class="material-icons align-middle" style="font-size:15px;">refresh</i>
+          </button>
+        </div>
+      </div>
+      <div class="card-body p-0">
+        <div class="table-responsive">
+          <table class="table table-hover mb-0">
+            <thead>
+              <tr>
+                <th>Subscriber</th>
+                <th>Approved</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="approvedTable">
+              <tr><td colspan="3" class="text-muted text-center py-4">Select a stream above.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Request access (subscriber side) -->
+    <div class="card">
+      <div class="card-header">
+        <span class="fw-600">Request Access to a Private Stream</span>
+      </div>
+      <div class="card-body">
+        <div class="row g-2 mb-3">
+          <div class="col">
+            <input type="text" class="form-control form-control-sm" id="ra_stream" placeholder="Stream name">
+          </div>
+          <div class="col">
+            <input type="text" class="form-control form-control-sm font-monospace" id="ra_producer" placeholder="Producer pubkey (hex)">
+          </div>
+        </div>
+        <div class="row g-2 mb-3">
+          <div class="col">
+            <input type="text" class="form-control form-control-sm" id="ra_message" placeholder="Optional message to the producer">
+          </div>
+          <div class="col-auto">
+            <button class="bnt-btn bnt-btn-primary" onclick="requestAccess()">
+              <i class="material-icons align-middle" style="font-size:14px;">lock_open</i>
+              Request Access
+            </button>
+          </div>
+        </div>
+        <div id="ra_alert"></div>
+      </div>
+    </div>
+
+</div>
+
+<script>
+// Text from a relay (a stream name, a requester's message) is anyone's text:
+// it goes into the page as text, never as markup.
+function esc(s) {
+  const d = document.createElement('div');
+  d.textContent = s == null ? '' : String(s);
+  return d.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function showAlert(msg, type='danger') {
+  document.getElementById('alertArea').innerHTML =
+    `<div class="alert alert-${type} alert-dismissible fade show" role="alert">
+      ${esc(msg)}
+      <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+    </div>`;
+}
+
+function shortKey(key) {
+  if (!key || key.length < 12) return key || '-';
+  return key.slice(0, 8) + '…' + key.slice(-4);
+}
+
+function formatTime(ts) {
+  if (!ts) return '-';
+  return new Date(ts * 1000).toLocaleString();
+}
+
+async function post(url, body) {
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body),
+  });
+  return resp.json();
+}
+
+async function loadPendingRequests() {
+  const tbody = document.getElementById('pendingTable');
+  try {
+    const resp = await fetch('/api/access/requests/pending');
+    const data = await resp.json();
+    if (data.error) { showAlert(data.error); return; }
+    const reqs = data.requests || [];
+    document.getElementById('pendingCount').textContent = reqs.length;
+    if (!reqs.length) {
+      tbody.innerHTML = '<tr><td colspan="5" class="text-muted text-center py-4">No pending requests.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = reqs.map(r => `
+      <tr>
+        <td class="fw-500">${esc(r.stream_name)}</td>
+        <td class="font-monospace small">${esc(shortKey(r.requester_pubkey))}</td>
+        <td class="small">${esc(r.message || '-')}</td>
+        <td class="small text-muted">${esc(formatTime(r.requested_at))}</td>
+        <td class="text-end d-flex gap-1 justify-content-end">
+          <button class="bnt-btn bnt-btn-success" data-act="approve"
+            data-stream="${esc(r.stream_name)}" data-key="${esc(r.requester_pubkey)}">Approve</button>
+          <button class="bnt-btn bnt-btn-danger" data-act="reject"
+            data-stream="${esc(r.stream_name)}" data-key="${esc(r.requester_pubkey)}">Reject</button>
+        </td>
+      </tr>
+    `).join('');
+  } catch(e) {
+    showAlert('Failed to load pending requests: ' + e);
+  }
+}
+
+async function answerRequest(act, streamName, requesterPubkey) {
+  try {
+    const data = await post('/api/access/' + act,
+      { stream_name: streamName, requester_pubkey: requesterPubkey });
+    if (data.error) { showAlert(data.error); return; }
+    showAlert(act === 'approve' ? 'Access approved.' : 'Access rejected.', 'success');
+    loadPendingRequests();
+  } catch(e) {
+    showAlert('Failed to ' + act + ': ' + e);
+  }
+}
+
+async function loadApprovedStreamList() {
+  // The streams this neuron publishes
+  const sel = document.getElementById('approvedStreamSelect');
+  try {
+    const resp = await fetch('/api/network/publications');
+    const data = await resp.json();
+    const pubs = data.publications || [];
+    sel.innerHTML = '<option value="">Select stream</option>';
+    pubs.forEach(p => {
+      const opt = document.createElement('option');
+      opt.value = p.stream_name;
+      opt.textContent = p.stream_name;
+      sel.appendChild(opt);
+    });
+  } catch(e) {
+    sel.innerHTML = '<option value="">Failed to load</option>';
+  }
+}
+
+async function loadApproved() {
+  const streamName = document.getElementById('approvedStreamSelect').value;
+  const tbody = document.getElementById('approvedTable');
+  if (!streamName) {
+    tbody.innerHTML = '<tr><td colspan="3" class="text-muted text-center py-4">Select a stream above.</td></tr>';
+    return;
+  }
+  try {
+    const resp = await fetch(`/api/access/approved?stream_name=${encodeURIComponent(streamName)}`);
+    const data = await resp.json();
+    if (data.error) { showAlert(data.error); return; }
+    const subs = data.subscribers || [];
+    if (!subs.length) {
+      tbody.innerHTML = '<tr><td colspan="3" class="text-muted text-center py-4">No approved subscribers.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = subs.map(s => `
+      <tr>
+        <td class="font-monospace small">${esc(shortKey(s.subscriber_pubkey))}</td>
+        <td class="small text-muted">${esc(formatTime(s.approved_at))}</td>
+        <td class="text-end">
+          <button class="bnt-btn bnt-btn-danger" data-act="revoke"
+            data-stream="${esc(streamName)}" data-key="${esc(s.subscriber_pubkey)}">Revoke</button>
+        </td>
+      </tr>
+    `).join('');
+  } catch(e) {
+    showAlert('Failed to load approved subscribers: ' + e);
+  }
+}
+
+async function revokeSubscriber(streamName, subscriberPubkey) {
+  if (!confirm(`Revoke access for ${shortKey(subscriberPubkey)}?`)) return;
+  try {
+    const data = await post('/api/access/revoke',
+      { stream_name: streamName, subscriber_pubkey: subscriberPubkey });
+    if (data.error) { showAlert(data.error); return; }
+    showAlert('Access revoked.', 'success');
+    loadApproved();
+  } catch(e) {
+    showAlert('Failed to revoke: ' + e);
+  }
+}
+
+// One listener for the buttons in both tables: what they act on rides in
+// data attributes, not in an inline handler built from relay text.
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-act]');
+  if (!b) return;
+  if (b.dataset.act === 'revoke') revokeSubscriber(b.dataset.stream, b.dataset.key);
+  else answerRequest(b.dataset.act, b.dataset.stream, b.dataset.key);
+});
+
+async function requestAccess() {
+  const streamName = document.getElementById('ra_stream').value.trim();
+  const producerPubkey = document.getElementById('ra_producer').value.trim();
+  const message = document.getElementById('ra_message').value.trim();
+  const alertEl = document.getElementById('ra_alert');
+  const say = (text, type) => {
+    alertEl.innerHTML = `<div class="alert alert-${type} py-2 small">${esc(text)}</div>`;
+  };
+  if (!streamName || !producerPubkey) {
+    say('Stream name and producer pubkey are required.', 'danger');
+    return;
+  }
+  try {
+    const data = await post('/api/access/request',
+      { stream_name: streamName, producer_pubkey: producerPubkey, message: message });
+    if (data.error) { say(data.error, 'danger'); return; }
+    say('Access request sent. The producer will review your request.', 'success');
+    document.getElementById('ra_stream').value = '';
+    document.getElementById('ra_producer').value = '';
+    document.getElementById('ra_message').value = '';
+  } catch(e) {
+    say('Failed: ' + e, 'danger');
+  }
+}
+
+loadPendingRequests();
+loadApprovedStreamList();
+</script>
+{% endblock %}

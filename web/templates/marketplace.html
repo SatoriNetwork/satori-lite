@@ -64,90 +64,6 @@
     }
     .mkt-hero-meta .dot.off { background: #888; box-shadow: none; }
 
-    /* ── Segment chooser (Streams / Predictions) ─────────── */
-    .mkt-segments {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 1rem;
-        margin-bottom: 2rem;
-    }
-    .mkt-seg {
-        position: relative;
-        background: var(--bg-card);
-        border: 1px solid var(--border-color);
-        border-radius: 16px;
-        padding: 1.5rem 1.5rem 1.4rem;
-        cursor: pointer;
-        text-align: left;
-        color: var(--text-secondary);
-        transition: transform .18s ease, border-color .18s ease, background .18s ease;
-        overflow: hidden;
-        min-height: 130px;
-    }
-    .mkt-seg::after {
-        /* subtle radial accent in top-right */
-        content: '';
-        position: absolute;
-        inset: -40% -40% auto auto;
-        width: 240px; height: 240px;
-        background: radial-gradient(closest-side, rgba(90,90,255,0.18), transparent 70%);
-        opacity: 0;
-        transition: opacity .25s ease;
-        pointer-events: none;
-    }
-    .mkt-seg:hover:not(.is-disabled) {
-        transform: translateY(-2px);
-        border-color: var(--border-color-focus);
-    }
-    .mkt-seg.is-active {
-        background: linear-gradient(140deg,
-            color-mix(in oklab, var(--accent-primary) 14%, var(--bg-card)) 0%,
-            var(--bg-card) 60%);
-        border-color: color-mix(in oklab, var(--accent-primary) 35%, var(--border-color));
-        color: var(--text-primary);
-    }
-    .mkt-seg.is-active::after { opacity: 1; }
-    .mkt-seg.is-disabled {
-        cursor: not-allowed;
-        opacity: 0.55;
-    }
-    .mkt-seg-icon {
-        width: 42px; height: 42px;
-        border-radius: 11px;
-        background: var(--bg-input);
-        border: 1px solid var(--border-color);
-        display: inline-flex;
-        align-items: center; justify-content: center;
-        margin-bottom: 0.75rem;
-    }
-    .mkt-seg-icon .material-icons { font-size: 22px; color: var(--text-primary); }
-    .mkt-seg.is-active .mkt-seg-icon {
-        background: var(--accent-gradient);
-        border-color: transparent;
-    }
-    .mkt-seg.is-active .mkt-seg-icon .material-icons { color: #fff; }
-    .mkt-seg-title {
-        display: flex; align-items: center; gap: 0.6rem;
-        font-size: 1.15rem; font-weight: 700; letter-spacing: -0.02em;
-        color: var(--text-primary);
-    }
-    .mkt-seg-sub {
-        margin-top: 0.25rem;
-        font-size: 0.82rem;
-        color: var(--text-secondary);
-    }
-    .mkt-seg-soon {
-        font-size: 0.6rem;
-        font-weight: 700;
-        letter-spacing: 0.15em;
-        text-transform: uppercase;
-        padding: 0.25rem 0.55rem;
-        background: rgba(255, 196, 0, 0.12);
-        color: #ffc400;
-        border: 1px solid rgba(255, 196, 0, 0.35);
-        border-radius: 999px;
-    }
-
     /* ── Filter bar ──────────────────────────────────────── */
     .mkt-filters {
         display: flex;
@@ -992,7 +908,6 @@
     @media (max-width: 720px) {
         .mkt-hero { flex-direction: column; align-items: flex-start; gap: 0.5rem; }
         .mkt-hero-h1 { font-size: 1.5rem; }
-        .mkt-segments { grid-template-columns: 1fr; }
         .mkt-refresh { margin-left: 0; }
     }
 </style>
@@ -1018,22 +933,6 @@
             <span id="mktConnText">Disconnected</span>
         </div>
     </header>
-
-    <!-- Section chooser -->
-    <div class="mkt-segments" role="tablist" aria-label="Marketplace section">
-        <button class="mkt-seg is-active" role="tab" aria-selected="true" id="segStreams"
-                onclick="selectSegment('streams')">
-            <div class="mkt-seg-icon"><i class="material-icons">graphic_eq</i></div>
-            <div class="mkt-seg-title">Streams</div>
-            <div class="mkt-seg-sub">Live datastreams to subscribe to and consume.</div>
-        </button>
-        <button class="mkt-seg" role="tab" aria-selected="false"
-                onclick="window.location.href='/bounties'">
-            <div class="mkt-seg-icon"><i class="material-icons">insights</i></div>
-            <div class="mkt-seg-title">Predictions</div>
-            <div class="mkt-seg-sub">Post a bounty on any data stream. Predict accurately to be rewarded.</div>
-        </button>
-    </div>
 
     <!-- Streams panel -->
     <section id="streamsPanel">
@@ -1162,7 +1061,6 @@
     let priceFilter = 'all';         // 'all' | 'free' | 'paid'
     let subOnly = false;             // show only streams the user is subscribed to
     let priceUnit = localStorage.getItem('mkt-price-unit') || 'sats'; // 'sats' | 'satori'
-    let activeSegment = 'streams';   // 'streams' | 'predictions' (disabled)
     let currentPage = 1;
     let pageSize = 24;
     const SATS_PER_SATORI = 100000000;
@@ -1191,11 +1089,6 @@
             await refreshStreams({ discover: true });
         }
     })();
-
-    function selectSegment(seg) {
-        if (seg === 'predictions') return; // disabled
-        activeSegment = seg;
-    }
 
     async function loadClassifications() {
         try {

@@ -51,11 +51,6 @@ def harness(monkeypatch):
         h._networkWatch = start.RelayWatch()
         h._networkUnsent = {}
         h._networkListeners = {}
-        h._channelListeners = {}
-        h._channelOpenListeners = {}
-        h._channelSettlementListeners = {}
-        h._channelTombstoneListeners = {}
-        h._predictionListeners = {}
         h._accessRequestListeners = {}
         h._marketListeners = {}
         h.market = None

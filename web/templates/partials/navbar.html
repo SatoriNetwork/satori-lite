@@ -50,15 +50,10 @@
                 <i class="material-icons">storefront</i>
                 <span>Marketplace</span>
             </a>
-            <a href="{{ url_for('bounties_page') }}"
-               class="snp-item {{ 'snp-active' if request.endpoint == 'bounties_page' else '' }}">
-                <i class="material-icons">emoji_events</i>
-                <span>Bounties</span>
-            </a>
-            <a href="{{ url_for('channels_page') }}"
-               class="snp-item {{ 'snp-active' if request.endpoint == 'channels_page' else '' }}">
-                <i class="material-icons">toll</i>
-                <span>Channels</span>
+            <a href="{{ url_for('access_page') }}"
+               class="snp-item {{ 'snp-active' if request.endpoint == 'access_page' else '' }}">
+                <i class="material-icons">lock_open</i>
+                <span>Access</span>
             </a>
             <a href="{{ url_for('relay_settings') }}"
                class="snp-item {{ 'snp-active' if request.endpoint == 'relay_settings' else '' }}">

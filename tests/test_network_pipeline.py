@@ -938,9 +938,8 @@ class TestFollowedStreams:
         self._subscribe(harness, 'gold')
         self._subscribe(harness, 'bitcoin')
         self._subscribe(harness, 'gold', 'otherpub')
-        streams, receivers = asyncio.run(harness._networkFollowed())
+        streams = asyncio.run(harness._networkFollowed())
         assert streams == [('otherpub', 'gold'), ('pub123', 'bitcoin'), ('pub123', 'gold')]
-        assert receivers == []
 
     def test_the_same_value_from_three_relays_is_processed_once(self, harness):
         self._subscribe(harness, 'gold')
@@ -998,7 +997,7 @@ class TestFollowedStreams:
         self._subscribe(harness, 'gold', 'central-pub')
         harness._networkPlan = {'publisher': 'central-pub'}
         harness._networkInputs = {'silver'}
-        streams, _ = asyncio.run(harness._networkFollowed())
+        streams = asyncio.run(harness._networkFollowed())
         assert streams == [('central-pub', 'gold'), ('central-pub', 'silver')]
         processed, taken = [], []
 
@@ -1375,9 +1374,6 @@ class _Publishes:
 class TestSending:
 
     def _publish(self, h, value='1.5'):
-        async def no_bounty(**kwargs):
-            return None
-        h._bountyScoreAndPay = no_bounty
         h.market = None
         return asyncio.run(h._networkPublishObservation('gold_pred', value))
 
@@ -1447,7 +1443,7 @@ class TestAssignedStreams:
         pred = next(p for p in planned.networkDB.get_active_publications() if p['stream_name'] == 'gold_pred')
         assert pred['source_provider_pubkey'] == CENTRAL
         # The relays are asked for exactly these streams.
-        streams, _ = asyncio.run(planned._networkFollowed())
+        streams = asyncio.run(planned._networkFollowed())
         assert streams == [(CENTRAL, 'bitcoin'), (CENTRAL, 'gold'), (CENTRAL, 'safetrade_sat')]
 
     def test_a_stream_that_leaves_the_list_is_unsubscribed_and_a_new_one_is_taken(self, planned):

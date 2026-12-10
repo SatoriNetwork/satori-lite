@@ -628,14 +628,12 @@ class TestMeta:
 
 
 class TestAliasPubkeyColumns:
-    """subscriptions.provider_alias_pubkey and bounty_predictions.predictor_alias_pubkey."""
+    """subscriptions.provider_alias_pubkey."""
 
-    def test_a_new_database_has_them(self, db):
+    def test_a_new_database_has_it(self, db):
         conn = db._get_conn()
         subs = {r[1] for r in conn.execute('PRAGMA table_info(subscriptions)')}
-        preds = {r[1] for r in conn.execute('PRAGMA table_info(bounty_predictions)')}
         assert 'provider_alias_pubkey' in subs and 'provider_wallet_pubkey' not in subs
-        assert 'predictor_alias_pubkey' in preds and 'predictor_wallet_pubkey' not in preds
 
     def test_an_older_database_keeps_its_keys_under_the_new_names(self):
         import sqlite3
