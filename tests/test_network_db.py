@@ -616,6 +616,30 @@ class TestRoundDedupe:
             's', 'p', 'v2', 'e2', seq_num=3, round_num=41373) is False
 
 
+class TestSeqDedupe:
+    """The same seq is the same value, unless it was observed later: then
+    the publisher began its count again (it lost its database, kept its
+    key) and would be ignored until the count passed the old one."""
+
+    def test_the_same_seq_from_another_relay_is_a_duplicate(self, db):
+        assert db.save_observation('gold', 'pub', '1', 'evt1', 7, 1000) is True
+        assert db.save_observation('gold', 'pub', '1', 'evt2', 7, 1000) is False
+        assert db.save_observation('gold', 'pub', '1', 'evt3', 7, 900) is False
+        assert db.save_observation('gold', 'pub', '1', 'evt4', 7, None) is False
+
+    def test_a_seq_seen_before_but_observed_later_is_a_new_value(self, db):
+        for seq in (1, 2, 3):
+            db.save_observation('gold', 'pub', str(seq), f'old{seq}', seq, 1000 + seq)
+        assert db.save_observation('gold', 'pub', '9', 'new1', 1, 5000) is True
+        # and that one's own copy from another relay is still a duplicate
+        assert db.save_observation('gold', 'pub', '9', 'new1b', 1, 5000) is False
+        assert db.save_observation('gold', 'pub', '9', 'new2', 2, 5060) is True
+
+    def test_a_time_that_is_no_number_is_a_duplicate_not_an_error(self, db):
+        db.save_observation('gold', 'pub', '1', 'evt1', 7, 1000)
+        assert db.save_observation('gold', 'pub', '1', 'evt2', 7, 'soon') is False
+
+
 class TestMeta:
     def test_get_set_meta(self, db):
         assert db.get_meta('market') is None

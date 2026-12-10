@@ -527,7 +527,8 @@ class NetworkDB:
                          value: str = None, event_id: str = None,
                          seq_num: int = None, observed_at: int = None,
                          round_num: int = None) -> bool:
-        """Record a received observation. Skips duplicates by event_id, seq_num,
+        """Record a received observation. Skips duplicates by event_id, seq_num
+        (unless observed later than the value held under that seq),
         or — for bridge streams, which carry one — the on-chain round.
         Returns True if a new row was inserted, False if skipped as duplicate.
 
@@ -551,10 +552,19 @@ class NetworkDB:
             if existing:
                 return False
         if seq_num is not None:
-            existing = conn.execute(
-                "SELECT 1 FROM observations WHERE stream_name = ? AND provider_pubkey = ? AND seq_num = ?",
+            held, latest = conn.execute(
+                "SELECT COUNT(*), MAX(observed_at) FROM observations "
+                "WHERE stream_name = ? AND provider_pubkey = ? AND seq_num = ?",
                 (stream_name, provider_pubkey, seq_num)).fetchone()
-            if existing:
+            # A seq already held is a duplicate, unless this one was observed
+            # later: then the publisher's count began again (it lost its
+            # database and kept its key), and its values must not be ignored
+            # until the count passes the old one.
+            restarted = (
+                isinstance(observed_at, (int, float))
+                and isinstance(latest, (int, float))
+                and observed_at > latest)
+            if held and not restarted:
                 return False
         conn.execute("""
             INSERT INTO observations
