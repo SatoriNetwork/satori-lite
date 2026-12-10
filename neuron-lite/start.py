@@ -1292,38 +1292,52 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             return
         try:
             async for obs in client.observations():
-                subscribed = await asyncio.to_thread(
-                    self.networkDB.is_subscribed,
-                    obs.stream_name, obs.nostr_pubkey)
-                if not subscribed:
-                    if (obs.observation is not None
-                            and obs.stream_name in self._networkInputs
-                            and obs.nostr_pubkey == self._networkPlan.get('publisher')):
-                        await asyncio.to_thread(self._networkTakeInput, obs)
-                    continue
-                if (obs.observation is not None
-                        and obs.nostr_pubkey == self._networkPlan.get('publisher')):
-                    self._networkWatch.delivered(
-                        relay_url, obs.stream_name, obs.observation.timestamp)
-                # The same value comes from every relay we hold. This check
-                # and its record run with no await between them, so one copy
-                # gets through; save_observation's own check runs in a thread,
-                # where two copies arriving together could both look new and
-                # the engine would predict twice. The last few seqs are
-                # remembered, not only the last: a slower relay's copy of an
-                # older value can arrive after a newer one was taken.
-                if obs.observation is not None:
-                    recent = self._networkRecentSeqs.setdefault(
-                        (obs.stream_name, obs.nostr_pubkey), [])
-                    if obs.observation.seq_num in recent:
+                # One value a relay sent that cannot be taken (a number no
+                # column holds, a database that is busy) is that value's loss,
+                # not the listener's: nothing starts a listener again while its
+                # relay stays connected.
+                try:
+                    subscribed = await asyncio.to_thread(
+                        self.networkDB.is_subscribed,
+                        obs.stream_name, obs.nostr_pubkey)
+                    if not subscribed:
+                        if (obs.observation is not None
+                                and obs.stream_name in self._networkInputs
+                                and obs.nostr_pubkey == self._networkPlan.get('publisher')):
+                            await asyncio.to_thread(self._networkTakeInput, obs)
                         continue
-                    recent.append(obs.observation.seq_num)
-                    del recent[:-8]
-                logging.info(
-                    f'Network: received data from {relay_url} '
-                    f'stream={obs.stream_name} value={obs.observation.value if obs.observation else None}',
-                    color='cyan')
-                await self._networkProcessObservation(obs)
+                    if (obs.observation is not None
+                            and obs.nostr_pubkey == self._networkPlan.get('publisher')):
+                        self._networkWatch.delivered(
+                            relay_url, obs.stream_name, obs.observation.timestamp)
+                    # The same value comes from every relay we hold. This check
+                    # and its record run with no await between them, so one copy
+                    # gets through; save_observation's own check runs in a thread,
+                    # where two copies arriving together could both look new and
+                    # the engine would predict twice. The last few seqs are
+                    # remembered, not only the last: a slower relay's copy of an
+                    # older value can arrive after a newer one was taken.
+                    if obs.observation is not None:
+                        recent = self._networkRecentSeqs.setdefault(
+                            (obs.stream_name, obs.nostr_pubkey), [])
+                        if obs.observation.seq_num in recent:
+                            continue
+                        recent.append(obs.observation.seq_num)
+                        del recent[:-8]
+                    logging.info(
+                        f'Network: received data from {relay_url} '
+                        f'stream={obs.stream_name} value={obs.observation.value if obs.observation else None}',
+                        color='cyan')
+                    await self._networkProcessObservation(obs)
+                except Exception as e:
+                    logging.warning(
+                        f'Network: a value of {getattr(obs, "stream_name", "?")} '
+                        f'from {relay_url} was not taken: {e}')
+                    # Another relay's copy of it may still be taken.
+                    seqs = self._networkRecentSeqs.get(
+                        (obs.stream_name, obs.nostr_pubkey), [])
+                    if obs.observation is not None and obs.observation.seq_num in seqs:
+                        seqs.remove(obs.observation.seq_num)
         except asyncio.CancelledError:
             return
         except Exception as e:
@@ -1577,7 +1591,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             candidate = value
         try:
             number = float(candidate)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         # 'nan' and 'inf' read as floats: they are no value to forecast from,
         # so such an observation echoes, like text.
@@ -1879,12 +1893,12 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
 
     def _networkEnsureListener(self, relay_url: str):
         """Start an observation listener for a relay if one isn't running."""
+        self._networkEnsureAccessRequestListener(relay_url)
         task = self._networkListeners.get(relay_url)
         if task and not task.done():
             return
         self._networkListeners[relay_url] = asyncio.ensure_future(
             self._networkListen(relay_url))
-        self._networkEnsureAccessRequestListener(relay_url)
 
     # ── Paid streams on Base (satorineuron.market) ───────────────────────────
 

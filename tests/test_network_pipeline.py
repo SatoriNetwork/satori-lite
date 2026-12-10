@@ -962,6 +962,26 @@ class TestFollowedStreams:
         asyncio.run(listen_on_all())
         assert processed == [('gold', 7), ('gold', 8)]
 
+    def test_a_value_that_cannot_be_taken_does_not_end_the_listener(self, harness):
+        """Nothing starts a listener again while its relay stays connected, so
+        one bad value must cost that value only."""
+        self._subscribe(harness, 'gold')
+        processed = []
+
+        async def process(obs):
+            if obs.observation.seq_num == 7:
+                raise ValueError('a value no column holds')
+            processed.append(obs.observation.seq_num)
+        harness._networkProcessObservation = process
+
+        def copy(seq, relay):
+            return make_observation(stream_name='gold', seq_num=seq, event_id=f'evt{seq}-{relay}')
+        harness._networkClients['ws://relay-a'] = _RelayOf([copy(7, 'a'), copy(8, 'a')])
+        asyncio.run(harness._networkListen('ws://relay-a'))
+        assert processed == [8]
+        # and another relay's copy of the failed value is still tried
+        assert 7 not in harness._networkRecentSeqs[('gold', 'pub123')]
+
     def test_a_slower_relays_copy_of_an_older_value_is_not_taken_again(self, harness):
         self._subscribe(harness, 'gold')
         processed = []
