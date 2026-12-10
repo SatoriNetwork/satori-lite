@@ -2228,20 +2228,28 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
 
     def tombstonePublicationSync(self, stream_name: str):
         """Publish a tombstone (deleted) Kind 34600 announcement for a removed
-        publication to all known relays. Non-blocking — runs in a background thread.
+        publication to all known relays. Does not wait for it.
 
         Replaces the original announcement so other nodes stop discovering the stream.
+        It runs on the network loop, as publishNowSync does: it connects and
+        disconnects relays, and a client made on another loop stays in the
+        neuron's list with listeners that never run again.
         """
         from satorilib.satori_nostr import SatoriNostrConfig
         if not hasattr(self, '_networkSecretHex'):
             return
+        loop = getattr(self, '_networkLoop', None)
+        if loop and not loop.is_closed():
+            asyncio.run_coroutine_threadsafe(
+                self._tombstoneNow(stream_name, SatoriNostrConfig), loop)
+            return
         def run():
-            loop = asyncio.new_event_loop()
+            new_loop = asyncio.new_event_loop()
             try:
-                loop.run_until_complete(
+                new_loop.run_until_complete(
                     self._tombstoneNow(stream_name, SatoriNostrConfig))
             finally:
-                loop.close()
+                new_loop.close()
         threading.Thread(target=run, daemon=True).start()
 
     async def _tombstoneNow(self, stream_name: str, ConfigClass):

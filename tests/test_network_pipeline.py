@@ -1438,6 +1438,32 @@ class TestUnsubscribeWhileRelaysChange:
         assert told == ['ws://relay-a', 'ws://relay-b', 'ws://relay-c']
 
 
+class TestTombstone:
+
+    def test_it_runs_on_the_network_loop_not_one_of_its_own(self, harness):
+        import threading
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        ran_on = []
+        done = threading.Event()
+
+        async def tombstone(stream_name, ConfigClass):
+            ran_on.append(asyncio.get_running_loop())
+            done.set()
+        harness._tombstoneNow = tombstone
+        harness._networkSecretHex = 'aa' * 32
+        harness._networkLoop = loop
+        try:
+            harness.tombstonePublicationSync('gold_pred')
+            assert done.wait(5)
+            assert ran_on == [loop]
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(5)
+            loop.close()
+
+
 class TestSending:
 
     def _publish(self, h, value='1.5'):
