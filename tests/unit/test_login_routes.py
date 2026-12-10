@@ -74,3 +74,11 @@ def test_after_ten_wrong_passphrases_in_a_minute_the_page_waits(page):
         # a minute on, the owner is let in
         page.routes._wrong_passphrases[:] = [t - 61 for t in page.routes._wrong_passphrases]
         assert page.post('/login', data={'password': 'right'}).status_code == 302
+
+
+def test_the_session_cookie_is_not_sent_with_another_sites_requests(page):
+    with mock.patch.object(page.routes, 'ensure_peer_registered', return_value=None), \
+            mock.patch.object(page.routes, '_wrong_passphrases', []):
+        r = page.post('/login', data={'password': 'right'})
+    cookie = next(h for h in r.headers.getlist('Set-Cookie') if h.startswith('satori_session_'))
+    assert 'SameSite=Lax' in cookie and 'HttpOnly' in cookie

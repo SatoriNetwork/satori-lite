@@ -40,6 +40,10 @@ def create_app(testing=False):
     # causing JWT tokens and session data to be overwritten between instances.
     ui_port = os.environ.get('SATORI_UI_PORT', '24601')
     app.config['SESSION_COOKIE_NAME'] = f'satori_session_{ui_port}'
+    # The session cookie is not sent with a request another site makes (a
+    # form or script on some page posting to this neuron), only with the
+    # neuron's own pages and with a link followed to them.
+    app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 
     # Enable template auto-reload in dev mode (no restart needed for HTML/CSS/JS)
     if os.environ.get('SATORI_ENV') == 'dev':
