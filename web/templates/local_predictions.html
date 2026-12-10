@@ -1037,6 +1037,17 @@
 
 {% block extra_js %}
 <script>
+    // Text from the network (a stream's name, a relay's address, a pool's
+    // name) is whatever its author wrote: made safe before it goes in markup.
+    function esc(s) {
+        return String(s ?? '').replace(/[&<>"']/g, c => (
+            {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+    // The same text as a quoted argument inside an onclick attribute.
+    function jsArg(s) {
+        return esc(String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+            .replace(/\n/g, '\\n').replace(/\r/g, '\\r'));
+    }
 let predictionsChart = null;
 let errorChart = null;
 let currentStream = '';
@@ -1259,7 +1270,7 @@ function updateStreamMeta(stream) {
         engineLine = `<span>Engine <span class="mono">${running}</span>${note}${sends}</span>`;
     }
     meta.innerHTML = `
-        <span><strong>${display}</strong></span>
+        <span><strong>${esc(display)}</strong></span>
         <span>Stream UUID <span class="mono">${shortUuid(stream.stream_uuid)}</span></span>
         <span>Prediction UUID <span class="mono">${shortUuid(stream.prediction_stream_uuid)}</span></span>
         ${engineLine}
@@ -1299,8 +1310,8 @@ function renderStreamDropdownOptions(filterText = '') {
         btn.type = 'button';
         btn.className = `dropdown-item stream-option ${stream.stream_uuid === currentStream ? 'active' : ''}`;
         btn.innerHTML = `
-            <div class="title">${getStreamDisplayName(stream, index)}</div>
-            <div class="meta">${stream.stream_name ? stream.stream_name : 'Local prediction stream'}</div>
+            <div class="title">${esc(getStreamDisplayName(stream, index))}</div>
+            <div class="meta">${esc(stream.stream_name ? stream.stream_name : 'Local prediction stream')}</div>
         `;
         btn.addEventListener('click', async () => {
             currentStream = stream.stream_uuid;

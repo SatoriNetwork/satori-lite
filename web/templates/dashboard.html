@@ -3597,10 +3597,10 @@
                 try { const parsed = JSON.parse(val); val = (parsed && typeof parsed === 'object' && parsed.value != null) ? String(parsed.value) : JSON.stringify(parsed); } catch(e) {}
                 if (val.length > 80) val = val.substring(0, 80) + '...';
                 row.innerHTML =
-                    '<td>' + (o.seq_num != null ? o.seq_num : '-') + '</td>' +
+                    '<td>' + esc(o.seq_num != null ? o.seq_num : '-') + '</td>' +
                     '<td>' + (o.observed_at ? formatTimeAgo(o.observed_at) : '-') + '</td>' +
                     '<td>' + formatTimeAgo(o.received_at) + '</td>' +
-                    '<td><code>' + val + '</code></td>';
+                    '<td><code>' + esc(val) + '</code></td>';
                 body.appendChild(row);
             });
             if (body.children.length === 0) {
@@ -3617,10 +3617,10 @@
                 try { const parsed = JSON.parse(val); val = (parsed && typeof parsed === 'object' && parsed.value != null) ? String(parsed.value) : JSON.stringify(parsed); } catch(e) {}
                 if (val.length > 80) val = val.substring(0, 80) + '...';
                 row.innerHTML =
-                    '<td>' + (p.observation_seq != null ? p.observation_seq : '-') + '</td>' +
+                    '<td>' + esc(p.observation_seq != null ? p.observation_seq : '-') + '</td>' +
                     '<td>' + (p.observed_at ? formatTimeAgo(p.observed_at) : '-') + '</td>' +
                     '<td>' + formatTimeAgo(p.created_at) + '</td>' +
-                    '<td><code>' + val + '</code></td>' +
+                    '<td><code>' + esc(val) + '</code></td>' +
                     '<td>' + (p.published ? '<span class="badge bg-success">Yes</span>' : '<span class="badge bg-secondary">No</span>') + '</td>';
                 body.appendChild(row);
             });
@@ -3697,32 +3697,32 @@
                     : '<span class="badge bg-success">Active</span>';
             const actionBtn = inactive
                 ? '<button class="btn btn-sm btn-outline-success" onclick="networkResubscribe(\'' +
-                  s.stream_name.replace(/'/g, "\\'") + "', '" +
-                  s.provider_pubkey.replace(/'/g, "\\'") + "', '" +
-                  (s.relay_url || '').replace(/'/g, "\\'") + '\', this)">Resubscribe</button>'
+                  jsArg(s.stream_name) + "', '" +
+                  jsArg(s.provider_pubkey) + "', '" +
+                  jsArg((s.relay_url || '')) + '\', this)">Resubscribe</button>'
                 : '<button class="btn btn-sm btn-outline-danger" onclick="networkUnsubscribe(\'' +
-                  s.stream_name.replace(/'/g, "\\'") + "', '" +
-                  s.provider_pubkey.replace(/'/g, "\\'") + '\', this)">Unsubscribe</button>';
+                  jsArg(s.stream_name) + "', '" +
+                  jsArg(s.provider_pubkey) + '\', this)">Unsubscribe</button>';
             const isPredStream = s.stream_name.endsWith('_pred');
             const predictBtn = inactive ? '' : (s.predicting
                 ? '<button class="btn btn-sm btn-outline-warning ms-1" onclick="networkStopPredict(\'' +
-                  s.stream_name.replace(/'/g, "\\'") + "', '" +
-                  s.provider_pubkey.replace(/'/g, "\\'") + '\', this)">Stop Predicting</button>'
+                  jsArg(s.stream_name) + "', '" +
+                  jsArg(s.provider_pubkey) + '\', this)">Stop Predicting</button>'
                 : isPredStream
                 ? '<button class="btn btn-sm btn-outline-secondary ms-1" disabled title="Cannot predict on a prediction stream">Predict</button>'
                 : '<button class="btn btn-sm btn-outline-info ms-1" onclick="networkPredict(\'' +
-                  s.stream_name.replace(/'/g, "\\'") + "', '" +
-                  s.provider_pubkey.replace(/'/g, "\\'") + '\', this)">Predict</button>');
+                  jsArg(s.stream_name) + "', '" +
+                  jsArg(s.provider_pubkey) + '\', this)">Predict</button>');
             row.style.cursor = 'pointer';
             row.onclick = function(e) {
                 if (e.target.closest('button')) return;
                 openObsDrawer(s.stream_name, s.provider_pubkey);
             };
             row.innerHTML =
-                '<td><strong>' + (s.name || s.stream_name) + '</strong>' +
+                '<td><strong>' + esc(s.name || s.stream_name) + '</strong>' +
                 (s.central ? ' ' + SatoriNetwork.mark : '') +
                 '</td>' +
-                '<td><small class="text-muted">' + (s.relay_url || '-') + '</small></td>' +
+                '<td><small class="text-muted">' + esc(s.relay_url || '-') + '</small></td>' +
                 '<td>' + formatCadence(s.cadence_seconds) + '</td>' +
                 '<td>' + statusBadge + '</td>' +
                 '<td>' + actionBtn + predictBtn + '</td>';
@@ -4129,8 +4129,8 @@
         switchParserTab('json_path');
         document.getElementById('dsParserJsonPath').value = path;
         document.getElementById('dsTestValue').innerHTML =
-            '<span class="text-success fw-bold">' + value + '</span>' +
-            '<br><small class="text-muted">Path: ' + path + '</small>';
+            '<span class="text-success fw-bold">' + esc(value) + '</span>' +
+            '<br><small class="text-muted">Path: ' + esc(path) + '</small>';
     }
 
     async function testDataSource(btn) {
@@ -4177,9 +4177,9 @@
                 treeEl.appendChild(pre);
             }
             if (data.error) {
-                valEl.innerHTML = '<span class="text-danger">' + data.error + '</span>';
+                valEl.innerHTML = '<span class="text-danger">' + esc(data.error) + '</span>';
             } else {
-                valEl.innerHTML = '<span class="text-success fw-bold">' + data.value + '</span>';
+                valEl.innerHTML = '<span class="text-success fw-bold">' + esc(data.value) + '</span>';
             }
         } catch(e) {
             document.getElementById('dsError').textContent = 'Test failed: ' + e.message;
@@ -4309,9 +4309,9 @@
             try { const parsed = JSON.parse(val); val = (parsed && typeof parsed === 'object' && parsed.value != null) ? String(parsed.value) : JSON.stringify(parsed); } catch(e) {}
             if (val.length > 80) val = val.substring(0, 80) + '...';
             row.innerHTML =
-                '<td>' + (o.seq_num != null ? o.seq_num : '-') + '</td>' +
+                '<td>' + esc(o.seq_num != null ? o.seq_num : '-') + '</td>' +
                 '<td>' + formatTimeAgo(o.observed_at || o.received_at) + '</td>' +
-                '<td><code>' + val + '</code></td>';
+                '<td><code>' + esc(val) + '</code></td>';
             body.appendChild(row);
         });
         if (body.children.length === 0) {
@@ -4434,12 +4434,12 @@
                 ? '<span class="badge bg-secondary">Inactive</span>'
                 : '<span class="badge bg-success">Active</span>';
             const source = p.source_stream_name
-                ? '<small class="text-muted">' + p.source_stream_name + '</small>'
+                ? '<small class="text-muted">' + esc(p.source_stream_name) + '</small>'
                 : '<span class="badge bg-info">Original</span>';
             const actionBtn = inactive
                 ? ''
                 : '<button class="btn btn-sm btn-outline-danger" onclick="event.stopPropagation(); deletePublication(\'' +
-                  p.stream_name.replace(/'/g, "\\'") + '\', this)">Delete</button>';
+                  jsArg(p.stream_name) + '\', this)">Delete</button>';
             row.style.cursor = 'pointer';
             row.onclick = function() { openPubDrawer(p); };
             const tagList = (typeof p.tags === 'string')
@@ -4454,12 +4454,12 @@
             } else if (isOriginal && !inactive) {
                 classCell = '<a href="#" class="text-warning text-decoration-none small" ' +
                     'onclick="event.stopPropagation(); editDataSource(\'' +
-                    p.stream_name.replace(/'/g, "\\'") + '\'); return false;">+ Add</a>';
+                    jsArg(p.stream_name) + '\'); return false;">+ Add</a>';
             } else {
                 classCell = '<span class="text-muted">-</span>';
             }
             row.innerHTML =
-                '<td><strong>' + (p.name || p.stream_name) + '</strong></td>' +
+                '<td><strong>' + esc(p.name || p.stream_name) + '</strong></td>' +
                 '<td>' + classCell + '</td>' +
                 '<td>' + source + '</td>' +
                 '<td>' + formatCadence(p.cadence_seconds) + '</td>' +
@@ -4532,6 +4532,16 @@
         const missing = pubsMissingClassification();
         if (!missing.length) return;
         editDataSource(missing[0].stream_name);
+    }
+
+    // Text that came from a relay or a fetched page, made safe to place in
+    // markup: a stream's name, a relay's address and an observed value are
+    // whatever their publisher wrote.
+    function esc(s) { return pubDelEscapeHtml(s); }
+    // The same text as a quoted argument inside an onclick attribute.
+    function jsArg(s) {
+        return esc(String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+            .replace(/\n/g, '\\n').replace(/\r/g, '\\r'));
     }
 
     function pubDelEscapeHtml(s) {
@@ -5086,7 +5096,7 @@
                 resultDiv.className = 'iw-result iw-result-error';
                 resultDiv.innerHTML =
                     '<div class="iw-result-title"><i class="material-icons">error_outline</i>Restore failed</div>' +
-                    errorMsg + rolledBack;
+                    esc(errorMsg) + rolledBack;
                 resultDiv.style.display = 'block';
                 showToast('Restore failed: ' + errorMsg, true);
 
@@ -5099,7 +5109,7 @@
             resultDiv.className = 'iw-result iw-result-error';
             resultDiv.innerHTML =
                 '<div class="iw-result-title"><i class="material-icons">error_outline</i>Restore failed</div>' +
-                error.message;
+                esc(error.message);
             resultDiv.style.display = 'block';
             showToast('Restore error: ' + error.message, true);
 

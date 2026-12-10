@@ -1092,6 +1092,17 @@
 
 {% block extra_js %}
 <script>
+    // Text from the network (a stream's name, a relay's address, a pool's
+    // name) is whatever its author wrote: made safe before it goes in markup.
+    function esc(s) {
+        return String(s ?? '').replace(/[&<>"']/g, c => (
+            {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+    // The same text as a quoted argument inside an onclick attribute.
+    function jsArg(s) {
+        return esc(String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+            .replace(/\n/g, '\\n').replace(/\r/g, '\\r'));
+    }
     let currentRelayStatus = {{ relay_status|tojson }};
 
     function describeRelayStatus(status) {
@@ -1200,11 +1211,11 @@
             Object.entries(modeData).forEach(([service, item]) => {
                 const tr = document.createElement('tr');
                 tr.innerHTML = `
-                    <td>${mode}</td>
-                    <td>${service}</td>
-                    <td>${item.status || 'missing'}</td>
-                    <td>${item.health || '-'}</td>
-                    <td><span class="font-mono-small">${JSON.stringify(item.ports || {})}</span></td>
+                    <td>${esc(mode)}</td>
+                    <td>${esc(service)}</td>
+                    <td>${esc(item.status || 'missing')}</td>
+                    <td>${esc(item.health || '-')}</td>
+                    <td><span class="font-mono-small">${esc(JSON.stringify(item.ports || {}))}</span></td>
                 `;
                 tbody.appendChild(tr);
             });
@@ -1283,10 +1294,10 @@
             }
             tbody.innerHTML = relays.map(r => `
                 <tr>
-                    <td class="font-mono-small">${r.relay_url}</td>
+                    <td class="font-mono-small">${esc(r.relay_url)}</td>
                     <td>
                         <button class="btn btn-outline-danger btn-sm"
-                                onclick="removeCustomRelay('${r.relay_url}')">
+                                onclick="removeCustomRelay('${jsArg(r.relay_url)}')">
                             <i class="material-icons" style="font-size:16px">delete</i>
                         </button>
                     </td>
@@ -1486,10 +1497,10 @@
                     ? '<span class="badge bg-secondary">Service</span>'
                     : '<span class="badge bg-outline-secondary border">local</span>';
             const deleteBtn = r.source !== 'server'
-                ? '<button class="btn btn-sm btn-outline-danger" onclick="event.stopPropagation(); deleteRelay(\'' + r.relay_url.replace(/'/g, "\\'") + '\')" title="Remove" aria-label="Remove"><i class="material-icons align-middle" style="font-size: 14px;">close</i></button>'
+                ? '<button class="btn btn-sm btn-outline-danger" onclick="event.stopPropagation(); deleteRelay(\'' + jsArg(r.relay_url) + '\')" title="Remove" aria-label="Remove"><i class="material-icons align-middle" style="font-size: 14px;">close</i></button>'
                 : '';
             row.innerHTML =
-                '<td><span class="mono">' + r.relay_url + '</span></td>' +
+                '<td><span class="mono">' + esc(r.relay_url) + '</span></td>' +
                 '<td><span style="color: var(--text-secondary); font-size: 0.8rem;">' + formatTimeAgo(r.last_active) + '</span></td>' +
                 '<td>' + sourceBadge + '</td>' +
                 '<td>' + deleteBtn + '</td>' +

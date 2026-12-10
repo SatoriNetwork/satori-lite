@@ -1778,7 +1778,15 @@
             {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]
         ));
     }
-    function escapeJs(s) { return String(s).replace(/'/g, "\\'"); }
-    function escapeAttr(s) { return String(s).replace(/"/g, '&quot;'); }
+    // A quoted argument inside an onclick attribute: the backslash and the
+    // quote for the script, then the markup characters for the attribute
+    // (a listing's text is whatever its publisher wrote).
+    function escapeJs(s) {
+        return escapeHtml(String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+            .replace(/\n/g, '\\n').replace(/\r/g, '\\r'));
+    }
+    // A whole attribute value. The ampersand too: left alone, a listing that
+    // writes &quot; would close the string the attribute holds.
+    function escapeAttr(s) { return escapeHtml(s); }
 </script>
 {% endblock %}

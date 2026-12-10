@@ -1030,6 +1030,17 @@
 
 {% block extra_js %}
 <script>
+    // Text from the network (a stream's name, a relay's address, a pool's
+    // name) is whatever its author wrote: made safe before it goes in markup.
+    function esc(s) {
+        return String(s ?? '').replace(/[&<>"']/g, c => (
+            {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+    // The same text as a quoted argument inside an onclick attribute.
+    function jsArg(s) {
+        return esc(String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+            .replace(/\n/g, '\\n').replace(/\r/g, '\\r'));
+    }
     const API_URL = '/api';
 
     // State tracking
@@ -1334,12 +1345,12 @@
                 item.innerHTML = `
                     <div>
                         <div class="stk-pool-sub">Pool address</div>
-                        <div class="stk-pool-addr">${pool.address}</div>
+                        <div class="stk-pool-addr">${esc(pool.address)}</div>
                     </div>
                     <div class="stk-pool-right">
-                        ${pool.pool_name ? `<span class="stk-pool-name">${pool.pool_name}</span>` : ''}
+                        ${pool.pool_name ? `<span class="stk-pool-name">${esc(pool.pool_name)}</span>` : ''}
                         <span class="stk-pool-fee" style="color: ${commissionColor}">
-                            ${pool.commission}% fee
+                            ${esc(pool.commission)}% fee
                         </span>
                     </div>
                 `;
@@ -1441,10 +1452,10 @@
                 row.innerHTML = `
                     <span class="stk-addr-dot"></span>
                     <div class="stk-addr-body">
-                        <span class="stk-addr-code">${worker.address}</span>
-                        ${worker.pool_name ? `<span class="stk-addr-name">${worker.pool_name}</span>` : ''}
+                        <span class="stk-addr-code">${esc(worker.address)}</span>
+                        ${worker.pool_name ? `<span class="stk-addr-name">${esc(worker.pool_name)}</span>` : ''}
                     </div>
-                    <button class="stk-addr-remove" onclick="removeWorker('${worker.address}')" title="Remove worker" aria-label="Remove worker" type="button">
+                    <button class="stk-addr-remove" onclick="removeWorker('${jsArg(worker.address)}')" title="Remove worker" aria-label="Remove worker" type="button">
                         <i class="material-icons">close</i>
                     </button>
                 `;
@@ -1471,8 +1482,8 @@
                 row.innerHTML = `
                     <span class="stk-addr-dot"></span>
                     <div class="stk-addr-body">
-                        <span class="stk-addr-code">${lender.address}</span>
-                        ${lender.pool_name ? `<span class="stk-addr-name">${lender.pool_name}</span>` : ''}
+                        <span class="stk-addr-code">${esc(lender.address)}</span>
+                        ${lender.pool_name ? `<span class="stk-addr-name">${esc(lender.pool_name)}</span>` : ''}
                     </div>
                     <span></span>
                 `;
