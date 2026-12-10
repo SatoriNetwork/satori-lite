@@ -1809,22 +1809,7 @@
                         </div>
                         <ol class="base-steps">
                             <li>
-                                <span id="walletImportStep">In Satori GO choose Import private key, pick Base and paste your wallet key</span>
-                                <div class="base-step-extra">
-                                    <div class="keyslip is-masked" id="baseKeySlip">
-                                        <span class="keyslip-prefix">0x</span>
-                                        <div class="keyslip-grid" aria-label="Private key, hidden"></div>
-                                        <div class="keyslip-actions">
-                                            <button type="button" class="keyslip-btn" onclick="toggleKeySlip('baseKeySlip')" title="Show key" aria-label="Show key" aria-pressed="false">
-                                                <i class="material-icons">visibility</i>
-                                            </button>
-                                            <button type="button" class="keyslip-btn" onclick="copyKeySlip('baseKeySlip', this)" title="Copy key" aria-label="Copy key">
-                                                <i class="material-icons">content_copy</i>
-                                            </button>
-                                        </div>
-                                    </div>
-                                    <p class="keyslip-note"><i class="material-icons">lock</i>Anyone with this key controls your wallet. Never share it.</p>
-                                </div>
+                                <span id="walletImportStep">In Satori GO choose Import private key, pick Base and paste the private key from the Addresses card</span>
                             </li>
                             <li>
                                 <span>Add the SATORI token</span>
@@ -2976,12 +2961,12 @@
         satorigo: {
             name: 'Satori GO', rdns: 'io.satorinet.go', site: 'satorigo.app',
             is: (p) => !!p.isSatoriGO,
-            importStep: 'In Satori GO choose Import private key, pick Base and paste your wallet key',
+            importStep: 'In Satori GO choose Import private key, pick Base and paste the private key from the Addresses card',
         },
         metamask: {
             name: 'MetaMask', rdns: 'io.metamask', site: 'metamask.io',
             is: (p) => !!p.isMetaMask && !p.isSatoriGO,
-            importStep: 'In MetaMask choose Import account and paste your wallet key',
+            importStep: 'In MetaMask choose Import account and paste the private key from the Addresses card',
         },
     };
     const _announcedWallets = {};
