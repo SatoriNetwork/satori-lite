@@ -1109,7 +1109,6 @@ def planned(harness):
     harness._networkConnect = connect
     harness._networkAnnouncePublications = announce
     harness._networkDisconnect = disconnect
-    harness._networkEnsurePredictionListener = lambda relay_url: None
     harness._networkEnsureAccessRequestListener = lambda relay_url: None
     harness.server = _Central(_planned('a', 'b', 'c'))
     return harness
@@ -1291,7 +1290,11 @@ class TestRelayWatch:
         _look(watched, 120)
         assert watched._networkHeld == ['ws://relay-a', 'ws://relay-b'] and watched.dropped == []
 
+    def _follow_gold(self, h):
+        h.networkDB.subscribe({'stream_name': 'gold', 'nostr_pubkey': CENTRAL}, 'ws://relay-a')
+
     def test_a_relay_that_is_connected_but_not_fed_is_left(self, watched):
+        self._follow_gold(watched)
         for relay_url in watched._networkHeld:
             _delivers(watched, relay_url, 'gold', 1000)
         _delivers(watched, 'ws://relay-a', 'gold', 4600)    # relay-b did not get the next value
@@ -1299,7 +1302,16 @@ class TestRelayWatch:
         _look(watched, 60)
         assert watched._networkHeld == ['ws://relay-a', 'ws://relay-c']
 
+    def test_a_relay_not_fed_a_stream_no_longer_followed_is_kept(self, watched):
+        for relay_url in watched._networkHeld:
+            _delivers(watched, relay_url, 'gold', 1000)
+        _delivers(watched, 'ws://relay-a', 'gold', 4600)    # gold has left the list since
+        _look(watched)
+        _look(watched, 120)
+        assert watched._networkHeld == ['ws://relay-a', 'ws://relay-b']
+
     def test_a_relay_that_catches_up_in_time_is_kept(self, watched):
+        self._follow_gold(watched)
         for relay_url in watched._networkHeld:
             _delivers(watched, relay_url, 'gold', 1000)
         _delivers(watched, 'ws://relay-a', 'gold', 4600)

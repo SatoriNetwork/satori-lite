@@ -610,6 +610,11 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         if not plan:
             return
         watch = self._networkWatch
+        publisher = self._networkPlan.get('publisher')
+        followed = {
+            s['stream_name']
+            for s in await asyncio.to_thread(self.networkDB.get_active)
+            if s['provider_pubkey'] == publisher}
         for relay_url in list(self._networkHeld):
             client = self._networkClients.get(relay_url)
             try:
@@ -618,7 +623,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 connected = False
             if not connected:
                 reason = 'does not answer'
-            elif watch.behind(relay_url, self._networkHeld):
+            elif watch.behind(relay_url, self._networkHeld, followed):
                 reason = 'is behind the other relay'
             else:
                 watch.well(relay_url)

@@ -55,10 +55,14 @@ class RelayWatch:
         """The time of the newest value of a stream these relays delivered."""
         return max((self.values.get(r, {}).get(stream_name, 0) for r in relays), default=0)
 
-    def behind(self, relay_url: str, held) -> bool:
-        """Another held relay delivered a newer value of some stream."""
+    def behind(self, relay_url: str, held, followed=None) -> bool:
+        """Another held relay delivered a newer value of some stream. Given
+        `followed`, only those streams count: one the neuron follows no longer
+        is asked of no relay, so a relay taken since cannot have delivered it."""
         mine = self.values.get(relay_url, {})
         streams = {s for r in held for s in self.values.get(r, {})}
+        if followed is not None:
+            streams &= set(followed)
         return any(mine.get(s, 0) < self.newest(s, held) for s in streams)
 
     def due(self, relay_url: str, reason: str) -> bool:

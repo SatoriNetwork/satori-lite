@@ -38,6 +38,22 @@ def test_a_stream_a_relay_never_delivered_puts_it_behind():
     assert watch.behind(B, [A, B])
 
 
+def test_a_stream_no_longer_followed_puts_no_relay_behind():
+    """A relay taken after the stream left is never sent it: without this it
+    was behind for ever, and so was every relay that took its place."""
+    watch, _ = _watch()
+    for relay in (A, B):
+        watch.delivered(relay, 'gold', 100)
+        watch.delivered(relay, 'bitcoin', 100)
+    watch.left(A)                      # A is replaced by C after gold left the list
+    watch.delivered(C, 'bitcoin', 160)
+    watch.delivered(B, 'bitcoin', 160)
+    assert watch.behind(C, [B, C])                      # as it was
+    assert not watch.behind(C, [B, C], {'bitcoin'})     # only what is followed counts
+    watch.delivered(B, 'bitcoin', 220)
+    assert watch.behind(C, [B, C], {'bitcoin'})         # a followed stream still does
+
+
 def test_a_relay_held_alone_is_never_behind_and_one_not_held_does_not_count():
     watch, _ = _watch()
     watch.delivered(A, 'gold', 100)
