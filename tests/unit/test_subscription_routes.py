@@ -69,3 +69,51 @@ def test_a_first_subscription_keeps_what_the_page_sent(client, neuron):
     row = _row(neuron)
     assert (row['name'], row['cadence_seconds'], row['tags'], row['relay_url']) == (
         'Gold', 3600, 'metal', 'wss://r1')
+
+
+# ── Two providers, one stream name ──────────────────────────────────
+
+def _both(client):
+    for provider in ('pub_a', 'pub_b'):
+        client.post('/api/network/subscribe',
+                    json={**GOLD, 'nostr_pubkey': provider, 'relay_url': 'wss://r1'})
+    assert client.post('/api/network/predict',
+                       json={'stream_name': 'gold', 'nostr_pubkey': 'pub_a'}).status_code == 200
+
+
+def test_predicting_another_providers_stream_of_the_same_name_is_refused(client, neuron):
+    _both(client)
+    r = client.post('/api/network/predict', json={'stream_name': 'gold', 'nostr_pubkey': 'pub_b'})
+    assert r.status_code == 400 and 'another provider' in r.get_json()['error']
+    assert neuron.networkDB.is_predicting('gold', 'pub_a')
+
+
+def test_stop_predicting_one_providers_stream_leaves_the_others_prediction(client, neuron):
+    _both(client)
+    client.post('/api/network/stop-predict', json={'stream_name': 'gold', 'nostr_pubkey': 'pub_b'})
+    assert neuron.networkDB.is_predicting('gold', 'pub_a')
+    assert (_row(neuron, provider='pub_a')['stopped_predicting'],
+            _row(neuron, provider='pub_b')['stopped_predicting']) == (0, 1)
+    assert neuron.calls == []                      # nothing tombstoned
+
+
+def test_unsubscribing_one_providers_stream_leaves_the_others_prediction(client, neuron):
+    _both(client)
+    client.post('/api/network/unsubscribe', json={'stream_name': 'gold', 'nostr_pubkey': 'pub_b'})
+    assert neuron.networkDB.is_predicting('gold', 'pub_a') and neuron.calls == []
+
+
+def test_stop_predicting_ends_the_prediction_of_the_stream_named(client, neuron):
+    _both(client)
+    client.post('/api/network/stop-predict', json={'stream_name': 'gold', 'nostr_pubkey': 'pub_a'})
+    assert not neuron.networkDB.is_predicting('gold', 'pub_a')
+    assert neuron.calls == [('tombstone', 'gold_pred')]
+    assert _row(neuron, provider='pub_a')['stopped_predicting'] == 1
+
+
+def test_stop_predicting_with_no_provider_named_stops_the_one_predicted(client, neuron):
+    _both(client)
+    client.post('/api/network/stop-predict', json={'stream_name': 'gold'})   # an older page
+    assert not neuron.networkDB.is_predicting('gold', 'pub_a')
+    assert (_row(neuron, provider='pub_a')['stopped_predicting'],
+            _row(neuron, provider='pub_b')['stopped_predicting']) == (1, 0)

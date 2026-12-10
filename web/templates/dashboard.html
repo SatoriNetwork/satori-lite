@@ -3397,15 +3397,16 @@
         loadPublications();
     }
 
-    async function networkStopPredict(streamName, btn) {
+    async function networkStopPredict(streamName, pubkey, btn) {
         const sub = subsAllItems.find(
-            s => s.stream_name === streamName && s.central && s.active);
+            s => s.stream_name === streamName && s.provider_pubkey === pubkey
+                 && s.central && s.active);
         if (!await leavingNetworkStream(sub, 'stop')) return;
         if (btn) btnLoading(btn);
         await fetch('/api/network/stop-predict', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({stream_name: streamName})
+            body: JSON.stringify({stream_name: streamName, nostr_pubkey: pubkey})
         });
         loadNetworkSubscriptions();
         loadPublications();
@@ -3705,7 +3706,8 @@
             const isPredStream = s.stream_name.endsWith('_pred');
             const predictBtn = inactive ? '' : (s.predicting
                 ? '<button class="btn btn-sm btn-outline-warning ms-1" onclick="networkStopPredict(\'' +
-                  s.stream_name.replace(/'/g, "\\'") + '\', this)">Stop Predicting</button>'
+                  s.stream_name.replace(/'/g, "\\'") + "', '" +
+                  s.provider_pubkey.replace(/'/g, "\\'") + '\', this)">Stop Predicting</button>'
                 : isPredStream
                 ? '<button class="btn btn-sm btn-outline-secondary ms-1" disabled title="Cannot predict on a prediction stream">Predict</button>'
                 : '<button class="btn btn-sm btn-outline-info ms-1" onclick="networkPredict(\'' +

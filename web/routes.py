@@ -2759,9 +2759,12 @@ def register_routes(app):
             # Notify the provider so they stop encrypting for us (Fix G)
             startup.publishUnsubscribeSync(
                 data['stream_name'], data['nostr_pubkey'])
+        # Its prediction stream goes with it, unless that one predicts
+        # another provider's stream of the same name.
         pred_name = data['stream_name'] + '_pred'
-        startup.networkDB.remove_publication(pred_name)
-        startup.tombstonePublicationSync(pred_name)
+        if startup.networkDB.prediction_source(pred_name) in (data['nostr_pubkey'], None):
+            startup.networkDB.remove_publication(pred_name)
+            startup.tombstonePublicationSync(pred_name)
         return jsonify({'success': True})
 
     @app.route('/api/network/predict', methods=['POST'])
@@ -2784,7 +2787,14 @@ def register_routes(app):
                      if s['stream_name'] == stream_name
                      and s['provider_pubkey'] == provider_pubkey), None)
         pred_name = stream_name + '_pred'
-        startup.networkDB.set_stopped_predicting(stream_name, False)
+        # One prediction stream per name: taking it over would silently end
+        # the prediction of the other provider's stream (one of the Satori
+        # Network's, perhaps).
+        if startup.networkDB.prediction_source(pred_name) not in (provider_pubkey, None):
+            return jsonify({'error': (
+                f'This neuron already predicts a stream named {stream_name} '
+                'from another provider. Stop predicting that one first.')}), 400
+        startup.networkDB.set_stopped_predicting(stream_name, False, provider_pubkey)
         startup.networkDB.add_publication(
             stream_name=pred_name,
             name=f"Predictions for {sub.get('name') or stream_name}" if sub else f"Predictions for {stream_name}",
@@ -2807,9 +2817,14 @@ def register_routes(app):
         if not data or 'stream_name' not in data:
             return jsonify({'error': 'Missing stream_name'}), 400
         pred_name = data['stream_name'] + '_pred'
-        startup.networkDB.set_stopped_predicting(data['stream_name'], True)
-        startup.networkDB.remove_publication(pred_name)
-        startup.tombstonePublicationSync(pred_name)
+        # Whose stream of that name: the one named, else the one predicted.
+        provider_pubkey = (data.get('nostr_pubkey')
+                           or startup.networkDB.prediction_source(pred_name))
+        startup.networkDB.set_stopped_predicting(
+            data['stream_name'], True, provider_pubkey)
+        if startup.networkDB.prediction_source(pred_name) in (provider_pubkey, None):
+            startup.networkDB.remove_publication(pred_name)
+            startup.tombstonePublicationSync(pred_name)
         return jsonify({'success': True})
 
     @app.route('/api/network/publication/remove', methods=['POST'])

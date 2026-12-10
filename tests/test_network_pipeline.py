@@ -1609,6 +1609,20 @@ class TestAssignedStreams:
         streams = asyncio.run(planned._networkFollowed())
         assert streams == [(CENTRAL, 'bitcoin'), (CENTRAL, 'gold'), (CENTRAL, 'safetrade_sat')]
 
+    def test_a_prediction_of_another_providers_stream_of_that_name_is_left_alone(self, planned):
+        """`gold_pred` is one row: the user's prediction of another provider's
+        gold is neither taken over when central lists a gold nor removed when
+        central's gold leaves the list."""
+        planned.networkDB.subscribe({'stream_name': 'gold', 'nostr_pubkey': 'otherpub'}, 'ws://relay-x')
+        planned.networkDB.add_publication(
+            'gold_pred', source_stream_name='gold', source_provider_pubkey='otherpub')
+        self._central_lists(planned, 'bitcoin', 'gold')
+        self._pass(planned)
+        assert planned.networkDB.prediction_source('gold_pred') == 'otherpub'
+        self._central_lists(planned, 'bitcoin')
+        self._pass(planned)
+        assert planned.networkDB.prediction_source('gold_pred') == 'otherpub'
+
     def test_a_stream_that_leaves_the_list_is_unsubscribed_and_a_new_one_is_taken(self, planned):
         self._central_lists(planned, 'bitcoin', 'gold')
         self._pass(planned)

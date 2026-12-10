@@ -412,13 +412,22 @@ class NetworkDB:
         """, (int(time.time()), 1 if assigned else 0, stream_name, provider_pubkey))
         conn.commit()
 
-    def set_stopped_predicting(self, stream_name: str, stopped: bool):
+    def set_stopped_predicting(self, stream_name: str, stopped: bool,
+                               provider_pubkey: str = None):
         """The user's Stop Predicting (True) or Start Predicting (False) on a
-        subscribed stream: central's list does not predict a stopped one."""
+        subscribed stream: central's list does not predict a stopped one.
+        Given the provider, only that provider's stream of the name: another
+        provider may publish one with the same name."""
         conn = self._get_conn()
-        conn.execute(
-            "UPDATE subscriptions SET stopped_predicting = ? WHERE stream_name = ?",
-            (1 if stopped else 0, stream_name))
+        if provider_pubkey:
+            conn.execute(
+                "UPDATE subscriptions SET stopped_predicting = ? "
+                "WHERE stream_name = ? AND provider_pubkey = ?",
+                (1 if stopped else 0, stream_name, provider_pubkey))
+        else:
+            conn.execute(
+                "UPDATE subscriptions SET stopped_predicting = ? WHERE stream_name = ?",
+                (1 if stopped else 0, stream_name))
         conn.commit()
 
     def predicted_since(self, stream_name: str, provider_pubkey: str,
@@ -687,13 +696,31 @@ class NetworkDB:
             (stream_name,)
         ).fetchone()[0]
 
-    def remove_publication(self, stream_name: str):
-        """Soft-delete a publication."""
+    def remove_publication(self, stream_name: str,
+                           source_provider_pubkey: str = None):
+        """Soft-delete a publication. Given a source provider, only when the
+        publication predicts that provider's stream: `X_pred` is one row,
+        whichever provider's `X` it predicts."""
         conn = self._get_conn()
-        conn.execute(
-            "UPDATE publications SET active = 0 WHERE stream_name = ?",
-            (stream_name,))
+        if source_provider_pubkey:
+            conn.execute(
+                "UPDATE publications SET active = 0 "
+                "WHERE stream_name = ? AND source_provider_pubkey = ?",
+                (stream_name, source_provider_pubkey))
+        else:
+            conn.execute(
+                "UPDATE publications SET active = 0 WHERE stream_name = ?",
+                (stream_name,))
         conn.commit()
+
+    def prediction_source(self, pred_stream_name: str):
+        """The provider whose stream an active prediction publication
+        predicts, or None when there is no such publication."""
+        row = self._get_conn().execute(
+            "SELECT source_provider_pubkey FROM publications "
+            "WHERE stream_name = ? AND active = 1",
+            (pred_stream_name,)).fetchone()
+        return row[0] if row else None
 
     def is_predicting(self, source_stream_name: str,
                       source_provider_pubkey: str) -> bool:

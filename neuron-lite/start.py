@@ -526,7 +526,11 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 }, plan[0], True)
                 if sub is None or not sub['active']:
                     added.append(name)
-            if not await asyncio.to_thread(db.is_predicting, name, publisher):
+            # Not when the neuron predicts another provider's stream of the
+            # same name: the user chose that, and there is one `_pred` per name.
+            if (not await asyncio.to_thread(db.is_predicting, name, publisher)
+                    and await asyncio.to_thread(
+                        db.prediction_source, name + '_pred') is None):
                 await asyncio.to_thread(
                     db.add_publication,
                     stream_name=name + '_pred',
@@ -539,7 +543,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                     name not in listed
                     or (name not in chosen and not sub.get('stopped_predicting'))):
                 await asyncio.to_thread(db.unsubscribe, name, publisher, True)
-                await asyncio.to_thread(db.remove_publication, name + '_pred')
+                await asyncio.to_thread(
+                    db.remove_publication, name + '_pred', publisher)
                 left.append(name)
         if added or left:
             logging.info(
