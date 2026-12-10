@@ -344,6 +344,20 @@ class TestCheckFreshness:
         assert active is False
         assert last_obs is None
 
+    def test_a_time_that_is_not_a_number_is_not_active_and_does_not_raise(self, harness):
+        """One such stream used to fail the discovery of its whole relay."""
+        obs = make_observation(event_id='evt_odd')
+        obs.observation.timestamp = 'yesterday'
+
+        assert check_freshness(
+            harness, make_metadata(cadence_seconds=3600), obs) == (None, False)
+
+    def test_a_cadence_that_is_not_a_number_is_not_active_and_does_not_raise(self, harness):
+        obs = make_observation(event_id='evt_odd2')
+
+        assert check_freshness(
+            harness, make_metadata(cadence_seconds='hourly'), obs) == (None, False)
+
     def test_saves_observation_of_a_followed_stream(self, harness):
         harness.networkDB.subscribe({
             'stream_name': 'btc-price', 'nostr_pubkey': 'pub123'},

@@ -1052,7 +1052,12 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             else:
                 # Paid stream we can't decrypt: header timestamp still works
                 ts = event.created_at().as_secs()
-            result[key] = (ts, s.is_likely_active(ts))
+            # A relay's streams are anyone's: one whose time or cadence is not
+            # a number is not active, and the others are still looked at.
+            try:
+                result[key] = (ts, s.is_likely_active(ts))
+            except Exception:
+                result[key] = (None, False)
         return result
 
     # ── Central's other streams as inputs ────────────────────────────────
@@ -1606,7 +1611,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         """
         try:
             epoch = float(raw)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         if 946684800 < epoch < 4102444800:
             return epoch
