@@ -506,6 +506,38 @@ class TestRelayHunting:
         # Relay1 should have been disconnected (no matches)
         assert 'wss://relay1' in disconnected
 
+    def test_a_relay_that_carries_a_healthy_stream_is_kept_during_a_hunt(self, harness):
+        """The hunt for a stale stream visits every relay: one with none of
+        the hunted streams is let go, unless another subscription lives on it."""
+        subscribe(harness, 'btc-price', relay_url='wss://relay1')   # healthy
+        subscribe(harness, 'eth-price', relay_url='wss://relay2')   # stale, hunted
+        harness._networkFirstRun = False
+        harness.networkDB.save_observation(
+            'btc-price', 'pub123', '42000', event_id='evt_fresh',
+            seq_num=1, observed_at=int(time.time()) - 60)
+        harness.server.getRelays.return_value = [
+            {'relay_url': 'wss://relay1'},
+            {'relay_url': 'wss://relay3'},
+        ]
+        disconnected = []
+
+        async def mock_connect(url, cfg):
+            harness._networkClients[url] = make_mock_client(streams=[])
+            return harness._networkClients[url]
+
+        async def mock_disconnect(url):
+            disconnected.append(url)
+            harness._networkClients.pop(url, None)
+
+        harness._networkConnect = mock_connect
+        harness._networkDisconnect = mock_disconnect
+        harness._networkEnsureListener = mock.MagicMock()
+        harness._networkAnnouncePublications = mock.AsyncMock()
+
+        asyncio.run(harness._networkReconcile(mock_config_class()))
+
+        assert disconnected == ['wss://relay3']
+
     def test_connection_failure_skips_relay(self, harness):
         """Failed connection to a relay skips it and continues."""
         subscribe(harness, 'btc-price')

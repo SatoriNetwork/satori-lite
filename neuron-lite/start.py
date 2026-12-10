@@ -2688,9 +2688,9 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         """Relays we want persistent connections to.
 
         Active subscriptions pin their specific relay. Active publications
-        pin every known relay — the publisher broadcasts to all of them and
-        needs the connection alive between publishes to keep settlement /
-        tombstone listeners running and to stay discoverable.
+        pin every known relay: the publisher broadcasts to all of them and
+        needs the connection alive between publishes to keep its listeners
+        running and to stay discoverable.
 
         With central's relay plan: the relays held from it, the relay of
         each subscription that is not to one of central's streams (those
@@ -2889,6 +2889,21 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         if not hunting:
             return
 
+        followed = {(s['stream_name'], s['provider_pubkey']) for s in desired}
+
+        async def carries_another(relay_url: str) -> bool:
+            """Whether the relay is held, or carries a subscription that is
+            not being hunted. Such a relay is kept though it has none of the
+            hunted streams: leaving it would silence a healthy stream."""
+            if relay_url in self._networkHeld:
+                return True
+            subs = await asyncio.to_thread(self.networkDB.get_active)
+            return any(
+                s.get('relay_url') == relay_url
+                and (s['stream_name'], s['provider_pubkey']) in followed
+                and s['stream_name'] not in hunting
+                for s in subs)
+
         # Get relay list from central, fall back to known relays from DB
         import random
         try:
@@ -2926,7 +2941,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                      if not int(hunting[m.stream_name].get(
                          'price_per_obs', 0) or 0) > 0])
             except Exception:
-                if relay_url not in self._networkHeld:
+                if not await carries_another(relay_url):
                     await self._networkDisconnect(relay_url)
                 continue
 
@@ -2971,7 +2986,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 self._networkEnsureListener(relay_url)
                 # Announce our publications to this relay
                 await self._networkAnnouncePublications(relay_url)
-            elif relay_url not in self._networkHeld:
+            elif not await carries_another(relay_url):
                 # Disconnect if this relay had nothing we needed
                 await self._networkDisconnect(relay_url)
 
