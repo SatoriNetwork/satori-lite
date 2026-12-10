@@ -2702,8 +2702,31 @@ def register_routes(app):
                 startup.marketBuySync(server_stream, wallet_key)
             except Exception as e:
                 return jsonify({'error': str(e)}), 400
-        relay_url = data.get('relay_url', '')
-        startup.networkDB.subscribe(data, relay_url)
+        # What is kept of the stream: what discovery lists for it, else what
+        # the page sent, else what an earlier subscription holds. A
+        # Resubscribe sends the keys only, and must not blank the rest: with
+        # no cadence the stream would never be seen as stale again.
+        earlier = next(
+            (s for s in startup.networkDB.get_all()
+             if s['stream_name'] == stream_name and s['provider_pubkey'] == nostr_pubkey),
+            None) or {}
+        given = lambda d: {k: v for k, v in (d or {}).items() if v not in (None, '')}
+        stream = {
+            'name': earlier.get('name') or '',
+            'description': earlier.get('description') or '',
+            'cadence_seconds': earlier.get('cadence_seconds'),
+            'price_per_obs': earlier.get('price_per_obs') or 0,
+            'encrypted': earlier.get('encrypted'),
+            'tags': [t for t in (earlier.get('tags') or '').split(',') if t],
+            **given(data),
+            **given(server_stream),
+            'stream_name': stream_name,
+            'nostr_pubkey': nostr_pubkey,
+        }
+        if isinstance(stream['tags'], str):
+            stream['tags'] = [t for t in stream['tags'].split(',') if t]
+        relay_url = data.get('relay_url') or earlier.get('relay_url') or ''
+        startup.networkDB.subscribe(stream, relay_url)
         startup.refreshFollowedSync()
 
         return jsonify({'success': True})
