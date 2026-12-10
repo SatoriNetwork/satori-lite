@@ -3465,27 +3465,40 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self.server = SatoriServerClient(self.alias)
 
     def authWithCentral(self):
-        """Register peer with central-lite server."""
-        x = 30
-        attempt = 0
-        while True:
-            attempt += 1
-            try:
-                # Register the alias, with the wallet's link once there is
-                # one (made when the wallet is unlocked, kept beside the keys)
-                answer = self.server.checkin(
-                    walletLink=readWalletLink(),
-                    nostrPubkey=self.nostrPubkey,
-                    version=VERSION)
-                self.linkedWalletAddress = answer.get('walletAddress')
+        """Register the peer with central. Central being unreachable does not
+        hold the start (relays, the engine and the pages work without it):
+        the registration is then tried again in the background until central
+        takes it, so a neuron started during an outage is not unknown to
+        central until its next restart."""
+        if not self._registerWithCentral():
+            threading.Thread(
+                target=self._registerUntilTaken, daemon=True).start()
 
-                logging.info("authenticated with central-lite", color="green")
-                break
-            except Exception as e:
-                logging.warning(f"connecting to central err: {e}")
-            x = x * 1.5 if x < 60 * 60 * 6 else 60 * 60 * 6
-            logging.warning(f"trying again in {x}")
-            time.sleep(x)
+    def _registerWithCentral(self) -> bool:
+        try:
+            # Register the alias, with the wallet's link once there is
+            # one (made when the wallet is unlocked, kept beside the keys)
+            answer = self.server.checkin(
+                walletLink=readWalletLink(),
+                nostrPubkey=self.nostrPubkey,
+                version=VERSION)
+        except Exception as e:
+            logging.warning(f"connecting to central err: {e}")
+            return False
+        if not answer.get('registered', True):
+            return False
+        self.linkedWalletAddress = answer.get('walletAddress')
+        logging.info("authenticated with central-lite", color="green")
+        return True
+
+    def _registerUntilTaken(self) -> None:
+        wait = 30
+        while True:
+            logging.warning(f"central did not take the registration, trying again in {int(wait)} s")
+            time.sleep(wait)
+            if self._registerWithCentral():
+                return
+            wait = min(wait * 1.5, 60 * 60 * 6)
 
     def getBalance(self, currency: str = 'currency') -> float:
         return self.balances.get(currency, 0)
