@@ -80,6 +80,26 @@ _startup_instance = None
 _session_wallets = {}
 _wallet_lock = Lock()
 
+# Wrong passphrases at the login page, for the whole neuron (behind Docker
+# every visitor has the same address): past the limit the page waits.
+WRONG_PASSPHRASE_LIMIT = 10
+WRONG_PASSPHRASE_WINDOW = 60
+_wrong_passphrases: list = []
+
+
+def _too_many_wrong_passphrases() -> bool:
+    since = time.time() - WRONG_PASSPHRASE_WINDOW
+    _wrong_passphrases[:] = [t for t in _wrong_passphrases if t > since]
+    return len(_wrong_passphrases) >= WRONG_PASSPHRASE_LIMIT
+
+
+def _wrong_passphrase() -> None:
+    """Count a wrong guess, and keep nothing of it: the wallet manager made
+    for the guess would otherwise stay for as long as the neuron runs."""
+    _wrong_passphrases.append(time.time())
+    if not session.get('wallet_open'):
+        cleanup_session_wallet(session.get('session_id'))
+
 # JWT authentication lock to prevent concurrent login attempts
 _auth_lock = Lock()
 
@@ -539,6 +559,10 @@ def register_routes(app):
         if request.method == 'POST':
             password = request.form.get('password', '')
 
+            if _too_many_wrong_passphrases():
+                flash('Too many wrong passphrases. Wait a minute, then try again.', 'error')
+                return render_login(), 429
+
             # Get session-specific wallet manager
             wallet_manager = get_or_create_session_wallet()
             if wallet_manager:
@@ -550,15 +574,18 @@ def register_routes(app):
                     # If wrong password, decryption fails silently and the wallet remains encrypted
                     if wallet is None:
                         flash('Error: Could not open wallet', 'error')
+                        _wrong_passphrase()
                     elif not wallet.isDecrypted:
                         # Wrong password - the wallet is still encrypted
                         flash('Error: Invalid passphrase', 'error')
+                        _wrong_passphrase()
                     else:
                         # Successfully decrypted - the wallet stays unlocked for this session
                         _wallet_unlocked(wallet_manager, password)
                         return redirect(url_for('dashboard'))
                 except Exception as e:
                     flash(f'Error: Invalid passphrase or wallet error', 'error')
+                    _wrong_passphrase()
             else:
                 # For testing without a wallet
                 if app.config.get('TESTING'):
