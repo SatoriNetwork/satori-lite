@@ -1417,6 +1417,27 @@ class _Publishes:
         return self.takes
 
 
+class TestUnsubscribeWhileRelaysChange:
+
+    def test_a_relay_leaving_meanwhile_does_not_stop_the_others_being_told(self, harness):
+        told = []
+
+        class _Relay:
+            def __init__(self, url):
+                self.url = url
+
+            async def unsubscribe_datastream(self, stream_name, provider_pubkey):
+                told.append(self.url)
+                # the watch lets another relay go while this one is waited on
+                harness._networkClients.pop('ws://relay-b', None)
+                await asyncio.sleep(0)
+
+        for n in ('a', 'b', 'c'):
+            harness._networkClients[f'ws://relay-{n}'] = _Relay(f'ws://relay-{n}')
+        asyncio.run(harness._publishUnsubscribeNow('gold', 'pub123'))
+        assert told == ['ws://relay-a', 'ws://relay-b', 'ws://relay-c']
+
+
 class TestSending:
 
     def _publish(self, h, value='1.5'):

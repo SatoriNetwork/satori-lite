@@ -2213,7 +2213,9 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self, stream_name: str, provider_pubkey: str
     ) -> None:
         """Publish unsubscribe to all connected relays."""
-        for relay_url, client in self._networkClients.items():
+        # A copy: relays come and go while this waits on each of them, and a
+        # dictionary that changes under the loop would end it half way.
+        for relay_url, client in list(self._networkClients.items()):
             try:
                 await client.unsubscribe_datastream(
                     stream_name, provider_pubkey)
@@ -2789,7 +2791,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         if loop is None or loop.is_closed():
             return
         async def _request():
-            for client in self._networkClients.values():
+            for client in list(self._networkClients.values()):
                 try:
                     await client.request_access(
                         stream_name=stream_name,
