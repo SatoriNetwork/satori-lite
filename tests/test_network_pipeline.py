@@ -1432,6 +1432,15 @@ class TestSending:
         asyncio.run(harness._networkResendUnsent())
         assert harness._networkUnsent == {} and down.sent == [1, 1]   # the same value, the same seq
 
+    def test_it_is_sent_again_with_no_relay_plan_from_central_too(self, harness):
+        harness.networkDB.add_publication('gold_pred')
+        down = harness._networkClients['ws://relay-a'] = _Publishes(takes=False)
+        self._publish(harness)
+        down.takes = True
+        assert not harness._networkPlanRelays()
+        asyncio.run(harness._networkWatchHeld(None))
+        assert harness._networkUnsent == {} and down.sent == [1, 1]
+
     def test_only_the_newest_value_of_a_stream_is_kept_for_sending_again(self, harness):
         harness.networkDB.add_publication('gold_pred')
         down = harness._networkClients['ws://relay-a'] = _Publishes(takes=False)

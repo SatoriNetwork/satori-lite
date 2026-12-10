@@ -608,6 +608,9 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         from satorineuron.relay_watch import FILL_EVERY
         plan = self._networkPlanRelays()
         if not plan:
+            # No list from central, so no relay to watch; what no relay took
+            # is still sent again.
+            await self._networkResendUnsent()
             return
         watch = self._networkWatch
         publisher = self._networkPlan.get('publisher')
