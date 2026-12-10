@@ -118,3 +118,34 @@ def test_status_names_no_docker(tmp_path, monkeypatch):
     status = LocalRelayManager(DummyStartup()).status()
     assert status['running'] is False
     assert [key for key in status if 'docker' in key] == []
+
+
+def test_a_relay_that_has_exited_is_not_alive(tmp_path):
+    """A process this one started stays a zombie until waited for, and a
+    zombie answers a signal: it counted as running, and stopping it waited
+    its full eight seconds."""
+    import sys
+    import time
+    child = subprocess.Popen([sys.executable, '-c', 'pass'])
+    pid = child.pid
+    deadline = time.time() + 5
+    while time.time() < deadline and LocalRelayManager._is_process_alive(pid):
+        time.sleep(0.05)
+    assert not LocalRelayManager._is_process_alive(pid)
+
+
+def test_saving_the_mode_that_runs_already_restarts_the_relay(tmp_path, monkeypatch):
+    """The running relay holds the port the new one binds: without stopping it
+    first the save reported "cannot bind to port" beside a healthy relay."""
+    monkeypatch.setattr(LocalRelayManager, '_mode_dir', lambda self, mode: tmp_path / mode)
+    manager = LocalRelayManager(DummyStartup())
+    steps = []
+    monkeypatch.setattr(manager, 'desired_mode', lambda: 'public')
+    monkeypatch.setattr(manager, '_refresh_ports', lambda: None)
+    monkeypatch.setattr(manager, '_port_conflicts', lambda: {'public': None, 'private': None})
+    monkeypatch.setattr(manager, '_stop_mode_process', lambda mode: steps.append(('stop', mode)))
+    monkeypatch.setattr(manager, '_write_mode_assets', lambda mode: steps.append(('write', mode)))
+    monkeypatch.setattr(manager, '_start_mode_process', lambda mode: steps.append(('start', mode)))
+    monkeypatch.setattr(manager, 'status', lambda: {'running': True})
+    manager._ensure_state_locked()
+    assert steps == [('stop', 'private'), ('stop', 'public'), ('write', 'public'), ('start', 'public')]

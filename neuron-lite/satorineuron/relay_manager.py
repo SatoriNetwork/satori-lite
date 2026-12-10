@@ -193,6 +193,9 @@ class LocalRelayManager:
             color='blue')
         other_mode = 'private' if mode == 'public' else 'public'
         self._stop_mode_process(other_mode)
+        # The wanted mode's own relay too, when it runs already: it holds the
+        # port the new one must bind, and it reads its settings only at start.
+        self._stop_mode_process(mode)
         self._write_mode_assets(mode)
         self._start_mode_process(mode)
         status = self.status()
@@ -283,6 +286,13 @@ class LocalRelayManager:
     def _is_process_alive(pid: int | None) -> bool:
         if not pid:
             return False
+        # A relay this process started and that has exited stays a zombie
+        # until it is waited for, and a zombie still answers a signal.
+        try:
+            if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                return False
+        except OSError:
+            pass  # not a child of this process (started before a restart)
         try:
             os.kill(pid, 0)
             return True
