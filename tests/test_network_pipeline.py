@@ -1438,6 +1438,67 @@ class TestUnsubscribeWhileRelaysChange:
         assert told == ['ws://relay-a', 'ws://relay-b', 'ws://relay-c']
 
 
+class TestDataSources:
+
+    def test_slots_missed_meanwhile_are_passed_over_not_fetched_one_after_another(self, harness, monkeypatch):
+        """After the machine slept, or a publish that took longer than the
+        cadence, the worker fetched once for every slot it had missed."""
+        clock = [1_000_000.0]
+        fetches = []
+        monkeypatch.setattr(start.time, 'time', lambda: clock[0])
+
+        async def sleep(seconds):
+            clock[0] += seconds
+        monkeypatch.setattr(start.asyncio, 'sleep', sleep)
+
+        async def fetch(src):
+            fetches.append(clock[0])
+            if len(fetches) == 1:
+                clock[0] += 8 * 3600        # the machine slept through 480 slots
+            if len(fetches) == 4:
+                raise asyncio.CancelledError
+        harness._networkFetchOneDataSource = fetch
+
+        src = {'stream_name': 'gold', 'cadence_seconds': 60, 'offset_seconds': 0}
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(harness._networkDataSourceWorker(src, {}))
+        # one fetch a minute again after the sleep, not 480 at once
+        assert [round(b - a) for a, b in zip(fetches[1:], fetches[2:])] == [60, 60]
+        assert fetches[1] - fetches[0] >= 8 * 3600
+
+    def test_an_edited_source_gets_a_new_worker_though_its_cadence_is_the_same(self, harness, monkeypatch):
+        harness._dataSourceTasks = {}
+        harness.networkDB.add_publication('gold')
+        harness.networkDB.add_data_source(
+            'gold', url='https://old.example/price', cadence_seconds=60,
+            parser_type='json_path', parser_config='price')
+        started = []
+        real_sleep = asyncio.sleep
+        passes = []
+
+        async def worker(src, pub):
+            started.append(src['url'])
+            await asyncio.Event().wait()
+        harness._networkDataSourceWorker = worker
+
+        async def sleep(seconds):
+            passes.append(seconds)
+            await real_sleep(0)
+            if len(passes) == 1:      # unchanged at the second pass
+                return
+            if len(passes) == 2:      # edited before the third
+                harness.networkDB.add_data_source(
+                    'gold', url='https://new.example/price', cadence_seconds=60,
+                    parser_type='json_path', parser_config='price')
+                return
+            raise asyncio.CancelledError
+        monkeypatch.setattr(start.asyncio, 'sleep', sleep)
+
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(harness._networkDataSourceManager())
+        assert started == ['https://old.example/price', 'https://new.example/price']
+
+
 class TestTombstone:
 
     def test_it_runs_on_the_network_loop_not_one_of_its_own(self, harness):

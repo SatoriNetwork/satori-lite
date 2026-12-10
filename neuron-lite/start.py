@@ -160,7 +160,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self._accessRequestListeners: dict = {}  # relay_url -> asyncio.Task
         self._marketListeners: dict = {}  # relay_url -> asyncio.Task (paid-stream subscriptions + payments)
         self.market = None  # satorineuron.market.Market, on the network loop
-        self._dataSourceTasks: dict = {}  # stream_name -> (asyncio.Task, cadence)
+        self._dataSourceTasks: dict = {}  # stream_name -> (asyncio.Task, the settings it fetches with)
         self._networkFirstRun: bool = True
         self.networkStreams: list = []  # All discovered streams across relays
         self._networkDiscovering: bool = False  # a discovery run is under way
@@ -2444,16 +2444,21 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
 
                 # Spawn or respawn tasks
                 for sn, (src, pub) in desired.items():
-                    cadence = src['cadence_seconds']
+                    # What a worker fetches with: it holds the row it was
+                    # started with, so an edit of any of these (a new URL, a
+                    # rotated key in the headers) needs a new worker.
+                    settings = tuple(src.get(k) for k in (
+                        'url', 'method', 'headers', 'cadence_seconds',
+                        'offset_seconds', 'parser_type', 'parser_config'))
                     existing = self._dataSourceTasks.get(sn)
                     if existing is not None:
-                        task, prev_cadence = existing
-                        if not task.done() and prev_cadence == cadence:
+                        task, prev_settings = existing
+                        if not task.done() and prev_settings == settings:
                             continue  # healthy, no change
-                        task.cancel()  # crashed or cadence changed
+                        task.cancel()  # crashed or edited
                     new_task = asyncio.create_task(
                         self._networkDataSourceWorker(src, pub))
-                    self._dataSourceTasks[sn] = (new_task, cadence)
+                    self._dataSourceTasks[sn] = (new_task, settings)
 
             except Exception as e:
                 logging.error(f'Network data source manager error: {e}')
@@ -2491,6 +2496,11 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             await asyncio.sleep(delay)
             await self._networkFetchOneDataSource(src)
             next_fire += cadence
+            # Slots missed meanwhile (the machine slept, a publish took
+            # longer than the cadence) are passed over, not fetched one
+            # after another: they would all be the same value, now.
+            while next_fire <= time.time():
+                next_fire += cadence
 
     async def _networkFetchOneDataSource(self, src: dict):
         """Fetch, parse, and publish a single data source once.
