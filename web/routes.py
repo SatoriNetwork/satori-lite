@@ -522,6 +522,7 @@ def register_routes(app):
         """Keep the unlocked wallet's password in the session and register
         the alias (with the wallet's link) with the Satori Network."""
         session['wallet_open'] = True
+        session.pop('logged_out', None)
 
         # The password, encrypted under the server's key, to check it again
         # before showing a key
@@ -551,9 +552,26 @@ def register_routes(app):
             return redirect(url_for('wallet_setup'))
 
         # The page is reachable from the local network, so nobody is let in
-        # without the passphrase. (An older install kept it in config.yaml
-        # and a visit to this page used to unlock the wallet with it.)
+        # without the passphrase, unless the person chose otherwise: with
+        # `auto login: true` in config.yaml, beside the passphrase, a visit
+        # unlocks the wallet. Off by default, and not straight after a Logout
+        # (the page would log back in at once).
         if request.method == 'GET':
+            from satorineuron import config
+            if config.autoLogin() and not session.get('logged_out'):
+                wallet_manager = get_or_create_session_wallet()
+                try:
+                    password = config.walletPassword()
+                    wallet = wallet_manager.openWallet(password=password, create=True)
+                    if wallet and wallet.isDecrypted:
+                        _wallet_unlocked(wallet_manager, password)
+                        logger.info("Logged in with the passphrase kept in config.yaml (auto login is on)")
+                        return redirect(url_for('dashboard'))
+                except Exception as e:
+                    logger.warning(f"Auto login failed: {e}")
+                # The passphrase in config.yaml did not open the wallet:
+                # nothing is kept of the try, and the form is shown.
+                cleanup_session_wallet(session.get('session_id'))
             return render_login()
 
         if request.method == 'POST':
@@ -658,6 +676,7 @@ def register_routes(app):
             cleanup_session_wallet(session_id)
 
         session.clear()
+        session['logged_out'] = True      # auto login, when on, waits for the passphrase
         return redirect(url_for('login'))
 
     @app.route('/dashboard')

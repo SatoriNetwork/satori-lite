@@ -118,6 +118,14 @@ def walletPassword():
     return get().get('wallet password') or get().get('vault password')
 
 
+def autoLogin() -> bool:
+    ''' whether a visit to the login page unlocks the wallet with the password
+    kept in the config. Off unless the person wrote `auto login: true`: the
+    page is reachable from the local network, so with it on anyone there who
+    opens the page has the unlocked wallet. '''
+    return get().get('auto login') is True and bool(walletPassword())
+
+
 def defaultSource():
     return get().get(verbose('defaultSource'), 'streamr')
 

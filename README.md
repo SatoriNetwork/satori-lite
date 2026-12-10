@@ -242,6 +242,20 @@ either point the proxy at `https://localhost:24601` without verifying the
 certificate, or set `ui https: false` in `config/config.yaml` and restart to
 serve plain HTTP to the proxy.
 
+The login page asks for the wallet's passphrase. A neuron can be told to unlock
+by itself instead: write the passphrase and `auto login: true` in
+`config/config.yaml` and restart.
+
+```yaml
+wallet password: your passphrase
+auto login: true
+```
+
+It is off unless both lines are there. With it on, anyone who can open the
+page (everyone on the same network, unless the port is closed as above) has
+the unlocked wallet, and the passphrase sits in a file in plain text. After a
+Logout the page asks for the passphrase again in that browser.
+
 The interactive CLI can be used for wallet inspection and management, and
 operational commands:
 

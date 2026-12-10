@@ -43,8 +43,14 @@ def page():
         yield client
 
 
+def _config(passphrase, **settings):
+    """config.yaml holding this passphrase and these settings."""
+    held = {'wallet password': passphrase, **settings}
+    return mock.patch('satorineuron.config.get', return_value=held)
+
+
 def test_a_visit_to_the_login_page_unlocks_nothing_though_config_holds_the_passphrase(page):
-    with mock.patch('satorineuron.config.walletPassword', return_value='right'):
+    with _config('right'):
         r = page.get('/login')
     assert r.status_code == 200 and b'password' in r.data.lower()
     assert page.made == []                                   # no wallet was opened
@@ -82,3 +88,46 @@ def test_the_session_cookie_is_not_sent_with_another_sites_requests(page):
         r = page.post('/login', data={'password': 'right'})
     cookie = next(h for h in r.headers.getlist('Set-Cookie') if h.startswith('satori_session_'))
     assert 'SameSite=Lax' in cookie and 'HttpOnly' in cookie
+
+
+# ── Auto login: a setting, off unless config.yaml says `auto login: true` ──
+
+def test_with_auto_login_on_a_visit_unlocks_with_the_passphrase_in_config(page):
+    with _config('right', **{'auto login': True}), \
+            mock.patch.object(page.routes, 'ensure_peer_registered', return_value=None):
+        r = page.get('/login')
+        assert r.status_code == 302 and r.headers['Location'].endswith('/dashboard')
+        assert page.made[0].asked == ['right'] and len(page.routes._session_wallets) == 1
+
+
+@pytest.mark.parametrize('setting', ['true', 1, 'yes', False, None])
+def test_only_the_setting_written_as_true_turns_it_on(page, setting):
+    with _config('right', **{'auto login': setting}):
+        assert page.get('/login').status_code == 200
+    assert page.made == []
+
+
+def test_auto_login_with_no_passphrase_in_config_shows_the_form(page):
+    with mock.patch('satorineuron.config.get', return_value={'auto login': True}):
+        assert page.get('/login').status_code == 200
+    assert page.made == []
+
+
+def test_auto_login_with_a_wrong_passphrase_shows_the_form_and_keeps_nothing(page):
+    with _config('wrong', **{'auto login': True}):
+        r = page.get('/login')
+    assert r.status_code == 200 and b'password' in r.data.lower()
+    assert page.routes._session_wallets == {}
+    assert page.get('/dashboard').status_code == 302
+
+
+def test_after_a_logout_the_page_asks_for_the_passphrase_though_auto_login_is_on(page):
+    with _config('right', **{'auto login': True}), \
+            mock.patch.object(page.routes, 'ensure_peer_registered', return_value=None), \
+            mock.patch.object(page.routes, '_wrong_passphrases', []):
+        assert page.get('/login').status_code == 302          # in, by itself
+        assert page.get('/logout').status_code == 302
+        assert page.get('/login').status_code == 200          # the form, not back in
+        assert page.routes._session_wallets == {}
+        # typing the passphrase lets in, and a later visit unlocks by itself again
+        assert page.post('/login', data={'password': 'right'}).status_code == 302
