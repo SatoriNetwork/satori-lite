@@ -2183,20 +2183,23 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 if self._networkUnsent.get(stream_name, (None,))[0] is observation:
                     del self._networkUnsent[stream_name]
 
-    def publishObservation(self, stream_name: str, value):
+    def publishObservation(self, stream_name: str, value) -> bool:
         """Publish an observation from a sync context (e.g. Flask route, engine).
 
-        Broadcasts to all connected relays. Non-blocking.
+        Broadcasts to all connected relays. Non-blocking. False when the
+        value was not taken (the network client is not running yet), so the
+        caller can say so instead of reporting a value that went nowhere.
         """
         if not hasattr(self, '_networkSecretHex'):
-            return
+            return False
         loop = getattr(self, '_networkLoop', None)
         if loop is None or loop.is_closed():
-            logging.warning('Network: cannot publish — network loop not running')
-            return
+            logging.warning('Network: cannot publish, the network loop is not running')
+            return False
         asyncio.run_coroutine_threadsafe(
             self._networkPublishObservation(stream_name, value),
             loop)
+        return True
 
     def publishUnsubscribeSync(
         self, stream_name: str, provider_pubkey: str

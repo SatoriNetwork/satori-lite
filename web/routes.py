@@ -3156,7 +3156,10 @@ def register_routes(app):
         if not pub:
             return jsonify({'error': f'No active publication: {stream_name}'}), 404
         try:
-            startup.publishObservation(stream_name, value)
+            if startup.publishObservation(stream_name, value) is False:
+                return jsonify({'error': (
+                    'The neuron is not connected to the network yet, '
+                    'the value was not published. Try again shortly.')}), 503
             return jsonify({'success': True, 'stream_name': stream_name})
         except Exception as e:
             logger.error(f"Publish error: {e}")

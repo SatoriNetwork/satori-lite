@@ -58,3 +58,13 @@ def test_with_central_down_the_start_goes_on_and_the_registration_is_tried_until
     started[0]()                              # what the background thread does
     assert len(fake.asked) == 3 and fake.linkedWalletAddress == '0xabc'
     assert waits == [30, 45]
+
+
+def test_publishing_says_whether_the_value_was_taken():
+    """publishObservation hands the value to the network loop: with no loop
+    it says so (the route answers 503 instead of success)."""
+    fake = types.SimpleNamespace()
+    assert StartupDag.publishObservation(fake, 'rain', 3) is False      # no keys yet
+    fake._networkSecretHex = 'k'
+    fake._networkLoop = None
+    assert StartupDag.publishObservation(fake, 'rain', 3) is False      # no loop

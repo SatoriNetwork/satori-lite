@@ -117,3 +117,15 @@ def test_stop_predicting_with_no_provider_named_stops_the_one_predicted(client, 
     assert not neuron.networkDB.is_predicting('gold', 'pub_a')
     assert (_row(neuron, provider='pub_a')['stopped_predicting'],
             _row(neuron, provider='pub_b')['stopped_predicting']) == (1, 0)
+
+
+# ── Pushing a value to a publication ────────────────────────────────
+
+def test_a_pushed_value_the_neuron_could_not_take_is_not_reported_as_published(client, neuron):
+    neuron.networkDB.add_publication('rain')
+    neuron.publishObservation = lambda name, value: False     # no network loop yet
+    r = client.post('/api/network/publish', json={'stream_name': 'rain', 'value': 3})
+    assert r.status_code == 503 and 'not published' in r.get_json()['error']
+    neuron.publishObservation = lambda name, value: True
+    r = client.post('/api/network/publish', json={'stream_name': 'rain', 'value': 3})
+    assert r.status_code == 200 and r.get_json()['success'] is True
