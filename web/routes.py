@@ -452,7 +452,6 @@ def login_required(f):
             # Session keys missing (container restarted) - require re-login
             logger.info(f"Session wallet missing for {session_id} - forcing re-login")
             session.pop('wallet_open', None)
-            session['logged_out'] = True  # Prevent auto-login
             return redirect(url_for('login'))
 
         # Also validate the wallet is actually decrypted
@@ -461,7 +460,6 @@ def login_required(f):
             if not wallet_manager or not wallet_manager.wallet or not wallet_manager.wallet.isDecrypted:
                 logger.info(f"Session wallet not decrypted for {session_id} - forcing re-login")
                 session.pop('wallet_open', None)
-                session['logged_out'] = True  # Prevent auto-login
                 return redirect(url_for('login'))
 
         return f(*args, **kwargs)
@@ -504,7 +502,6 @@ def register_routes(app):
         """Keep the unlocked wallet's password in the session and register
         the alias (with the wallet's link) with the Satori Network."""
         session['wallet_open'] = True
-        session.pop('logged_out', None)  # Clear logout flag
 
         # The password, encrypted under the server's key, to check it again
         # before showing a key
@@ -533,31 +530,10 @@ def register_routes(app):
         if not check_wallet_file_exists():
             return redirect(url_for('wallet_setup'))
 
-        # Auto-login on GET if config password exists
+        # The page is reachable from the local network, so nobody is let in
+        # without the passphrase. (An older install kept it in config.yaml
+        # and a visit to this page used to unlock the wallet with it.)
         if request.method == 'GET':
-            # Skip auto-login if user just logged out explicitly
-            if session.get('logged_out'):
-                return render_login()
-
-            from satorineuron import config
-            config_password = config.walletPassword()
-
-            if config_password:
-                # Attempt auto-login with config password
-                wallet_manager = get_or_create_session_wallet()
-                if wallet_manager:
-                    try:
-                        wallet = wallet_manager.openWallet(password=config_password, create=True)
-
-                        if wallet and wallet.isDecrypted:
-                            _wallet_unlocked(wallet_manager, config_password)
-                            logger.info("Auto-login successful with config password")
-                            return redirect(url_for('dashboard'))
-                    except Exception as e:
-                        logger.warning(f"Auto-login failed: {e}")
-                        # Fall through to show login form
-
-            # No config password or auto-login failed - show login form
             return render_login()
 
         if request.method == 'POST':
@@ -654,9 +630,7 @@ def register_routes(app):
         if session_id:
             cleanup_session_wallet(session_id)
 
-        # Set flag before clearing to prevent auto-login
         session.clear()
-        session['logged_out'] = True
         return redirect(url_for('login'))
 
     @app.route('/dashboard')
