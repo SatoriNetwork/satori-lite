@@ -5,6 +5,7 @@ Minimal web interface for satori-lite functionality:
 - Wallet unlock/login
 - Dashboard with balance, rewards, lending, and pool management
 """
+import json
 import os
 import secrets
 from datetime import timedelta
@@ -57,6 +58,20 @@ def create_app(testing=False):
     # Register routes
     from web.routes import register_routes
     register_routes(app)
+
+    @app.after_request
+    def name_an_empty_error(response):
+        """Many routes answer {'error': str(e)}, and some failures have no
+        text (a timeout, mostly): the pages test the text and took an empty
+        one for success."""
+        if response.is_json:
+            data = response.get_json(silent=True)
+            if isinstance(data, dict) and data.get('error') == '':
+                data['error'] = (
+                    'The request did not finish (it may have timed out). '
+                    'Check the result before trying again.')
+                response.set_data(json.dumps(data))
+        return response
 
     return app
 

@@ -129,3 +129,19 @@ def test_a_pushed_value_the_neuron_could_not_take_is_not_reported_as_published(c
     neuron.publishObservation = lambda name, value: True
     r = client.post('/api/network/publish', json={'stream_name': 'rain', 'value': 3})
     assert r.status_code == 200 and r.get_json()['success'] is True
+
+
+# ── A failure with no text ──────────────────────────────────────────
+
+def test_a_failure_with_no_text_is_not_answered_as_an_empty_error(client, neuron):
+    """str() of a timeout is empty, and the pages read an empty error as
+    success: whatever route answers one, the text is filled in."""
+    import concurrent.futures
+
+    def timed_out(name, value):
+        raise concurrent.futures.TimeoutError()
+    neuron.networkDB.add_publication('rain')
+    neuron.publishObservation = timed_out
+    r = client.post('/api/network/publish', json={'stream_name': 'rain', 'value': 3})
+    body = r.get_json()
+    assert r.status_code >= 400 and 'did not finish' in body['error']
