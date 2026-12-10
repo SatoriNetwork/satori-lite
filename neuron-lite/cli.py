@@ -7,6 +7,7 @@ Provides commands to check balances and manage the wallet.
 import sys
 import os
 import time
+import codecs
 import tty
 import termios
 
@@ -140,10 +141,14 @@ def console_password_input(prompt: str = "") -> str:
         tty.setraw(fd)
 
         password = ""
+        # A character outside ASCII comes as several bytes: decoded one byte
+        # at a time each was dropped, and the password kept was not the one
+        # typed (nor the one the web UI takes).
+        decoder = codecs.getincrementaldecoder('utf-8')(errors='ignore')
 
         while True:
-            # Read one character
-            ch = os.read(fd, 1).decode('utf-8', errors='ignore')
+            # Read one byte; the decoder gives the character once it is whole
+            ch = decoder.decode(os.read(fd, 1))
 
             if ch == '\r' or ch == '\n':  # Enter
                 console_write('\r\n')
