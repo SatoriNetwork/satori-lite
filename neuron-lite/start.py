@@ -1355,8 +1355,9 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         """One step of exploring central's other streams as inputs: the
         streams models take are noted, the explored ones are put on the
         engine's hands, and one stream's past is read from the relays
-        (explore.nextLook). Returns whether the streams followed as inputs
-        changed.
+        (explore.nextLook: one that is due, else the one looked at longest
+        ago once that is a day ago). Returns whether the streams followed
+        as inputs changed.
 
         Only while central's streams come over relays (so only a neuron in
         central's rollout) and the engine is on Automatic with a model that
@@ -1389,12 +1390,16 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         # The streams a model forecasts with now.
         names = {uuid: name for name, uuid in uuids.items()}
         known = {}      # the streams it predicts that have a model now: the inputs it forecasts with
+        newly = set()   # inputs a model starts to use, followed from the end of this step
         for streamUuid, model in list(engine.streamModels.items()):
             taken = []
             if model.forecastsWith() == engines.NeighboursAdapter.__name__:
                 taken = [names[uuid] for uuid in model.extra.neighbours if uuid in names]
                 for name in taken:
-                    explored.setdefault(name, {})['used'] = now
+                    entry = explored.setdefault(name, {})
+                    if name not in predicted and now - (entry.get('used') or 0) >= explore.KEEP_FOLLOWING:
+                        newly.add(name)
+                    entry['used'] = now
             mine = names.get(streamUuid)
             if mine in predicted:
                 known[mine] = sorted(set(taken) - {mine})
@@ -1413,6 +1418,11 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                                 explore.hints(plan['streams'], predicted))
         if name is not None:
             self._networkExploreLook(engine, publisher, name, uuids[name], name in predicted, explored, now)
+        # An input a model starts to use is looked at once more at the next
+        # step, when it is followed: the values between its last look and
+        # the first one that comes over a relay.
+        for name in newly:
+            explored[name].pop('next', None)
         self.networkDB.set_meta(self.EXPLORE_META_KEY, json.dumps(explored))
         return self._networkSetInputs(explore.followed(explored, predicted, now) & set(listed))
 

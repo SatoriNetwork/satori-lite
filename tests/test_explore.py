@@ -43,10 +43,10 @@ class TestTheNextLook:
 
     def test_then_each_other_stream_in_the_neurons_own_order(self):
         others = explore.order(KEY, ['eth', 'gold', 'silver'])
-        explored = {'btc': {'next': NOW + WEEK}}
+        explored = {'btc': {'next': NOW + WEEK, 'looked': NOW}}
         for i, name in enumerate(others):
             assert self._next(explored=explored) == name
-            explored[name] = {'next': NOW + WEEK}
+            explored[name] = {'next': NOW + WEEK, 'looked': NOW}
         assert self._next(explored=explored) is None
         assert explore.order('b' * 64, LISTED) != explore.order(KEY, LISTED)    # another neuron, another order
 
@@ -55,23 +55,59 @@ class TestTheNextLook:
         last = others[-1]
         explored = {'btc': {'next': NOW + WEEK}}
         assert self._next(explored=explored) == others[0]
-        assert explore.nextLook(KEY, LISTED, {'btc'}, explored, NOW, hinted={last}) == last
-        assert explore.nextLook(KEY, LISTED, {'btc'}, {}, NOW, hinted={last}) == 'btc'      # its own streams still first
+        assert explore.nextLook(KEY, LISTED, {'btc'}, explored, NOW, hinted=[{last}]) == last
+        assert explore.nextLook(KEY, LISTED, {'btc'}, {}, NOW, hinted=[{last}]) == 'btc'      # its own streams still first
         explored[last] = {'next': NOW + WEEK}                                               # a hinted one not due
-        assert explore.nextLook(KEY, LISTED, {'btc'}, explored, NOW, hinted={last}) == others[0]
+        assert explore.nextLook(KEY, LISTED, {'btc'}, explored, NOW, hinted=[{last}]) == others[0]
 
     def test_the_hints_are_those_of_the_streams_it_predicts(self):
         streams = [{'name': 'btc', 'cadence_seconds': 3600, 'games': [], 'inputs': ['gold', 'eth', 'btc']},
                    {'name': 'eth', 'inputs': ['silver']}, {'name': 'gold'}, 'not a stream', {'name': 'silver', 'inputs': None}]
-        assert explore.hints(streams, {'btc'}) == {'gold', 'eth'}
-        assert explore.hints(streams, {'btc', 'eth'}) == {'gold', 'silver'}     # one it predicts is read anyway
-        assert explore.hints(streams, {'gold'}) == set() and explore.hints(None, {'btc'}) == set()
+        assert explore.hints(streams, {'btc'})[0] == {'gold', 'eth'}
+        assert explore.hints(streams, {'btc', 'eth'})[0] == {'gold', 'silver'}  # one it predicts is read anyway
+        assert explore.hints(streams, {'silver'}) == (set(), {'eth'}) and explore.hints(None, {'btc'}) == (set(), set())
+
+    def test_then_the_hints_one_step_further(self):
+        streams = [{'name': 'btc', 'inputs': ['gold']}, {'name': 'gold', 'inputs': ['oil', 'btc', 'rain']},
+                   {'name': 'wheat', 'inputs': ['btc', 'rain']}, {'name': 'rain', 'inputs': ['sun']}, {'name': 'oil'}]
+        # gold is hinted for btc; oil and rain are gold's inputs, wheat takes btc as an input. Not sun: two steps.
+        assert explore.hints(streams, {'btc'}) == ({'gold'}, {'oil', 'rain', 'wheat'})
+        assert explore.hints(streams, {'btc', 'oil'}) == ({'gold'}, {'rain', 'wheat'})
+        listed = ['btc', 'gold', 'oil', 'rain', 'wheat', 'sun', 'tin']
+        explored, looks = {}, []
+        for _ in listed:
+            looks.append(explore.nextLook(KEY, listed, {'btc'}, explored, NOW, explore.hints(streams, {'btc'})))
+            explored[looks[-1]] = {'next': NOW + WEEK}
+        assert looks[:2] == ['btc', 'gold'] and set(looks[2:5]) == {'oil', 'rain', 'wheat'}
+        assert looks[2:5] == explore.order(KEY, ['oil', 'rain', 'wheat']) and looks[5:] == explore.order(KEY, ['sun', 'tin'])
+
+    def test_an_input_a_model_uses_comes_before_the_hinted(self):
+        explored = {'btc': {'next': NOW + WEEK}, 'gold': {'used': NOW - HOUR}}
+        assert explore.nextLook(KEY, LISTED, {'btc'}, explored, NOW, hinted=[{'eth', 'silver'}]) == 'gold'
+        explored['gold']['used'] = NOW - WEEK                                   # no longer followed
+        assert explore.nextLook(KEY, LISTED, {'btc'}, explored, NOW, hinted=[{'silver'}]) == 'silver'
+
+    def test_with_none_due_the_one_looked_at_longest_ago_once_that_is_a_day(self):
+        explored = {name: {'next': NOW + WEEK, 'looked': NOW} for name in LISTED}
+        assert self._next(explored=explored, now=NOW + DAY - 1) is None
+        explored['gold']['looked'] = NOW - HOUR
+        explored['btc']['looked'] = NOW - 2 * HOUR                              # one it predicts as well
+        assert self._next(explored=explored, now=NOW + DAY - 2 * HOUR) == 'btc'
+        explored['btc']['looked'] = NOW + DAY - 2 * HOUR
+        assert self._next(explored=explored, now=NOW + DAY - 2 * HOUR) is None  # gold: 23 hours ago
+        assert self._next(explored=explored, now=NOW + DAY - HOUR) == 'gold'
+        # A due stream comes first, so a long list is read on as before.
+        explored['silver'] = {'next': NOW, 'looked': NOW}
+        assert self._next(explored=explored, now=NOW + DAY - HOUR) == 'silver'
+        # Looked at before the time of a look was noted: longest ago, in the neuron's own order.
+        old = {name: {'next': NOW + WEEK} for name in LISTED}
+        assert self._next(explored=old) == explore.order(KEY, LISTED)[0]
 
     def test_a_stream_is_due_when_its_time_has_come(self):
-        explored = {name: {'next': NOW + WEEK} for name in LISTED}
-        explored['gold'] = {'next': NOW + DAY, 'used': NOW}
+        explored = {name: {'next': NOW + WEEK, 'looked': NOW} for name in LISTED}
+        explored['gold'] = {'next': NOW + HOUR, 'looked': NOW, 'used': NOW}
         assert self._next(explored=explored) is None
-        assert self._next(explored=explored, now=NOW + DAY) == 'gold'
+        assert self._next(explored=explored, now=NOW + HOUR) == 'gold'
         assert self._next(explored=explored, now=NOW + WEEK) == 'btc'
         assert self._next(explored={**explored, 'eth': {'used': NOW}}) == 'eth'     # never looked at: due
 
@@ -105,17 +141,17 @@ class TestWhatALookGave:
         index = {'a': 500, 'b': 37}
         explored = {}
         explore.noted(explored, 'eth', None, {}, NOW)                   # no relay held has its history
-        assert explored == {'eth': {'next': NOW + DAY}}
+        assert explored == {'eth': {'next': NOW + DAY, 'looked': NOW}}
         explore.noted(explored, 'eth', index, {'a': 500}, NOW)          # not all of it came
-        assert explored['eth'] == {'next': NOW + DAY, 'seen': {'a': 500}}
+        assert explored['eth'] == {'next': NOW + DAY, 'looked': NOW, 'seen': {'a': 500}}
         explore.noted(explored, 'eth', index, {'b': 37}, NOW)           # now all of it
-        assert explored['eth'] == {'next': NOW + WEEK, 'seen': index}
+        assert explored['eth'] == {'next': NOW + WEEK, 'looked': NOW, 'seen': index}
         explore.noted(explored, 'eth', index, {}, NOW + WEEK)           # nothing changed: nothing asked, a week again
-        assert explored['eth'] == {'next': NOW + 2 * WEEK, 'seen': index}
+        assert explored['eth'] == {'next': NOW + 2 * WEEK, 'looked': NOW + WEEK, 'seen': index}
         explore.noted(explored, 'eth', {'b': 38, 'c': 1}, {'b': 38, 'c': 1}, NOW)   # a window left the index
         assert explored['eth']['seen'] == {'b': 38, 'c': 1}
         explore.noted(explored, 'eth', {'b': 38}, {'b': 30}, NOW)       # a piece older than its index: read again
-        assert explored['eth'] == {'next': NOW + DAY, 'seen': {'b': 30}}
+        assert explored['eth'] == {'next': NOW + DAY, 'looked': NOW, 'seen': {'b': 30}}
 
     def test_what_is_in_use_now(self):
         told = {'uses': {'btc': ['gold'], 'eth': ['rain'], 'oil': ['wheat']}}
@@ -295,7 +331,7 @@ class TestTheNeuronsStep:
         assert sorted(neuron.engine.inputs) == sorted(uuid(name) for name in others)
         assert all(len(held) == 3000 for held in neuron.engine.inputs.values())
         noted = json.loads(neuron.meta[StartupDag.EXPLORE_META_KEY])
-        assert noted['gold'] == {'next': NOW + WEEK, 'seen': neuron.relays.index('gold')}
+        assert noted['gold'] == {'next': NOW + WEEK, 'looked': NOW, 'seen': neuron.relays.index('gold')}
 
     def test_the_past_of_a_predicted_stream_goes_through_its_model(self, neuron):
         _hold(neuron.storage, 'btc', neuron.relays.rows['btc'][-500:])
@@ -322,7 +358,7 @@ class TestTheNeuronsStep:
             neuron.step()
         assert sorted(name for name, _ in neuron.relays.asked) == sorted(LISTED)    # each once, not at every step
         assert neuron.storage.rows == {} and neuron.engine.inputs == {}
-        assert neuron._networkExplored['gold'] == {'next': NOW + DAY}
+        assert neuron._networkExplored['gold'] == {'next': NOW + DAY, 'looked': NOW}
         neuron.relays, neuron.now = Relays(), NOW + DAY
         neuron.step()
         assert neuron.relays.asked[0][0] == 'btc' and neuron.storage.getStreamRowCount(uuid('btc')) == 3000
@@ -358,7 +394,7 @@ class TestTheNeuronsStep:
         neuron.engine.streamModels[uuid('btc')] = Model(neuron.storage, stores=False)
         _hold(neuron.storage, 'btc', neuron.relays.rows['btc'][-10:])
         neuron.step()
-        assert neuron._networkExplored['btc'] == {'next': NOW + DAY, 'seen': {}}
+        assert neuron._networkExplored['btc'] == {'next': NOW + DAY, 'looked': NOW, 'seen': {}}
         neuron.step()
         assert [name for name, _ in neuron.relays.asked].count('btc') == 1
         neuron.now = NOW + DAY
@@ -448,6 +484,40 @@ class TestTheNeuronsStep:
         for _ in range(4):
             neuron.step()
         assert [name for name, _ in neuron.relays.asked] == ['btc', others[-1], others[0], others[1]]
+
+    def test_a_day_later_each_stream_is_looked_at_again_one_a_step_and_only_what_grew_is_asked_for(self, neuron):
+        for _ in range(4):
+            neuron.step()
+        neuron.relays.asked.clear()
+        neuron.now = NOW + DAY - HOUR
+        assert neuron.step() is False and neuron.relays.asked == []         # not a day yet: no look
+        neuron.relays.rows['gold'].append((NOW + HOUR, 7.0))
+        neuron.now = NOW + DAY
+        for _ in range(6):
+            neuron.step()
+        asked = dict(neuron.relays.asked)
+        assert len(neuron.relays.asked) == 4 and set(asked) == set(LISTED)  # each once, then none till the next day
+        assert asked['gold'] == [piece('gold', NOW + HOUR)] and asked['silver'] == [] and asked['btc'] == []
+        assert neuron.storage.rows[uuid('gold')][NOW + HOUR] == 7.0
+        assert neuron.engine.inputs[uuid('gold')][-1] == NOW + HOUR         # and on the engine's hands
+        assert neuron._networkExplored['gold']['next'] == NOW + DAY + WEEK
+
+    def test_an_input_a_model_starts_to_use_is_looked_at_once_more_at_the_next_step(self, neuron):
+        for _ in range(4):
+            neuron.step()
+        neuron.relays.asked.clear()
+        neuron.now = NOW + 5 * HOUR                                         # gold's last look is 5 hours old
+        neuron.relays.rows['gold'] += [(NOW + h * HOUR, 9.0) for h in range(1, 6)]
+        neuron.engine.streamModels[uuid('btc')] = Model(uses=['gold'], name='NeighboursAdapter')
+        assert neuron.step() is True and neuron.relays.asked == []          # followed from here on; no look yet
+        _hold(neuron.storage, 'gold', [(NOW + 5 * HOUR + 1.0, 9.0)])        # its newest value comes over a relay
+        assert neuron.step() is False
+        assert neuron.relays.asked == [('gold', [piece('gold', NOW + HOUR)])]
+        held = sorted(neuron.storage.rows[uuid('gold')])
+        assert held[-5:] == [NOW + h * HOUR for h in range(1, 5)] + [NOW + 5 * HOUR + 1.0]     # the hole filled, none twice
+        for _ in range(3):
+            neuron.step()
+        assert len(neuron.relays.asked) == 1                                # once, not at every step
 
     def test_what_was_explored_is_on_the_engines_hands_again_after_a_restart(self, neuron):
         _hold(neuron.storage, 'gold', neuron.relays.rows['gold'][-200:])

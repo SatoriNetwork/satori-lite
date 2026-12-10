@@ -414,8 +414,14 @@ cadences, packed), the newest 5,500 cadences of a stream. A look
 the first relay held that has it, then in one request the pieces that do not
 hold what they held when last taken, and keeps the values that are not within
 30 s of one already held: so a value that came live is not kept twice, and a
-hole (hours the neuron was off) is filled. A stream is looked at again after a
+hole (hours the neuron was off) is filled. A stream is due again after a
 week, or after a day when no relay held had its history or not all of it came.
+At a step with no stream due, the stream looked at longest ago is looked at
+again once that is a day ago (the index and the piece that grew): where the
+list is short what is held is about a day fresh, where it is long the reading
+goes on as before, and the pace stays one look every 10 minutes. An input a
+model starts to use is looked at once more at the next step, which fills the
+hours between its last look and its first value over a relay.
 The values are kept in the engine's store and on the engine's hands with no
 model (`Engine.holdInput`, `Engine.inputs`). A stream that a model in use takes
 as an input is followed on the relays as an input alone (`_networkInputs`,
@@ -431,9 +437,12 @@ while in use, never at every step. A restart takes nothing back: a report is
 taken back only by a model that is there and takes no input, or when the
 neuron no longer predicts the stream. Central hands back, on a stream of its
 list, the `inputs` enough neurons reported for it (central-lite
-`src/utils/inputs.py`). A neuron uses such a hint for one thing: the hinted
-inputs of the streams it predicts are read from the relays before the other
-streams (`explore.hints`, `explore.nextLook`). Whether a model takes a hinted
+`src/utils/inputs.py`). A neuron uses the hints for one thing, the order of
+its reading (`explore.hints`, `explore.nextLook`): after the streams it
+predicts and the inputs its models use come the hinted inputs of the streams
+it predicts, then the streams one step further (the inputs hinted for those
+inputs, and the streams hinted to take one of its streams as an input), then
+the rest. Whether a model takes a hinted
 stream is still decided by its own check on the neuron's own data.
 
 **When TimesFM loads** (`adapters/timesfm/timesfm_adapter.py`). Building the

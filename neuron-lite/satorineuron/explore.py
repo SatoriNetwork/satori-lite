@@ -7,7 +7,9 @@ NeighboursAdapter), so the neuron gets to know the rest of central's list:
 - it reads their past from the relays it holds, one stream at a time and
   slowly, and keeps it in the engine's store (and the past of the streams it
   predicts). The streams' publisher stores that past there as an index and
-  pieces it signs (satorilib KIND_STREAM_HISTORY), so central is not asked;
+  pieces it signs (satorilib KIND_STREAM_HISTORY), so central is not asked.
+  With no stream due, the one looked at longest ago is looked at again, so
+  where the list is short what is held is at most about a day old;
 - the engine's search tries them as inputs of each stream it predicts;
 - a stream that a model in use takes as an input is followed on the relays as
   an input alone: its values are kept, with no model and no prediction of it;
@@ -23,7 +25,8 @@ import hashlib
 
 EXPLORE_EVERY = 600.0               # seconds between looks at a stream: the pace of the whole network's reading of history
 AGAIN_AFTER = 7 * 86400.0           # a stream is looked at again this long after a look that took all there was
-SOON = 86400.0                      # and this long after one that found no history of it, or not all of it
+SOON = 86400.0                      # and this long after one that found no history of it, or not all of it;
+                                    # with no stream due, one is looked at again once its last look is this old
 PIECES_A_LOOK = 20                  # pieces a look asks for: one request to a relay
 KEEP_FOLLOWING = 7 * 86400.0        # an input stays followed this long after a model last used it
 SAME_VALUE = 30.0                   # central's time of a value and the publisher's own may be seconds apart: one value
@@ -37,29 +40,46 @@ def order(key: str, names) -> list:
 
 
 def nextLook(key: str, listed, predicted, explored: dict, now: float, hinted=()):
-    """The stream to look at now, or None when none is due.
+    """The stream to look at now, or None for none.
 
     listed: the names on central's list. predicted: those this neuron
-    predicts. explored: {name: {'next': when it is looked at again, 'seen':
-    {piece: the values it held when taken}}}. hinted: the inputs central
-    hints for the streams it predicts. A stream never looked at is due.
-    First those it predicts, then the hinted, then the others, each in the
-    neuron's own order."""
+    predicts. explored: {name: {'next': when it is due again, 'looked': when
+    it was last looked at, 'seen': {piece: the values it held when taken},
+    'used': when a model last took it as an input}}. hinted: central's
+    hints, the nearest first (`hints`). A stream never looked at is due.
+    Of the due: first those it predicts, then the inputs its models use,
+    then the hinted, then the others, each in the neuron's own order.
+    With none due: the one looked at longest ago, once that is SOON ago. A
+    look then costs a relay the index and the piece that grew, and a short
+    list is kept about a day fresh, where a long one is still being read."""
     names = order(key, listed)
     due = [name for name in names if now >= ((explored.get(name) or {}).get('next') or 0)]
-    for first in (predicted, hinted):
+    for first in (predicted, followed(explored, predicted, now), *hinted):
         for name in due:
             if name in first:
                 return name
-    return due[0] if due else None
+    if due:
+        return due[0]
+
+    def looked(name: str) -> float:
+        return (explored.get(name) or {}).get('looked') or 0
+    oldest = min(names, key=looked, default=None)
+    return oldest if oldest is not None and now - looked(oldest) >= SOON else None
 
 
-def hints(streams, predicted) -> set:
-    """The inputs central hints for the streams this neuron predicts, from
-    central's stream list ([{'name': ..., 'inputs': [...]}, ...]; an older
-    central names none)."""
-    return {name for stream in streams or () if isinstance(stream, dict) and stream.get('name') in predicted
-            for name in stream.get('inputs') or () if isinstance(name, str)} - set(predicted)
+def hints(streams, predicted) -> tuple:
+    """Central's hints for this neuron, from the whole of its stream list
+    ([{'name': ..., 'inputs': [...]}, ...]; an older central names none),
+    the nearest first: (the inputs hinted for the streams it predicts, the
+    streams one step further: the inputs hinted for those inputs, and the
+    streams hinted to take one of its streams as an input)."""
+    mine = set(predicted)
+    inputs = {stream['name']: {name for name in stream.get('inputs') or () if isinstance(name, str)}
+              for stream in streams or () if isinstance(stream, dict) and isinstance(stream.get('name'), str)}
+    near = {name for stream in mine for name in inputs.get(stream, ())} - mine
+    further = ({name for stream in near for name in inputs.get(stream, ())}
+               | {stream for stream, takes in inputs.items() if takes & mine}) - mine - near
+    return near, further
 
 
 def inUse(known: dict, predicted, reported: dict) -> dict:
@@ -133,6 +153,7 @@ def noted(explored: dict, name: str, index, taken: dict, now: float) -> None:
     held relay had it (None or empty: none had one). taken: {piece: the
     values in it} of the pieces received and kept."""
     entry = explored.setdefault(name, {})
+    entry['looked'] = now
     if not index:
         entry['next'] = now + SOON
         return
