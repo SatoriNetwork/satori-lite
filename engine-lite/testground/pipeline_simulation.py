@@ -690,7 +690,7 @@ def inputs():
     check(model.forecastsWith() == 'NeighboursAdapter' and model.extra.neighbours == [uuid('lead')],
           f'the model of the predicted stream finds the stream that leads it: forecasts with {model.forecastsWith()}')
     changed = neuron._networkExploreOnce()
-    streams, _ = asyncio.run(neuron._networkFollowed())
+    streams = asyncio.run(neuron._networkFollowed())
     check(changed and neuron._networkInputs == {'lead'} and streams == [(publisher, 'lead'), (publisher, 'target')],
           f'that stream is followed on the relays as an input: {sorted(neuron._networkInputs)}')
     neuron._networkExploreOnce()
