@@ -1262,6 +1262,15 @@ def register_routes(app):
         """Proxy pool toggle request."""
         return proxy_api('/pool/toggle-open', 'POST', request.json)
 
+    @app.route('/api/pool/name', methods=['POST'])
+    @login_required
+    def api_pool_name():
+        """The name this neuron's pool shows. Central keeps it and holds the rules."""
+        response, status = proxy_api('/pool/name', 'POST', request.get_json(silent=True) or {})
+        if status in (404, 405) and (response.get_json(silent=True) or {}).get('detail') in ('Not Found', 'Method Not Allowed'):
+            return jsonify({'detail': 'This central does not take pool names yet.'}), status
+        return response, status
+
     @app.route('/api/pool/open', methods=['GET'])
     @login_required
     def api_pool_open():

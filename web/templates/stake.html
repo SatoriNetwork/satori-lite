@@ -926,6 +926,22 @@
                     </div>
 
                     <div class="stk-section">
+                        <label class="stk-section-label" for="poolName">Pool name</label>
+                        <div class="stk-combo">
+                            <input type="text" class="form-control" id="poolName" maxlength="32"
+                                   placeholder="Shown to stakers beside your address"
+                                   autocomplete="off"
+                                   aria-label="Pool name"
+                                   oninput="this.dataset.dirty = '1'"
+                                   onkeypress="if(event.key === 'Enter') { setPoolName(); event.preventDefault(); }">
+                            <button class="stk-btn stk-btn-primary" id="savePoolNameBtn" onclick="setPoolName()" type="button">
+                                <i class="material-icons">check</i>
+                                Save
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="stk-section">
                         <div class="stk-section-label-row">
                             <label class="stk-section-label" for="poolCommission">Pool commission fee</label>
                             <button type="button" class="stk-btn stk-btn-danger stk-btn-sm" id="closePoolBtn" onclick="leavePool()">
@@ -1389,6 +1405,19 @@
         }
     }
 
+    // The name stakers see beside this pool's address. Central keeps it and
+    // holds the rules (which characters, and no two open pools with one name).
+    async function setPoolName() {
+        const input = document.getElementById('poolName');
+        const result = await apiCall('/pool/name', 'POST', { name: input.value.trim() });
+        if (result) {
+            input.value = result.pool_name || '';
+            delete input.dataset.dirty;
+            showToast(result.pool_name ? `Pool named "${result.pool_name}"` : 'Pool name removed');
+            await loadAvailablePools();
+        }
+    }
+
     async function leavePool() {
         const commissionInput = document.getElementById('poolCommission');
         commissionInput.value = '';
@@ -1409,6 +1438,8 @@
         if (result) {
             const commissionInput = document.getElementById('poolCommission');
             commissionInput.value = result.commission !== null ? result.commission : '';
+            const nameInput = document.getElementById('poolName');
+            if (!nameInput.dataset.dirty) nameInput.value = result.pool_name || '';  // a name being typed is left alone
             isOpenPool = result.commission !== null && result.commission > 0;
             updateCommissionCursor();
             updatePoolHeroPill();

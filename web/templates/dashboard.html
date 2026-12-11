@@ -2602,7 +2602,7 @@
                             <code class="small">${pool.address}</code>
                         </div>
                         <div class="text-end">
-                            ${pool.pool_name ? `<span class="badge bg-primary">${pool.pool_name}</span><br>` : ''}
+                            ${pool.pool_name ? `<span class="badge bg-primary">${esc(pool.pool_name)}</span><br>` : ''}
                             <small class="fw-bold" style="color: ${commissionColor}">${pool.commission}% Fee</small>
                         </div>
                     </div>
@@ -2661,7 +2661,7 @@
                     <div>
                         <small class="text-muted">Address:</small><br>
                         <code class="small">${worker.address}</code>
-                        ${worker.pool_name ? `<br><span class="badge bg-secondary">${worker.pool_name}</span>` : ''}
+                        ${worker.pool_name ? `<br><span class="badge bg-secondary">${esc(worker.pool_name)}</span>` : ''}
                     </div>
                     <button class="btn btn-sm btn-danger" onclick="removeWorker('${worker.address}')">
                         <i class="material-icons align-middle" style="font-size: 16px;">delete</i>
@@ -2690,7 +2690,7 @@
                     <div>
                         <small class="text-muted">Address:</small><br>
                         <code class="small">${lender.address}</code>
-                        ${lender.pool_name ? `<br><span class="badge bg-secondary">${lender.pool_name}</span>` : ''}
+                        ${lender.pool_name ? `<br><span class="badge bg-secondary">${esc(lender.pool_name)}</span>` : ''}
                     </div>
                 `;
                 lenderListEl.appendChild(lenderItem);
