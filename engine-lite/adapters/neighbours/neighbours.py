@@ -8,6 +8,13 @@ is used in under 0.5% of the weeks, and where other streams lead it finds them.
 The search below is that one. It gave the tested file's answers on the
 same values (inputs-search-2/same_as_tested.py), and tests/engine/
 test_neighbours_unit.py pins some of them.
+
+Two changes measured on 2026-12-10 (forecast-data/results/inputs-search-3,
+its search3.py is this search with both on): a stream slower than hourly is
+read in its own steps, so a stream with a value a day can be an input (an
+hourly or faster one is read as before), and with more than _KEEP other
+streams a screen picks the _KEEP that go through the rounds, which holds
+the search's quality and time at 1,000 of them.
 """
 from typing import Callable, Union
 import os
@@ -22,17 +29,20 @@ from satoriengine.veda.adapters.interface import (
 from satoriengine.veda.adapters.xgboost.xgb import XgbAdapter
 
 # Bumped when the saved model's meaning changes.
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 
 _HOUR = 3600 * 10 ** 9
-# What another stream gives: its change over the last 1, 2, 3 and 24 hours.
+_MINUTE = 60 * 10 ** 9
+# What another stream gives: its change over the last 1, 2, 3 of its units and
+# over the last 24 hours. Its unit is an hour, or its own step where that is
+# longer (_unit).
 _LAGS = (1, 2, 3, 24)
 # A neighbour's value counts only if it is this much older than the row it is
 # used on. The values of an hour arrive in any order, so a model trained on
 # same hour values would be given older ones when it forecasts.
 _DELAY = 30 * 60 * 10 ** 9
-# And no older than this past that: an older one is no value.
-_FRESH = 3 * _HOUR
+# And no older than this many of its units past that: an older one is no value.
+_FRESH = 3
 # The stream's own inputs: the default model's changes and "over" columns.
 _OWN = [f'change{lag}' for lag in (1, 2, 3, 5, 8, 13, 21, 34, 55)] + ['over_day', 'over_week', 'over_same_time']
 _ALPHA = 100.0
@@ -40,6 +50,7 @@ _MAX_INPUTS = 3         # neighbours in one model
 _MIN_GAIN = 0.01        # a round must lower the error over the stretches by this share
 _BLOCKS = 5             # stretches a candidate is judged on
 _MIN_ROWS = 200         # fewer full rows to fit on: not tried
+_KEEP = 100             # with more other streams than this, the ones a screen ranks first go through the rounds
 
 
 def _ns(times) -> np.ndarray:
@@ -47,21 +58,33 @@ def _ns(times) -> np.ndarray:
     return pd.DatetimeIndex(pd.to_datetime(times, utc=True)).asi8
 
 
-def _asOf(pt: np.ndarray, pv: np.ndarray, at: np.ndarray) -> np.ndarray:
+def _unit(pt: np.ndarray) -> int:
+    """The length a stream's changes and freshness are counted in, in ns: an
+    hour, or its own step where that is longer (the middle gap between its
+    values, to the whole minute)."""
+    if len(pt) < 3:
+        return _HOUR
+    return max(_HOUR, int(round(float(np.median(np.diff(pt))) / _MINUTE)) * _MINUTE)
+
+
+def _asOf(pt: np.ndarray, pv: np.ndarray, at: np.ndarray, fresh: int) -> np.ndarray:
     """The stream's newest value at or before each time `at`, NaN where it
-    has none that is fresh."""
+    has none within `fresh`."""
     i = np.searchsorted(pt, at, side='right') - 1
     has = i >= 0
     j = np.where(has, i, 0)
-    return np.where(has & (at - pt[j] <= _FRESH), pv[j], np.nan)
+    return np.where(has & (at - pt[j] <= fresh), pv[j], np.nan)
 
 
 def _changes(pt: np.ndarray, pv: np.ndarray, rowNs: np.ndarray) -> np.ndarray:
-    """(rows, len(_LAGS)): the stream's change over the last hours, as known
-    _DELAY before each row's time."""
+    """(rows, len(_LAGS)): the stream's change over its last 1, 2, 3 units
+    and over the last 24 hours, as known _DELAY before each row's time."""
     at = rowNs - _DELAY
-    now = _asOf(pt, pv, at)
-    return np.stack([now - _asOf(pt, pv, at - lag * _HOUR) for lag in _LAGS], axis=1)
+    unit = _unit(pt)
+    fresh = _FRESH * unit
+    now = _asOf(pt, pv, at, fresh)
+    spans = [lag * unit for lag in _LAGS[:3]] + [_LAGS[3] * _HOUR]
+    return np.stack([now - _asOf(pt, pv, at - span, fresh) for span in spans], axis=1)
 
 
 def _x(T: dict, chosen: list, rows: np.ndarray) -> np.ndarray:
@@ -112,15 +135,42 @@ def _error(T: dict, chosen: list, stretches: list) -> Union[float, None]:
     return error_
 
 
+def _screen(T: dict, fit: np.ndarray, candidates: list) -> list:
+    """The _KEEP candidates that explain most of what the own inputs leave on
+    the fit's rows, each alone, by a ridge on its columns (the share of the
+    left over squares it takes away). All of them when there are no more
+    than _KEEP. One that cannot be fitted is left out, as the rounds would
+    leave it out."""
+    if len(candidates) <= _KEEP:
+        return list(candidates)
+    own = _ridge(T, [], fit)
+    left = T['y'][fit] - (_say(T, [], own, fit) if own is not None else 0.0)
+    scored = []
+    for c in candidates:
+        x = T['nb'][fit, c]
+        full = np.isfinite(x).all(axis=1)
+        if full.sum() < _MIN_ROWS:
+            continue
+        x, r = x[full], left[full]
+        spread = x.std(axis=0)
+        spread[~(spread > 0)] = 1.0
+        a = x / spread
+        weights = np.linalg.solve(a.T @ a + _ALPHA * np.eye(a.shape[1]), a.T @ r)
+        total = float(r @ r)
+        scored.append((-(1.0 - float(((r - a @ weights) ** 2).sum()) / total) if total > 0 else 0.0, c))
+    return sorted(c for _, c in sorted(scored)[:_KEEP])
+
+
 def _select(T: dict, fit: np.ndarray, candidates: list) -> list:
     """The neighbours to use, in the order found: each round tries every
-    candidate as one more input and keeps the one with the lowest error over
-    the stretches, while that is at least _MIN_GAIN lower than the best so
-    far (the last value or the ridge on the own inputs alone, whichever is
-    better)."""
+    candidate (of the screened ones) as one more input and keeps the one
+    with the lowest error over the stretches, while that is at least
+    _MIN_GAIN lower than the best so far (the last value or the ridge on the
+    own inputs alone, whichever is better)."""
     candidates, chosen = sorted(candidates), []
     if len(fit) < _MIN_ROWS + _BLOCKS:
         return chosen
+    candidates = _screen(T, fit, candidates)
     stretches = _stretches(T, fit)
     best = float(np.abs(T['y'][fit]).sum())
     own = _error(T, [], stretches)
@@ -154,8 +204,8 @@ def _search(T: dict, fit: np.ndarray, candidates: list, rows: np.ndarray) -> tup
 
 
 def _checked(T: dict, fit: np.ndarray, candidates: list) -> tuple:
-    """The engine's check (XgbAdapter._check's way), on the whole procedure:
-    the newest half of the rows in _PERIODS periods, each forecast by a search
+    """The engine's check (XgbAdapter._check's way), on the whole procedure,
+    the screen included: the newest half of the rows in _PERIODS periods, each forecast by a search
     of only the rows answered by its start. (Whether it passed: the error at
     most _MAX_ERROR of the last value's and lower in _MIN_WINS of the
     periods; the error as a share of the last value's over the periods it

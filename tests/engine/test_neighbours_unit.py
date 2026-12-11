@@ -2,6 +2,9 @@
 
 The search was tested offline before it was written into the engine (tasks/todo.md, 2026-12-06,
 forecast-data/results/inputs-search-2). TestTheTestedSearch pins answers that tested file gave.
+A neighbour read in its own steps and the screen before the rounds were measured on 2026-12-10
+(forecast-data/results/inputs-search-3); the answers pinned for them are that measured file's
+(inputs-search-3/same_as_tested3.py).
 """
 
 from types import SimpleNamespace
@@ -20,6 +23,8 @@ from satoriengine.veda.adapters.neighbours import neighbours as module
 
 DAY = 86400
 LEADS = {2: 0.3, 7: 0.2, 20: 0.1}       # neighbour number: the share of each change that repeats it a day later
+DAILY_LEADS = {2: 0.05, 7: 0.03, 20: 0.02}  # neighbour number: the share of each hourly change that drifts with its day
+HOUR_NS = 3600 * 10 ** 9
 
 
 def _times(n):
@@ -41,6 +46,21 @@ def _lead(seed, n=3000, m=81):
         change[24:] += np.sqrt(share) * led[:-24]
         peers[index] = 100 + np.cumsum(led)
     return 100 + np.cumsum(change), peers
+
+
+def _daily(seed, n=5000, m=81):
+    """(values, the neighbours' times, each neighbour's values): neighbours with one value a day, stamped at the
+    start of the day; each hour of a day drifts with three of them (the made up streams of the offline test)."""
+    rng = lambda *more: np.random.default_rng([seed, *more])
+    days = n // 24 + 2
+    stamps = pd.date_range('2026-01-01 00:00:07', periods=days, freq='D', tz='UTC') - pd.Timedelta(days=1)
+    moves = [rng(k).normal(0, 1, days) for k in range(1, m + 1)]
+    day = np.arange(n) // 24 + 1
+    drift = np.zeros(n)
+    for index, share in DAILY_LEADS.items():
+        drift += np.sqrt(share) * moves[index][day - 1]
+    change = np.sqrt(1 - sum(DAILY_LEADS.values())) * rng().normal(0, 1, n) + drift
+    return 100 + np.cumsum(change), stamps, [100 + np.cumsum(move) for move in moves]
 
 
 def _walks(seed, n=1500, m=9):
@@ -166,6 +186,76 @@ class TestWhatItReadsOfANeighbour:
         assert _forecast(adapter, data) != whole
 
 
+class TestANeighbourInItsOwnSteps:
+    """A stream slower than hourly is read in its own steps; an hourly or faster one in hours, as before."""
+
+    def test_the_unit_is_an_hour_or_the_streams_own_step_where_that_is_longer(self):
+        hourly = _times(2400).asi8
+        assert module._unit(hourly) == HOUR_NS and module._unit(hourly[::24]) == 24 * HOUR_NS
+        assert module._unit(pd.date_range('2026-01-01', periods=100, freq='10min', tz='UTC').asi8) == HOUR_NS
+        assert module._unit(hourly[:2]) == HOUR_NS                              # too few values to tell: an hour
+        assert module._unit(np.delete(hourly[::24], [3, 4, 9])) == 24 * HOUR_NS   # missed values do not change it
+        assert module._unit(hourly[::24] + np.arange(100) % 7 * 10 ** 9) == 24 * HOUR_NS    # nor seconds of delay
+
+    def test_a_ten_minute_neighbour_is_read_in_hours(self):
+        rows = _times(100).asi8
+        fine = pd.date_range('2026-01-01 00:00:07', periods=600, freq='10min', tz='UTC').asi8
+        marks = np.arange(600.0) ** 2            # value number k is k squared
+        # Row 50 is the neighbour's value 300; the newest one 30 minutes old is 297.
+        assert list(module._changes(fine, marks, rows[[50]])[0]) == [
+            297 ** 2 - 291 ** 2, 297 ** 2 - 285 ** 2, 297 ** 2 - 279 ** 2, 297 ** 2 - 153 ** 2]
+
+    def test_a_daily_neighbour_gives_its_changes_over_days(self):
+        rows = _times(40 * 24).asi8
+        days, marks = rows[::24], np.arange(40.0) ** 2
+        # Noon of day 20: its changes over 1, 2 and 3 days, and over 24 hours.
+        assert list(module._changes(days, marks, rows[[20 * 24 + 12]])[0]) == [
+            20 ** 2 - 19 ** 2, 20 ** 2 - 18 ** 2, 20 ** 2 - 17 ** 2, 20 ** 2 - 19 ** 2]
+        # At the day's own stamp its value is under 30 minutes old: the day before's is read.
+        assert module._changes(days, marks, rows[[20 * 24]])[0, 0] == 19 ** 2 - 18 ** 2
+
+    def test_a_daily_neighbour_is_fresh_for_three_days(self):
+        rows = _times(40 * 24).asi8
+        days, marks = rows[::24][:21], np.arange(21.0) ** 2         # its last value is day 20's
+        assert module._changes(days, marks, rows[[22 * 24 + 12]])[0, 0] == 0.0      # two and a half days old: read
+        assert np.isnan(module._changes(days, marks, rows[[23 * 24 + 12]])).all()   # three and a half: no value
+
+    def test_a_lead_from_daily_streams_is_found_and_gives_the_measured_forecast(self, others):
+        values, stamps, peers = _daily(63000)
+        times = _times(len(values))
+        known = stamps <= times[4900]
+        others({f'n{k:03d}': _frame(stamps[known], p[known]) for k, p in enumerate(peers)})
+        data = _frame(times[:4901], values[:4901])
+        adapter = NeighboursAdapter(uid='mine')
+        adapter.fit(data=data, horizonSeconds=DAY)
+        assert adapter.neighbours == ['n007', 'n002', 'n020']
+        assert not adapter.belowFloor and adapter.wins >= 4 and adapter.modelError <= 0.90
+        assert _forecast(adapter, data) - values[4900] == pytest.approx(7.02365019, abs=1e-6)
+
+
+class TestTheScreen:
+    """With more than a hundred other streams, the hundred a screen ranks first go through the rounds."""
+
+    def test_with_no_more_than_a_hundred_others_all_go_through(self):
+        assert module._KEEP == 100
+        assert module._screen(None, None, list(range(100))) == list(range(100))    # nothing is even looked at
+
+    def test_among_a_thousand_others_the_planted_streams_are_found(self, others):
+        values, peers = _lead(63200, m=1000)
+        adapter, data = _fitted(values, peers, 2901, others)
+        assert adapter.neighbours == ['n002', 'n007', 'n020']
+        assert not adapter.belowFloor and adapter.wins >= 4
+        assert _forecast(adapter, data) - values[2900] == pytest.approx(1.871674508, abs=1e-6)
+
+    def test_the_screen_keeps_the_planted_streams_and_a_hundred_in_all(self, others):
+        values, peers = _lead(63200, n=1500, m=300)
+        others(_held(peers, 1500))
+        adapter = NeighboursAdapter(uid='mine')
+        table, uuids, _ = adapter._table(_frame(_times(1500), values), DAY, adapter._held())
+        kept = module._screen(table, np.flatnonzero(np.isfinite(table['y'])), list(range(300)))
+        assert len(kept) == 100 and kept == sorted(kept) and {2, 7, 20} <= set(kept)
+
+
 class TestTheSameValuesGiveTheSameModel:
 
     def test_two_fits(self, others):
@@ -188,6 +278,10 @@ class TestTheSameValuesGiveTheSameModel:
         import joblib
         path = str(tmp_path / 'NeighboursAdapter.joblib')
         joblib.dump({'schema_version': 0, 'weights': np.zeros(3)}, path)
+        assert NeighboursAdapter(uid='mine').load(path) is None
+        joblib.dump({'schema_version': 1, 'inputs': (module._OWN, module._LAGS), 'weights': np.zeros(24),
+                     'modelError': 0.7, 'neighbours': ['n002', 'n007', 'n020'], 'horizonSeconds': DAY,
+                     'belowFloor': False, 'wins': 5}, path)       # one saved before neighbours were read in their own steps
         assert NeighboursAdapter(uid='mine').load(path) is None
         assert NeighboursAdapter(uid='mine').load(str(tmp_path / 'none.joblib')) is None
 

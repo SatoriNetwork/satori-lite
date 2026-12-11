@@ -389,10 +389,17 @@ it the values of the other models in `streamModels` (`NeighboursAdapter.others`)
 A neighbour's value counts only if it is at least 30 minutes older than the row
 it is used on, and no more than 3 hours older than that: the values of an hour
 arrive in any order, so a model trained on same hour values would be given
-older ones when it forecasts. Which streams: each round tries every other
+older ones when it forecasts. A stream slower than hourly is read in its own
+steps (`_unit`): its changes over its last 1, 2 and 3 steps and over 24 hours,
+fresh for 3 of its steps, so a stream with a value a day can be an input.
+Which streams: each round tries every other
 stream as one more input and keeps the one with the lowest error over 5
 stretches of the past (each forecast from the others), while that is at least
-1% lower than the best so far. Nothing in it is random. It reads the newest
+1% lower than the best so far. With more than 100 other streams, only the 100
+that alone explain most of what the stream's own inputs leave go through the
+rounds (`_screen`), and the check covers that choice too. Both were measured on
+2026-12-10 (`tasks/todo.md`, `forecast-data/results/inputs-search-3`).
+Nothing in it is random. It reads the newest
 5,000 answered rows. A neighbour with no fresh value at a forecast adds
 nothing. Tested offline before it was built (`tasks/todo.md`, 2026-12-06): on
 streams with nothing to find it was used in under 0.5% of the weeks; on crypto
