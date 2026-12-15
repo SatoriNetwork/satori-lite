@@ -342,7 +342,7 @@ class TestInTheEngine:
         frame = _frame(_times(3), [1.0, 2.0, 3.0])
         engine.streamModels = {
             'mine': SimpleNamespace(data=frame), 'other': SimpleNamespace(data=frame),
-            'empty': SimpleNamespace(data=frame[:0]), engine_module.DEFAULT_STREAM_UUID: SimpleNamespace(data=frame)}
+            'empty': SimpleNamespace(data=frame[:0])}
         assert list(engine.otherStreams('mine')) == ['other']
 
     def test_a_stream_held_as_an_input_alone_is_handed_over_too(self, monkeypatch):

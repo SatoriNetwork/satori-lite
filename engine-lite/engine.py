@@ -114,8 +114,6 @@ def buildPreferredAdapters() -> list:
 
 warnings.filterwarnings('ignore')
 
-# Default stream UUID to hide from logs (central-lite placeholder stream)
-DEFAULT_STREAM_UUID = "a99072f1-421f-5ad8-87e0-8c3766b93810"
 setup(level=INFO)
 
 
@@ -123,30 +121,14 @@ setup(level=INFO)
 class Engine:
 
     @classmethod
-    def createFromNeuron(
-        cls,
-        subscriptions: list,
-        publications: list,
-        server: SatoriServerClient,
-    ) -> 'Engine':
-        """
-        Factory method for Neuron to spawn Engine with stream assignments.
-
-        Args:
-            subscriptions: List of Stream objects to subscribe to
-            publications: List of Stream objects for predictions
-            server: SatoriServerClient instance from Neuron
-        """
+    def createFromNeuron(cls, server: SatoriServerClient) -> 'Engine':
+        """The Neuron's Engine, with its server: no stream till its values come."""
         engine = cls()
         engine.server = server
-        engine.subscriptionStreams = subscriptions
-        engine.publicationStreams = publications
         return engine
 
     def __init__(self):
         self.streamModels: dict[str, StreamModel] = {}
-        self.subscriptionStreams: list = []
-        self.publicationStreams: list = []
         self.server: Union[SatoriServerClient, None] = None
         # SQLite storage manager for local data persistence
         self.storage: EngineStorageManager = EngineStorageManager.getInstance()
@@ -181,48 +163,8 @@ class Engine:
             if uuid != streamUuid and len(values) > 0}
         held.update({
             uuid: model.data for uuid, model in list(self.streamModels.items())
-            if uuid not in (streamUuid, DEFAULT_STREAM_UUID) and len(getattr(model, 'data', ())) > 0})
+            if uuid != streamUuid and len(getattr(model, 'data', ())) > 0})
         return held
-
-    def initializeFromNeuron(self):
-        """Initialize the models of the neuron's stream assignments"""
-        info("Engine initializing from Neuron...", color='blue')
-        self.initializeModelsFromNeuron()
-        # info("Engine initialized successfully", color='green')
-
-    def initializeModelsFromNeuron(self):
-        """Initialize models when spawned from Neuron - uses server directly"""
-        info("Initializing models from Neuron stream assignments...", color='green')
-
-        # Match subscriptions to publications by predicting relationship
-        for sub in self.subscriptionStreams:
-            # Find matching publication (prediction stream)
-            matchingPub = None
-            for pub in self.publicationStreams:
-                if pub.predicting == sub.streamId:
-                    matchingPub = pub
-                    break
-
-            if matchingPub is None:
-                warning(f"No matching publication for subscription {sub.streamId.uuid}")
-                continue
-
-            subUuid = sub.streamId.uuid
-            pubUuid = matchingPub.streamId.uuid
-
-            try:
-                self.streamModels[subUuid] = StreamModel.createFromServer(
-                    streamUuid=subUuid,
-                    predictionStreamUuid=pubUuid,
-                    server=self.server,
-                    subscriptionStream=sub,
-                    storage=self.storage)
-                self.streamModels[subUuid].chooseAdapter(inplace=True)
-                self.streamModels[subUuid].run_forever()
-                if subUuid != DEFAULT_STREAM_UUID:
-                    info(f"Model initialized for stream {subUuid}", color='green')
-            except Exception as e:
-                error(f"Failed to initialize model for stream {subUuid}: {e}")
 
     def queuePrediction(self, stream_uuid: str, stream_name: str, value: str, observed_at: str, hash_val: str, t1_value: str = None):
         """Add a prediction to the queue for batch submission."""
@@ -349,8 +291,7 @@ class StreamModel:
             self.fallback.load(self._fallbackPath())
         elif self._automatic():
             self._loadExtra()
-        if self.streamUuid != DEFAULT_STREAM_UUID:
-            debug(f'AI Engine: stream id {self.streamUuid} using {self.adapter.__name__} (Central Server mode)', color='teal')
+        debug(f'AI Engine: stream id {self.streamUuid} using {self.adapter.__name__} (Central Server mode)', color='teal')
 
     def _loadTrainingDelay(self) -> int:
         """Load training delay from config file.
@@ -372,11 +313,9 @@ class StreamModel:
         # For now, load from local SQLite if available
         localData = self._finite(self.storage.getStreamDataForEngine(self.streamUuid))
         if not localData.empty:
-            if self.streamUuid != DEFAULT_STREAM_UUID:
-                info(f"Loaded {len(localData)} rows from local SQLite for stream {self.streamUuid}", color='green')
+            info(f"Loaded {len(localData)} rows from local SQLite for stream {self.streamUuid}", color='green')
             return localData
-        if self.streamUuid != DEFAULT_STREAM_UUID:
-            info(f"No local data for stream {self.streamUuid}, starting fresh", color='yellow')
+        info(f"No local data for stream {self.streamUuid}, starting fresh", color='yellow')
         return pd.DataFrame(columns=["date_time", "value", "id"])
 
     @staticmethod
@@ -430,8 +369,7 @@ class StreamModel:
 
         # If upgraded from StarterAdapter to a real adapter, join the training queue
         if previousAdapter == 'StarterAdapter' and self.adapter.__name__ != 'StarterAdapter':
-            if self.streamUuid != DEFAULT_STREAM_UUID:
-                info(f"Stream {self.streamUuid[:8]} upgraded from StarterAdapter to {self.adapter.__name__}, joining training queue", color='green')
+            info(f"Stream {self.streamUuid[:8]} upgraded from StarterAdapter to {self.adapter.__name__}, joining training queue", color='green')
             self.run_forever()
 
         return insertedRows
@@ -700,14 +638,13 @@ class StreamModel:
                 found = model
                 break
         self._keepExtra(found, horizon)
-        if self.streamUuid != DEFAULT_STREAM_UUID:
-            info(
-                f"Stream {self.streamUuid[:8]}: the default model gives the last value; "
-                + (f"{type(found).__name__} beat the last value on the stream's past and is used"
-                   if found is not None else
-                   (" and ".join(tried) or "no other model")
-                   + " did not beat it on the stream's past, the last value is used"),
-                color='green')
+        info(
+            f"Stream {self.streamUuid[:8]}: the default model gives the last value; "
+            + (f"{type(found).__name__} beat the last value on the stream's past and is used"
+               if found is not None else
+               (" and ".join(tried) or "no other model")
+               + " did not beat it on the stream's past, the last value is used"),
+            color='green')
         return True
 
     def _fallbackPath(self) -> str:
@@ -852,12 +789,11 @@ class StreamModel:
                 os.remove(path)
         except OSError as e:
             warning(f"Could not keep the check's verdict for {self.streamUuid[:8]}: {e}")
-        if self.streamUuid != DEFAULT_STREAM_UUID:
-            info(
-                f"Stream {self.streamUuid[:8]}: {type(model).__name__} "
-                + ("beat the last value on the stream's past and is used" if passed
-                   else "did not beat the last value on the stream's past, the default model is used"),
-                color='green')
+        info(
+            f"Stream {self.streamUuid[:8]}: {type(model).__name__} "
+            + ("beat the last value on the stream's past and is used" if passed
+               else "did not beat the last value on the stream's past, the default model is used"),
+            color='green')
 
     def forecastsWith(self) -> Union[str, None]:
         """The name of the adapter whose model gives this stream's forecasts,
@@ -911,16 +847,13 @@ class StreamModel:
 
                         if saveSuccess:
                             self.stable = copy.deepcopy(self.pilot)
-                            if self.streamUuid != DEFAULT_STREAM_UUID:
-                                info(f"Model improved and saved: {self.streamUuid[:8]}", color='green')
+                            info(f"Model improved and saved: {self.streamUuid[:8]}", color='green')
                         else:
-                            if self.streamUuid != DEFAULT_STREAM_UUID:
-                                error(f"Failed to save improved model after 3 attempts for {self.streamUuid[:8]}")
+                            error(f"Failed to save improved model after 3 attempts for {self.streamUuid[:8]}")
                             return False
                     return True
                 else:
-                    if self.streamUuid != DEFAULT_STREAM_UUID:
-                        warning(f'Training failed for {self.streamUuid[:8]} (status={trainingResult.status})')
+                    warning(f'Training failed for {self.streamUuid[:8]} (status={trainingResult.status})')
                     self.failedAdapters.append(self.pilot)
             except Exception as e:
                 # Discard the broken pilot so we don't keep retrying with bad
@@ -955,6 +888,4 @@ class StreamModel:
         # Queue this stream for training
         manager.queue_training(self)
 
-        # Log registration (only for non-default streams)
-        if self.streamUuid != DEFAULT_STREAM_UUID:
-            debug(f"Registered stream {self.streamUuid[:8]} with training queue", color='cyan')
+        debug(f"Registered stream {self.streamUuid[:8]} with training queue", color='cyan')

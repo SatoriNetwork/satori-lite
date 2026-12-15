@@ -827,8 +827,6 @@ def register_routes(app):
             'aiengine_not_none': aiengine_not_none,
             'has_streams': has_streams,
             'stream_count': stream_count,
-            'subscriptions_count': len(startup.subscriptions) if hasattr(startup, 'subscriptions') and startup.subscriptions else 0,
-            'publications_count': len(startup.publications) if hasattr(startup, 'publications') and startup.publications else 0
         })
 
     @app.route('/api/settings/adapter', methods=['GET', 'POST'])

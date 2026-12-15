@@ -127,7 +127,6 @@ def makeNeuron(name, pubkey, publisher=None):
     neuron._networkExplored, neuron._networkInputs = None, set()
     neuron._engineLock = threading.RLock()
     neuron.aiengine = None
-    neuron.subscriptions, neuron.publications = [], []
     neuron.market = None
     neuron.server = FakeServer()
     neuron.simNow = datetime.fromtimestamp(START, timezone.utc)

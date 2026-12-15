@@ -138,8 +138,6 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         # Guards ensureEngine() so the relay and central paths can both trigger
         # engine construction without racing to build two of them.
         self._engineLock: threading.RLock = threading.RLock()
-        self.publications: list[Stream] = []  # Keep for engine
-        self.subscriptions: list[Stream] = []  # Keep for engine
         # the wallet's Base address the Satori Network pays (its register answer)
         self.linkedWalletAddress: Optional[str] = None
         self.nostrPubkey: Optional[str] = self._initNostrKeys()
@@ -3415,7 +3413,6 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self.setRewardAddress(globally=True)  # Sync reward address with server
         # Build the engine before relay listeners start so a relay observation
         # can never reach _networkRunEngine before self.aiengine exists.
-        self.setupDefaultStream()
         self.ensureEngine()
         self.startNetworkClient()
         self.localRelay.ensure_state_async()
@@ -3443,7 +3440,6 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self.authWithCentral()
         self.setRewardAddress(globally=True)  # Sync reward address with server
         # Build the engine before relay listeners start (see start()).
-        self.setupDefaultStream()
         self.ensureEngine()
         self.startNetworkClient()
         self.localRelay.ensure_state_async()
@@ -3568,56 +3564,14 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         """filter down to prediciton publications"""
         return [s for s in streams if s.predicting is None]
 
-    def getMatchingStream(self, streamId: StreamId) -> Union[StreamId, None]:
-        for stream in self.publications:
-            if stream.streamId == streamId:
-                return stream.predicting
-            if stream.predicting == streamId:
-                return stream.streamId
-        return None
-
-    def setupDefaultStream(self):
-        """Setup hard-coded default stream for central-lite.
-
-        Central-lite has a single observation stream, so we create one
-        subscription/publication pair for the engine to work with.
-        """
-        # Create subscription stream (input observations)
-        sub_id = StreamId(
-            source="central-lite",
-            author="satori",
-            stream="observations",
-            target=""
-        )
-        subscription = Stream(streamId=sub_id)
-
-        # Create publication stream (output predictions)
-        pub_id = StreamId(
-            source="central-lite",
-            author="satori",
-            stream="predictions",
-            target=""
-        )
-        publication = Stream(streamId=pub_id, predicting=sub_id)
-
-        # Assign to neuron
-        self.subscriptions = [subscription]
-        self.publications = [publication]
-
-        # Suppress log for default stream to reduce noise
-        # logging.info(f"Default stream configured: {sub_id.uuid}", color="green")
-
     def ensureEngine(self) -> Union[Engine, None]:
         """Construct the AI Engine if it does not exist yet (idempotent, thread-safe).
 
         One Engine instance backs BOTH the relay and central prediction paths,
-        holding every StreamModel in a single registry. It is built
-        unconditionally -- even with no central stream assignments -- because the
-        relay path needs it available before relay observations start arriving,
-        and an Engine with zero initial streams is a valid (empty) registry.
-
-        Call this AFTER setupDefaultStream() and createServerConn() so the engine
-        is built with the central subscriptions and a live server.
+        holding every StreamModel in a single registry, which starts empty: a
+        stream's model is made as its values come (pollObservationsForever,
+        _networkRunEngine). The relay path needs it before relay observations
+        arrive. Call this after createServerConn() so it has a live server.
         """
         if self.aiengine is not None:
             return self.aiengine
@@ -3625,59 +3579,23 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             if self.aiengine is not None:
                 return self.aiengine
             try:
-                self.aiengine = Engine.createFromNeuron(
-                    subscriptions=self.subscriptions or [],
-                    publications=self.publications or [],
-                    server=self.server)
+                self.aiengine = Engine.createFromNeuron(server=self.server)
                 logging.info("AI Engine created", color="green")
             except Exception as e:
                 logging.error(f"Failed to create AI Engine: {e}")
         return self.aiengine
 
     def spawnEngine(self):
-        """Start the AI Engine's central path: model init + observation polling.
+        """Start the AI Engine's central path: polling central for observations.
 
         The Engine object itself is created by ensureEngine() (called earlier so
-        the relay path has it available); here we only wire up the central stream
-        assignments and start polling. With no central assignments this is a
-        no-op and the engine remains a bare registry the relay path still uses.
+        the relay path has it available).
         """
-        self.ensureEngine()
-        if self.aiengine is None:
+        if self.ensureEngine() is None:
             logging.warning("Engine unavailable, skipping central Engine spawn")
             return
-        if not self.subscriptions or not self.publications:
-            logging.info("No central stream assignments; engine ready as a bare registry")
-            return
-
-        # logging.info("Spawning AI Engine...", color="blue")
         try:
-            def runEngine():
-                try:
-                    self.aiengine.initializeFromNeuron()
-
-                    # Start training threads for initial stream models only
-                    # Additional models will be created dynamically when observations arrive
-                    for stream_uuid, model in self.aiengine.streamModels.items():
-                        try:
-                            model.run_forever()
-                        except Exception as e:
-                            logging.error(f"Failed to start training thread for {stream_uuid}: {e}")
-
-                    logging.info("Models will be created dynamically when observations arrive", color="cyan")
-
-                    # Keep engine thread alive
-                    while True:
-                        time.sleep(60)
-                except Exception as e:
-                    logging.error(f"Engine error: {e}")
-
-            engineThread = threading.Thread(target=runEngine, daemon=True)
-            engineThread.start()
-
-            # Start polling for observations from central-lite
             self.pollObservationsForever()
-
             logging.info("AI Engine spawned successfully", color="green")
         except Exception as e:
             logging.error(f"Failed to spawn AI Engine: {e}")

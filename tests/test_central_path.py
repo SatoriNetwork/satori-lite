@@ -1,11 +1,15 @@
 """The central path through the engine, on real SQLite: the neuron's Engine
-from its streams and server, a StreamModel that starts from the history stored,
-each observation stored once, and a new observation leaving a prediction both
-in local storage and in _pending_prediction, which the neuron's
-collectAndSubmitPredictions batches to Central. Frames are what start.py passes
-the engine: date_time (datetime64 UTC), value, id. Few rows, so the starter
-adapter predicts and no training thread starts.
+from its server, with no stream till one's values come, a StreamModel that
+starts from the history stored, each observation stored once, and a new
+observation leaving a prediction both in local storage and in
+_pending_prediction, which the neuron's collectAndSubmitPredictions batches to
+Central. Frames are what start.py passes the engine: date_time (datetime64 UTC),
+value, id. Few rows, so the starter adapter predicts and no training thread
+starts.
 """
+
+import threading
+import types
 
 import pandas as pd
 import pytest
@@ -13,6 +17,7 @@ import pytest
 from satorilib.concepts.structs import Stream, StreamId
 from satoriengine.veda.engine import Engine, StreamModel
 from satoriengine.veda.storage import EngineStorageManager
+from tests.neuron_start import start
 
 BASE = 1704067200  # 2024-01-01 UTC
 HOUR = 3600
@@ -52,14 +57,34 @@ def model(streams, storage):
         storage=storage)
 
 
-def test_engine_from_neuron_holds_its_streams_and_server(streams, storage):
-    sub, pub = streams
+def test_engine_from_neuron_holds_its_server(storage):
     server = object()
-    engine = Engine.createFromNeuron(
-        subscriptions=[sub], publications=[pub], server=server)
-    assert engine.server is server
-    assert engine.subscriptionStreams == [sub] and engine.publicationStreams == [pub]
-    assert engine.storage is storage
+    engine = Engine.createFromNeuron(server=server)
+    assert engine.server is server and engine.storage is storage
+
+
+def test_a_neuron_starts_with_no_stream_of_its_own(storage, monkeypatch):
+    """Local Predictions lists the engine's models (web/routes.py get_engine_streams),
+    and a stream gets its model as its values come, central's (pollObservationsForever)
+    or a relay's. A neuron just started holds none: 'observations', a placeholder
+    nothing fed, was listed first, with no values. Central is polled all the same."""
+    polls = []
+    neuron = start.StartupDag.__new__(start.StartupDag)
+    neuron.ranOnce, neuron.env, neuron.runMode = False, 'dev', start.RunMode.normal
+    neuron.aiengine, neuron._engineLock, neuron.server, neuron.uiPort = None, threading.RLock(), object(), 0
+    for outside in ('recordServerConnection', 'createServerConn', 'authWithCentral',
+                    'setRewardAddress', 'startNetworkClient'):
+        setattr(neuron, outside, lambda *a, **k: None)
+    neuron.localRelay = types.SimpleNamespace(ensure_state_async=lambda: None)
+    neuron.pollObservationsForever = lambda: polls.append(1)
+    monkeypatch.setattr(start, 'Engine', Engine)
+    monkeypatch.setattr(start, 'startWebUI', lambda *a, **k: None)
+    before = set(threading.enumerate())
+    neuron.start()
+    for thread in set(threading.enumerate()) - before:
+        thread.join(2)  # what start set going, given its time
+    assert neuron.aiengine.streamModels == {}
+    assert polls == [1]
 
 
 def test_model_starts_from_the_stored_history(streams, storage):

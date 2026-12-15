@@ -2,7 +2,7 @@ from enum import Enum
 from typing import Union, Callable
 import threading
 from queue import Queue
-from satorilib.concepts.structs import StreamId, Stream
+from satorilib.concepts.structs import StreamId
 from satorilib.wallet import EvrmoreWallet
 from satorilib.server import SatoriServerClient
 
@@ -90,8 +90,6 @@ class StartupDagStruct(object):
         self.server: SatoriServerClient = None
         self.relay: 'RawStreamRelayEngine' = None
         self.engine: 'satoriengine.Engine' = None
-        self.publications: list[Stream] = None
-        self.subscriptions: list[Stream] = None
         self.udpQueue: Queue  # TODO: remove
 
     def cacheOf(self, streamId: StreamId):
