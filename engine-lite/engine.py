@@ -476,7 +476,9 @@ class StreamModel:
                 self._ingestData(data)
                 forecast = self._runForecast(self.stable)
                 if isinstance(forecast, pd.DataFrame):
-                    return str(StreamForecast.firstPredictionOf(forecast))
+                    value = str(StreamForecast.firstPredictionOf(forecast))
+                    self._keepPrediction(value, str(datetimeToUnixTimestamp(now())))
+                    return value
                 return None
         except Exception as e:
             error(f"Relay prediction failed for stream {self.streamUuid}: {e}")
@@ -500,22 +502,7 @@ class StreamModel:
         try:
             predictionValue = str(forecast['value'].iloc[0])
             observationTime = str(forecast.index[0])
-            observationHash = hashlib.sha256(
-                f"{predictionValue}{observationTime}".encode()
-            ).hexdigest()[:16]
-
-            # Store prediction locally in SQLite (table name = predictionStreamUuid)
-            if getattr(self, 'storage', None) is not None:
-                stored = self.storage.storePrediction(
-                    predictionStreamUuid=self.predictionStreamUuid,
-                    timestamp=observationTime,
-                    value=float(predictionValue),
-                    hash_val=observationHash,
-                    provider='engine'
-                )
-                if stored:
-                    debug(f"Prediction stored locally for stream {self.predictionStreamUuid}")
-
+            observationHash = self._keepPrediction(predictionValue, observationTime)
             stream_name = getattr(self.subscriptionStream.streamId, 'stream', 'unknown')
             debug(f"Prediction ready for batching: {stream_name} = {predictionValue}")
             self._pending_prediction = {
@@ -528,6 +515,24 @@ class StreamModel:
             }
         except Exception as e:
             error(f"Error publishing prediction to Central Server: {e}")
+
+    def _keepPrediction(self, predictionValue: str, observationTime: str) -> str:
+        """Store a prediction in the engine's table of predictionStreamUuid,
+        where the Local Predictions page reads it (web/routes.py
+        get_engine_streams), on the central path and the relay path alike.
+        Returns its hash."""
+        observationHash = hashlib.sha256(
+            f"{predictionValue}{observationTime}".encode()
+        ).hexdigest()[:16]
+        if getattr(self, 'storage', None) is not None:
+            if self.storage.storePrediction(
+                    predictionStreamUuid=self.predictionStreamUuid,
+                    timestamp=observationTime,
+                    value=float(predictionValue),
+                    hash_val=observationHash,
+                    provider='engine'):
+                debug(f"Prediction stored locally for stream {self.predictionStreamUuid}")
+        return observationHash
 
     def _runForecast(self, model) -> Union[pd.DataFrame, None]:
         """The model's forecast at this stream's horizon, or None without one.

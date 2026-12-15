@@ -17,10 +17,15 @@ from satoriengine.veda.adapters import StarterAdapter, XgbAdapter
 class FakeStorage:
     def __init__(self):
         self.calls = []
+        self.predictions = []
 
     def storeStreamData(self, uuid, df):
         self.calls.append((uuid, len(df)))
         return len(df)
+
+    def storePrediction(self, predictionStreamUuid, timestamp, value, hash_val, provider='engine'):
+        self.predictions.append((predictionStreamUuid, value, provider))
+        return True
 
 
 def make_model(data, stable=True):
@@ -70,6 +75,17 @@ def test_predict_for_relay_predicts_even_with_no_new_rows():
     out = m.predictForRelay(empty)
     assert out is not None
     float(out)
+
+
+def test_a_relay_prediction_is_kept_where_local_predictions_reads_it():
+    # The Local Predictions page reads the engine's prediction table of the
+    # model's predictionStreamUuid (web/routes.py get_engine_streams), as the
+    # central path keeps it (passPredictionData); a relay one was kept only in
+    # network.db, so the page showed none.
+    m = make_model(_frame(10, 8))
+    out = m.predictForRelay(_row('2024-01-01 08:00', 18.0))
+    assert m.storage.predictions == [('test-relay-pred-uuid', float(out), 'engine')]
+    assert not hasattr(m, '_pending_prediction')    # never the central batch's
 
 
 def test_predict_for_relay_returns_none_when_no_model():
