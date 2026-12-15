@@ -1610,7 +1610,8 @@ def register_routes(app):
     @login_required
     def api_wallet_base_prediction_rewards_claim():
         """Claim on-chain prediction rewards: the wallet calls SatoriHub.claim(),
-        which mints them to the wallet. Needs a little ETH on the wallet for gas."""
+        which mints them to the wallet. Needs a little ETH on the wallet for gas;
+        with none, it says so."""
         wallet_manager = get_or_create_session_wallet()
         if not (wallet_manager and wallet_manager.wallet):
             return jsonify({'error': 'Wallet not initialized'}), 500
@@ -1620,6 +1621,10 @@ def register_routes(app):
             r = claimer.prediction_rewards(wallet.ethAddress)
             if r['claimable'] <= 0:
                 return jsonify({'error': 'No prediction rewards to claim yet.'}), 400
+            if claimer.eth_balance(wallet.ethAddress) == 0:
+                return jsonify({'error': (
+                    f"Your wallet's Base address {wallet.ethAddress} has no ETH to pay "
+                    f"the gas. Send it a little ETH on Base, then claim again.")}), 400
             txhash = claimer.claim_prediction_rewards(wallet.account.key.to_0x_hex())
             return jsonify({
                 'success': True,

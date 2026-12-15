@@ -3271,7 +3271,9 @@
         btn.disabled = true;
         btn.innerHTML = '<i class="material-icons align-middle me-1">hourglass_empty</i> Claiming…';
         try {
-            const r = await apiCall('/wallet/base/prediction-rewards/claim', 'POST');
+            // fetch, not apiCall: show the server's reason here (nothing to claim, no ETH for gas)
+            const res = await fetch(API_URL + '/wallet/base/prediction-rewards/claim', { method: 'POST' });
+            const r = await res.json().catch(() => null);
             if (r && r.success) {
                 const explorer = (baseTokenInfo && baseTokenInfo.explorerUrl)
                     ? baseTokenInfo.explorerUrl : 'https://basescan.org';

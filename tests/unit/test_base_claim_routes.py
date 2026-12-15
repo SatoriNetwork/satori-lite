@@ -27,6 +27,8 @@ class FakeClaimer:
         self.airdrop = {}
         self.airdrop_claimed = {}
         self.airdrop_claims = []
+        self.rewards = {}
+        self.reward_claims = []
 
     def token_balance(self, address):
         if isinstance(self.satori.get(address), Exception):
@@ -51,6 +53,13 @@ class FakeClaimer:
     def claim(self, private_key, lifetime_entitlement, proof):
         self.claims.append((private_key, lifetime_entitlement, proof))
         return '0xtx'
+
+    def prediction_rewards(self, address):
+        return {'claimable': self.rewards.get(address, 0), 'complete': True}
+
+    def claim_prediction_rewards(self, private_key):
+        self.reward_claims.append(private_key)
+        return '0xrewards'
 
 
 def _key(hex_key):
@@ -194,3 +203,31 @@ def test_airdrop_claim_with_nothing_owed_is_refused(web):
     response = client.post('/api/wallet/base/airdrop/claim', json={})
     assert response.status_code == 400
     assert 'Nothing to claim' in response.get_json()['error']
+
+
+def test_prediction_rewards_claim_without_gas_says_so(web):
+    """As the other two claims do: with no ETH on the wallet, a plain refusal, not the RPC's."""
+    client, _, claimer = web
+    claimer.rewards = {WALLET: WEI}
+    response = client.post('/api/wallet/base/prediction-rewards/claim', json={})
+    assert response.status_code == 400
+    assert 'no ETH' in response.get_json()['error'] and WALLET in response.get_json()['error']
+    assert claimer.reward_claims == []
+
+
+def test_prediction_rewards_claim_with_gas_is_sent(web):
+    client, _, claimer = web
+    claimer.rewards = {WALLET: 2 * WEI}
+    claimer.eth = {WALLET: WEI // 100}
+    r = client.post('/api/wallet/base/prediction-rewards/claim', json={}).get_json()
+    assert r['success'] and r['claimed'] == 2.0
+    assert claimer.reward_claims == [WALLET_KEY]
+
+
+def test_each_claim_on_the_dashboard_says_its_refusal_in_its_row():
+    """Each claim reads the neuron's answer itself (fetch), so its row says why, as
+    'Nothing to claim' or 'no ETH'; apiCall would toast it as an 'API Error'."""
+    page = open('web/templates/dashboard.html').read()
+    for path in ('/wallet/base/claim', '/wallet/base/airdrop/claim', '/wallet/base/prediction-rewards/claim'):
+        assert f"fetch(API_URL + '{path}'" in page
+        assert f"apiCall('{path}'" not in page
