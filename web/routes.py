@@ -179,6 +179,46 @@ def _satori_network_summary(startup):
     }
 
 
+def _prediction_tables(startup, storage) -> dict:
+    """The stream each prediction table predicts, by the table's uuid: its
+    name and its observation stream's uuid, for a table no model holds (one a
+    model made before a restart, till the stream's next value makes it
+    again). Central's polled streams from the engine's streams table
+    (satorilib's getObservationsBatch keeps it, start.py mints their ids);
+    the relays' from network.db's subscriptions (start.py _relayPredict
+    mints theirs by relay_ids)."""
+    from satorilib.concepts.structs import StreamId
+    from satorineuron.relay_ids import relay_stream_ids
+    tables = {}
+    if storage is not None:
+        try:
+            for row in storage.db.getAllStreams():
+                if row.get('name'):
+                    tables[StreamId(source='central-lite', author='satori',
+                                    stream=f"{row['name']}_pred", target='').uuid] = {
+                        'observation_stream_uuid': row.get('uuid'),
+                        'stream_name': row['name'],
+                        'source': row.get('secondary'),
+                        'author': row.get('author'),
+                        'target': row.get('target')}
+        except Exception:
+            pass
+    db = getattr(startup, 'networkDB', None)
+    if db is not None:
+        try:
+            for sub in db.get_all():
+                sub_id, pred_id = relay_stream_ids(sub['stream_name'], sub['provider_pubkey'])
+                tables[pred_id.uuid] = {
+                    'observation_stream_uuid': sub_id.uuid,
+                    'stream_name': sub['stream_name'],
+                    'source': sub_id.source,
+                    'author': sub_id.author,
+                    'target': None}
+        except Exception:
+            pass
+    return tables
+
+
 def get_or_create_session_wallet():
     """Get or create WalletManager for current session.
 
@@ -1886,30 +1926,7 @@ def register_routes(app):
             storage = getattr(startup.aiengine, 'storage', None)
             streams = []
             known_prediction_ids = set()
-            pred_to_obs_meta = {}
-
-            def prediction_uuid_for_name(stream_name: str) -> str:
-                if not stream_name:
-                    return None
-                seed = f"central-lite:satori:{stream_name}_pred:"
-                return str(uuid.uuid5(uuid.NAMESPACE_DNS, seed))
-
-            if storage is not None:
-                try:
-                    for row in storage.db.getAllStreams():
-                        name = row.get('name')
-                        obs_uuid = row.get('uuid')
-                        pred_uuid = prediction_uuid_for_name(name)
-                        if pred_uuid:
-                            pred_to_obs_meta[pred_uuid] = {
-                                'observation_stream_uuid': obs_uuid,
-                                'stream_name': name,
-                                'source': row.get('secondary'),
-                                'author': row.get('author'),
-                                'target': row.get('target'),
-                            }
-                except Exception:
-                    pred_to_obs_meta = {}
+            pred_to_obs_meta = _prediction_tables(startup, storage)
 
             # Track which storage instance holds predictions for each stream.
             # Active models write to their own model.storage; stored prediction
@@ -2088,22 +2105,8 @@ def register_routes(app):
             obs_uuid = None
             pred_uuid = None
 
-            def prediction_uuid_for_name(stream_name: str) -> str:
-                if not stream_name:
-                    return None
-                seed = f"central-lite:satori:{stream_name}_pred:"
-                return str(uuid.uuid5(uuid.NAMESPACE_DNS, seed))
-
-            pred_to_obs = {}
-            if storage is not None:
-                try:
-                    for row in storage.db.getAllStreams():
-                        n = row.get('name')
-                        p = prediction_uuid_for_name(n)
-                        if p:
-                            pred_to_obs[p] = row.get('uuid')
-                except Exception:
-                    pred_to_obs = {}
+            pred_to_obs = {pred: table['observation_stream_uuid']
+                           for pred, table in _prediction_tables(startup, storage).items()}
 
             if requested_stream:
                 for model_obs_uuid, model in stream_models.items():

@@ -74,3 +74,38 @@ def test_the_streams_list_a_prediction_table_no_model_holds(client):
     assert [(s['stream_uuid'], s['stream_type']) for s in data['streams']] == [
         (PRED, 'active_model'), (OLD_PRED, 'stored_prediction')]
     assert data['predictions_24h_total'] == 2
+
+
+PROVIDER = 'cebb3c01cf27fd3152e279f208e01878cb038e8b11e544cf73099ebce867dd54'
+
+
+def test_a_relay_streams_prediction_table_no_model_holds_is_named_by_its_stream(storage):
+    """After a restart a relay stream has no model till its next value
+    (start.py _relayPredict), and its stored predictions were listed as
+    'prediction-<uuid>' with no observations: its name and observation
+    stream are network.db's subscription, its ids relay_ids'."""
+    from satorineuron.relay_ids import relay_stream_ids
+    from web.app import create_app
+    import web.routes as routes
+    sub, pub = relay_stream_ids('dot', PROVIDER)
+    storage.storeStreamData(sub.uuid, pd.DataFrame({
+        'epoch': [e for e, _ in OBSERVED],
+        'value': [v for _, v in OBSERVED],
+        'id': [f'r{int(e)}' for e, _ in OBSERVED]}))
+    storage.storePrediction(pub.uuid, str(NOW - 2.5 * HOUR), 108.0, 'p3', 'engine')
+    startup = SimpleNamespace(
+        aiengine=SimpleNamespace(streamModels={}, storage=storage),
+        networkDB=SimpleNamespace(get_all=lambda: [
+            {'stream_name': 'dot', 'provider_pubkey': PROVIDER}]))
+    app = create_app(testing=True)
+    client = app.test_client()
+    with client.session_transaction() as sess:
+        sess['wallet_open'] = True
+        sess['session_id'] = 'sid'
+    with mock.patch.dict(routes._session_wallets, {'sid': mock.MagicMock()}), \
+            mock.patch.object(routes, 'get_startup', return_value=startup):
+        listed = {s['stream_uuid']: s for s in client.get('/api/engine/streams').get_json()['streams']}
+        chart = client.get(f'/api/engine/performance?stream_uuid={pub.uuid}').get_json()
+    assert listed[pub.uuid]['stream_name'] == 'dot'
+    assert listed[pub.uuid]['observation_stream_uuid'] == sub.uuid
+    assert [(float(o['ts']), o['value']) for o in chart['observations']] == OBSERVED
