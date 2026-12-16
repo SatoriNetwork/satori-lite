@@ -8,8 +8,8 @@ user toggle because it spends gas.
 
 The on-chain prediction is a DIRECTION, not a value: payload byte 0x01 = UP,
 0x02 = DOWN. We derive it from the engine's numeric forecast vs the stream's
-latest value (direction_for). You predict on a gameId, resolved from the stream's on-chain
-streamId via games.binaryGameByStream.
+latest value, as the chain scores it (chain_direction). You predict on a gameId,
+resolved from the stream's on-chain streamId via games.binaryGameByStream.
 """
 
 import logging
@@ -144,7 +144,47 @@ REGISTRY_ABI = [
         "inputs": [{"name": "", "type": "uint32"}],
         "outputs": [{"name": "", "type": "bool"}],
     },
+    {
+        "name": "getHistoryPage",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [
+            {"name": "streamId", "type": "uint32"},
+            {"name": "offset", "type": "uint256"},
+            {"name": "limit", "type": "uint256"},
+        ],
+        "outputs": [
+            {"name": "values", "type": "int232[]"},
+            {"name": "entryHours", "type": "uint24[]"},
+            {"name": "total", "type": "uint16"},
+        ],
+    },
+    {
+        "name": "getDataStreamInfo",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [{"name": "streamId", "type": "uint32"}],
+        "outputs": [
+            {"name": "name", "type": "string"},
+            {"name": "provider", "type": "address"},
+            {"name": "streamType", "type": "uint8"},
+            {"name": "value", "type": "int256"},
+            {"name": "valueHour", "type": "uint256"},
+            {"name": "exists", "type": "bool"},
+        ],
+    },
 ]
+
+# A price stream's provider is its Uniswap pool; the pool's tokens' decimals say which way its price reads.
+POOL_ABI = [
+    {"name": t, "type": "function", "stateMutability": "view", "inputs": [],
+     "outputs": [{"name": "", "type": "address"}]}
+    for t in ("token0", "token1")
+]
+DECIMALS_ABI = [{"name": "decimals", "type": "function", "stateMutability": "view", "inputs": [],
+                 "outputs": [{"name": "", "type": "uint8"}]}]
+
+HISTORY_SIZE = 768  # the registry's ring of a stream's values (SatoriRegistry.sol HISTORY_SIZE)
 
 TIME_UNIT_SECONDS = 86400  # on-chain round = 1 UTC day (SatoriToken.TIME_UNIT_SECONDS)
 
@@ -160,19 +200,37 @@ def parse_base_stream(stream_name: str) -> Optional[Tuple[int, int]]:
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
-def direction_for(forecast, history) -> int:
-    """The forecast's direction from the stream's values (oldest first): UP above
-    the latest, DOWN below it. A forecast equal to the latest (most models fall
-    back to the last value) follows the stream's last move, and a stream that
-    never moved is DOWN: the Satori app's rule (satori src/neuron/base.js
-    directionFor)."""
-    values = [float(v) for v in history]
-    if float(forecast) != values[-1]:
-        return UP if float(forecast) > values[-1] else DOWN
+def _last_move(values) -> Optional[int]:
+    """UP or DOWN by the most recent change in `values` (oldest first), None if none."""
     for i in range(len(values) - 1, 0, -1):
         if values[i] != values[i - 1]:
             return UP if values[i] > values[i - 1] else DOWN
-    return DOWN
+    return None
+
+
+def direction_for(forecast, history, earlier=lambda: ()) -> int:
+    """The forecast's direction from the stream's values (oldest first): UP above
+    the latest, DOWN below it. A forecast equal to the latest (most models fall
+    back to the last value) follows the stream's last move; where the neuron's
+    own values hold none (a new neuron holds one), `earlier()`'s, the registry's
+    history; a stream that never moved is DOWN: the Satori app's rule (satori
+    src/neuron/base.js directionFor)."""
+    values = [float(v) for v in history]
+    if float(forecast) != values[-1]:
+        return UP if float(forecast) > values[-1] else DOWN
+    return _last_move(values) or _last_move(list(earlier())) or DOWN
+
+
+def chain_direction(predictor, stream_id: int, forecast, history, tick: bool = False) -> int:
+    """The day's direction for a stream's game as the chain scores it: on the
+    value the registry stores. A price stream stores its pool's tick, and the
+    neuron forecasts the bridge's readable price, which on an inverted pool runs
+    against the tick (satori src/chain/streamOrientation.js): there the price is
+    negated, so it moves as the tick does, before direction_for. A pool that
+    cannot be read raises: the stream is left out, never guessed."""
+    s = -1 if tick and predictor.inverted(stream_id) else 1
+    return direction_for(s * float(forecast), [s * float(v) for v in history],
+                         lambda: predictor.history(stream_id))
 
 
 def named_allowed(last_submit_ts: int, now: float) -> bool:
@@ -288,6 +346,30 @@ class BasePredictor:
             return bool(self.registry.functions.isNamedStream(int(stream_id)).call())
         except Exception:
             return False  # a registry from before named streams has no such view
+
+    def inverted(self, stream_id: int) -> bool:
+        """Whether a price stream's readable price runs against its tick: its
+        pool's token0 has fewer decimals than its token1 (the bridge's
+        is_inverted, satori-nostr-bridge values.py, which makes the price the
+        neuron is given; the app's orientationOf). Raises when unread."""
+        provider = self.registry.functions.getDataStreamInfo(int(stream_id)).call()[1]
+        pool = self.client.contract(provider, POOL_ABI).functions
+        d0, d1 = (self.client.contract(token, DECIMALS_ABI).functions.decimals().call()
+                  for token in (pool.token0().call(), pool.token1().call()))
+        return d0 < d1
+
+    def history(self, stream_id: int) -> list:
+        """The stream's values on the registry, oldest first (the whole ring, as
+        the app's chain.history); [] when unread."""
+        if self.registry is None:
+            return []
+        try:
+            values, _hours, _total = self.registry.functions.getHistoryPage(
+                int(stream_id), 0, HISTORY_SIZE).call()
+            return [int(v) for v in values]
+        except Exception as e:
+            logger.warning("base predict: could not read stream %s's history: %s", stream_id, e)
+            return []
 
     def predict(self, private_key: str, requests: List[Tuple[int, int]]) -> str:
         """Submit ONE batch. `requests` = [(gameId, direction 1|2), ...]. Signs

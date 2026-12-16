@@ -1379,7 +1379,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             import json
             from satorilib.satori_nostr.models import DatastreamObservation
             from satorineuron.base_predict import (
-                BasePredictor, parse_base_stream, direction_for,
+                BasePredictor, parse_base_stream, chain_direction,
                 named_allowed, submit_batch, evm_address_from_pubkey,
                 no_power_reason)
             from satorineuron.base_config import base_config
@@ -1407,6 +1407,13 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             if predictor.already_predicted(address):
                 logging.info('base predict: already predicted this round', color='cyan')
                 return None
+
+            def _is_tick(raw):
+                """The bridge's unit for the value it stores: 'tick' for a pool's price."""
+                try:
+                    return json.loads(raw)['value'].get('unit') == 'tick'
+                except Exception:
+                    return False
 
             def _current_value(raw):
                 try:
@@ -1437,17 +1444,22 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                     forecast = float(preds[0].get('value'))
                 except (TypeError, ValueError):
                     continue  # non-numeric forecast (echo) — can't take a direction
-                # newest first; the values before the latest settle a tie (direction_for)
-                values = [_current_value(o.get('value'))
-                          for o in self.networkDB.get_observations(source, provider, limit=50)]
+                # newest first; the values before the latest settle a tie, else the registry's (direction_for)
+                observations = self.networkDB.get_observations(source, provider, limit=50)
+                values = [_current_value(o.get('value')) for o in observations]
                 if not values or values[0] is None:
                     continue
                 history = [v for v in reversed(values) if v is not None]
                 gid = predictor.game_for_stream(stream_id)
                 if not gid:
                     continue
-                requests.append((gid, direction_for(forecast, history),
-                                 predictor.is_named(stream_id)))
+                try:
+                    direction = chain_direction(predictor, stream_id, forecast, history,
+                                                tick=_is_tick(observations[0].get('value')))
+                except Exception as e:
+                    logging.warning(f'base predict: stream {stream_id} left out, its pool unread: {e}')
+                    continue
+                requests.append((gid, direction, predictor.is_named(stream_id)))
                 seen.add(stream_id)
 
             if not requests:

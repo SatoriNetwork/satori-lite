@@ -198,6 +198,115 @@ def test_direction_follows_the_last_move_on_a_tie(forecast, history, direction):
     assert bp.direction_for(forecast, history) == direction
 
 
+@pytest.mark.parametrize("history,earlier,direction", [
+    ([10], [9, 10], bp.UP),            # one value of its own (a new neuron): the registry's last move was up
+    ([10], [12, 10, 10], bp.DOWN),     # down
+    ([10, 10], [8, 9, 10], bp.UP),     # its own values never moved: the registry's did
+    ([10], [10], bp.DOWN),             # the registry's never moved either
+    ([10], [], bp.DOWN),               # the registry's unread
+])
+def test_a_tie_its_own_values_do_not_settle_follows_the_registry_history(history, earlier, direction):
+    assert bp.direction_for(10, history, lambda: earlier) == direction
+
+
+def test_the_registry_history_is_read_only_when_its_own_values_do_not_settle_it():
+    def unread():
+        raise AssertionError("read")
+    assert bp.direction_for(10, [11, 10], unread) == bp.DOWN
+    assert bp.direction_for(12, [10], unread) == bp.UP
+
+
+def test_the_registry_history_is_the_whole_ring_oldest_first():
+    from types import SimpleNamespace
+    asked = {}
+
+    def page(stream_id, offset, limit):
+        asked.update(stream_id=stream_id, offset=offset, limit=limit)
+        return SimpleNamespace(call=lambda: ([9, 10, 10], [500, 501, 502], 3))
+    p = bp.BasePredictor.__new__(bp.BasePredictor)
+    p.registry = SimpleNamespace(functions=SimpleNamespace(getHistoryPage=page))
+    assert p.history(4) == [9, 10, 10]
+    assert asked == {"stream_id": 4, "offset": 0, "limit": bp.HISTORY_SIZE}
+
+
+class Streams:
+    """A predictor over streams' pools: inverted or not, and the registry's ticks."""
+
+    def __init__(self, inverted=False, ticks=()):
+        self._inverted, self._ticks, self.asked = inverted, list(ticks), []
+
+    def inverted(self, stream_id):
+        self.asked.append(stream_id)
+        return self._inverted
+
+    def history(self, stream_id):
+        return self._ticks
+
+
+@pytest.mark.parametrize("forecast,history,ticks,direction", [
+    (0.21, [0.20], [], bp.DOWN),            # the price seen goes up: the tick, which the chain scores, goes down
+    (0.19, [0.20], [], bp.UP),
+    (0.20, [0.21, 0.20], [], bp.UP),        # a tie: the price's last move was down, the tick's up
+    (0.20, [0.20], [292046, 292231], bp.UP),  # its own values never moved: the registry's ticks, as they are
+])
+def test_an_inverted_pools_price_is_played_as_its_tick_moves(forecast, history, ticks, direction):
+    assert bp.chain_direction(Streams(inverted=True, ticks=ticks), 2, forecast, history, tick=True) == direction
+
+
+def test_a_pool_that_reads_its_own_way_and_a_stream_of_no_pool_are_played_as_their_values_move():
+    p = Streams(inverted=False)
+    assert bp.chain_direction(p, 3, 1381, [1380], tick=True) == bp.UP
+    assert p.asked == [3]
+    p = Streams(inverted=True)
+    assert bp.chain_direction(p, 1, 623000, [622407], tick=False) == bp.UP
+    assert p.asked == []  # not a tick: no pool to read
+
+
+def _pools(registry_provider, pools, decimals):
+    """A BasePredictor over a faked chain: the registry's stream -> provider, each pool's tokens, each token's decimals."""
+    from types import SimpleNamespace
+
+    def call(v):
+        return SimpleNamespace(call=lambda: v)
+
+    def contract(address, abi):
+        if address in pools:
+            t0, t1 = pools[address]
+            return SimpleNamespace(functions=SimpleNamespace(token0=lambda: call(t0), token1=lambda: call(t1)))
+        return SimpleNamespace(functions=SimpleNamespace(decimals=lambda: call(decimals[address])))
+    p = bp.BasePredictor.__new__(bp.BasePredictor)
+    p.registry = SimpleNamespace(functions=SimpleNamespace(
+        getDataStreamInfo=lambda sid: call(("SATORI/USDC", registry_provider[sid], 1, 0, 0, True))))
+    p.client = SimpleNamespace(contract=contract)
+    return p
+
+
+def test_a_pool_reads_inverted_when_its_token0_has_fewer_decimals():
+    # Base's SATORI/USDC: token0 USDC (6), token1 SATORI (18); WETH/USDC: token0 WETH (18), token1 USDC (6)
+    p = _pools({2: "0xP2", 3: "0xP3"}, {"0xP2": ("0xUSDC", "0xSATORI"), "0xP3": ("0xWETH", "0xUSDC")},
+               {"0xUSDC": 6, "0xSATORI": 18, "0xWETH": 18})
+    assert p.inverted(2) is True
+    assert p.inverted(3) is False
+
+
+def test_an_unread_pool_skips_the_stream_rather_than_guess():
+    p = _pools({2: "0xP2"}, {"0xP2": ("0xUSDC", "0xSATORI")}, {"0xSATORI": 18})
+    with pytest.raises(KeyError):
+        p.inverted(2)
+
+
+def test_the_registry_history_unread_is_empty():
+    from types import SimpleNamespace
+
+    def page(*a):
+        raise ConnectionError("rpc down")
+    p = bp.BasePredictor.__new__(bp.BasePredictor)
+    p.registry = None
+    assert p.history(4) == []
+    p.registry = SimpleNamespace(functions=SimpleNamespace(getHistoryPage=page))
+    assert p.history(4) == []
+
+
 # -- The batch is sent with headroom over its estimate --
 
 
