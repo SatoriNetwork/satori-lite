@@ -1735,11 +1735,6 @@ def register_routes(app):
             config.add(data={'notifications read': read})
         return jsonify({'success': True})
 
-    def _base_staking_open() -> bool:
-        """New Base stakes are paused for now (unstaking and neurons already
-        staked are unaffected). SATORI_BASE_STAKING=1 opens them again."""
-        return os.environ.get('SATORI_BASE_STAKING') == '1'
-
     @app.route('/api/settings/base-predict', methods=['GET'])
     @login_required
     def api_get_base_predict():
@@ -1748,7 +1743,6 @@ def register_routes(app):
         resp = {
             'enabled': bool(config.get().get('predict base on-chain', False)),
             'hour_utc': int(config.get().get('base predict hour utc', 20)),
-            'staking_open': _base_staking_open(),
         }
         try:
             wm = get_or_create_session_wallet()
@@ -1774,14 +1768,14 @@ def register_routes(app):
         """Turn on/off submitting predictions to Base on-chain. Off by default;
         it spends gas. Enabling also performs the one-time delegation setup so
         the neuron can predict with the alias key (no wallet unlock needed
-        afterward): the alias's predictor fee is set to 0, then the wallet
-        delegates its prediction power to the alias. Needs the wallet unlocked
-        (this session) and a little gas on both addresses."""
+        afterward): the alias's predictor fee is set to 0 and it accepts only
+        this wallet, then the wallet delegates its prediction power to the
+        alias. Needs the wallet unlocked (this session) and a little gas on both
+        addresses: a stake either cannot pay for, or the contract would refuse
+        this round, is said in a line before anything is sent."""
         from satorineuron import config
         data = request.json or {}
         enabled = bool(data.get('enabled', False))
-        if enabled and not _base_staking_open():
-            return jsonify({'error': 'Staking on the Satori contract is paused for now. Unstaking still works.'}), 403
 
         # Both on (delegate) and off (undelegate) need the wallet to sign, so it
         # must be unlocked either way.
@@ -1798,7 +1792,22 @@ def register_routes(app):
                 return jsonify({'error': 'Unlock your wallet to change staking.'}), 400
             predictor = _base_predictor()
             if enabled:
-                # Stake: alias fee -> 0, then the wallet delegates to the alias.
+                refusal = predictor.stake_refusal(wallet_addr, alias_addr)
+                if refusal:
+                    return jsonify({'error': refusal}), 400
+                # The alias pays the fee step and each day's batch; the wallet, its delegation.
+                claimer = _base_claimer()
+                if claimer.eth_balance(alias_addr) == 0:
+                    return jsonify({'error': (
+                        f"This neuron's alias {alias_addr} has no ETH on Base to pay the gas "
+                        f"of staking and of its daily predictions. Send it a little ETH on "
+                        f"Base, then stake again.")}), 400
+                if (predictor.current_delegate(wallet_addr).lower() != alias_addr.lower()
+                        and claimer.eth_balance(wallet_addr) == 0):
+                    return jsonify({'error': (
+                        f"Your wallet's Base address {wallet_addr} has no ETH to pay the gas. "
+                        f"Send it a little ETH on Base, then stake again.")}), 400
+                # Stake: alias fee -> 0, it accepts only the wallet, then the wallet delegates to it.
                 setup = predictor.ensure_delegation(
                     wallet_key=wallet.account.key.to_0x_hex(), wallet_address=wallet_addr,
                     alias_key=alias.account.key.to_0x_hex(), alias_address=alias_addr)

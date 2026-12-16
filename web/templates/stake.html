@@ -1751,13 +1751,12 @@
         const noGas = !!(w && !w.error && !(w.eth > 0));
         const gasReason = 'Your wallet needs a little Base ETH to pay for this.';
         const toThis = s.staked && s.to_this_neuron !== false;
-        const closed = p.staking_open === false;  // new stakes paused, unstake still works
 
         if (toThis && !p.enabled) {
             // staked on-chain (say, an imported wallet) but this neuron's daily loop is off
             bstSet('idle', 'Staked, not predicting',
                 'Your wallet is staked with this neuron, but this neuron is not sending predictions yet.',
-                [['Start predicting', 'primary', () => baseStake(true), closed]]);
+                [['Start predicting', 'primary', () => baseStake(true)]]);
         } else if (toThis) {
             bstSet('staked', satori === 0 ? 'Staked, with no SATORI to predict with' : 'Staked and predicting',
                 satori != null ? bstFmt(satori, 8) + ' SATORI staked.' : '',
@@ -1765,16 +1764,14 @@
         } else if (s.staked) {
             bstSet('elsewhere', 'Staked with another address',
                 'Your wallet is staked, but not with this neuron, so this neuron cannot predict with it.',
-                [['Stake with this neuron', 'primary', () => baseStake(true), noGas || closed]]);
+                [['Stake with this neuron', 'primary', () => baseStake(true), noGas]]);
         } else {
             bstSet('off', 'Not staked', 'Your tokens are free to move. This neuron is not predicting on the Satori contract.',
-                [['Stake', 'primary', () => baseStake(true), noGas || closed]]);
+                [['Stake', 'primary', () => baseStake(true), noGas]]);
         }
 
         const alias = bst.balances && bst.balances.alias;
-        if (closed && !(toThis && p.enabled)) {
-            bstNote('Staking on the Satori contract is paused for now. Unstaking still works.', true);
-        } else if (noGas) {
+        if (noGas) {
             bstNote(gasReason + ' Send some to the wallet address below.', true);
         } else if (toThis && alias && !alias.error && !(alias.eth > 0)) {
             bstNote('The alias has no ETH, so the daily prediction cannot be sent. Send a little Base ETH to the alias address below.', true);

@@ -8,7 +8,7 @@ user toggle because it spends gas.
 
 The on-chain prediction is a DIRECTION, not a value: payload byte 0x01 = UP,
 0x02 = DOWN. We derive it from the engine's numeric forecast vs the stream's
-latest value. You predict on a gameId, resolved from the stream's on-chain
+latest value (direction_for). You predict on a gameId, resolved from the stream's on-chain
 streamId via games.binaryGameByStream.
 """
 
@@ -63,7 +63,9 @@ GAMES_ABI = [
 # Delegation: the wallet delegates its prediction power to the alias
 # (on the hub) so the neuron can predict with the always-available alias key
 # while rewards still accrue to the wallet. The alias's predictor fee is set
-# to 0 (on rewards) so it takes no cut of the wallet's delegated rewards.
+# to 0 (on rewards) so it takes no cut of the wallet's delegated rewards, and
+# the alias accepts only this wallet (the hub's allowedDelegator), so no one
+# else's stake dilutes the wallet's share of its rewards.
 HUB_ABI = [
     {
         "name": "delegatePredictionPower",
@@ -72,7 +74,38 @@ HUB_ABI = [
         "inputs": [{"name": "delegate", "type": "address"}],
         "outputs": [],
     },
+    {
+        "name": "setAllowedDelegator",
+        "type": "function",
+        "stateMutability": "nonpayable",
+        "inputs": [{"name": "allowed", "type": "address"}],
+        "outputs": [],
+    },
+    {
+        "name": "allowedDelegator",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [{"name": "", "type": "address"}],
+        "outputs": [{"name": "", "type": "address"}],
+    },
+    {
+        "name": "lastPredictionDelegation",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [{"name": "", "type": "address"}],
+        "outputs": [
+            {"name": "delegate", "type": "address"},
+            {"name": "undelegatedRound", "type": "uint24"},
+        ],
+    },
 ]
+
+# A stake the hub refuses this round (SatoriHub _delegatePredictionPower), in
+# the Satori app's words (satori src/chain/index.js PLAIN). A round is a UTC day.
+LOCKED = ("This wallet predicted or unstaked this round, so it can stake from "
+          "the next round (00:00 UTC).")
+DELEGATE_ACTIVE = ("The address this wallet stakes with predicted this round, so it "
+                   "can move its stake to this neuron from the next round (00:00 UTC).")
 
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 
@@ -127,9 +160,19 @@ def parse_base_stream(stream_name: str) -> Optional[Tuple[int, int]]:
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
-def direction_from(forecast, latest) -> int:
-    """UP if the forecast is above the latest value, else DOWN. (Ties → DOWN.)"""
-    return UP if float(forecast) > float(latest) else DOWN
+def direction_for(forecast, history) -> int:
+    """The forecast's direction from the stream's values (oldest first): UP above
+    the latest, DOWN below it. A forecast equal to the latest (most models fall
+    back to the last value) follows the stream's last move, and a stream that
+    never moved is DOWN: the Satori app's rule (satori src/neuron/base.js
+    directionFor)."""
+    values = [float(v) for v in history]
+    if float(forecast) != values[-1]:
+        return UP if float(forecast) > values[-1] else DOWN
+    for i in range(len(values) - 1, 0, -1):
+        if values[i] != values[i - 1]:
+            return UP if values[i] > values[i - 1] else DOWN
+    return DOWN
 
 
 def named_allowed(last_submit_ts: int, now: float) -> bool:
@@ -251,10 +294,14 @@ class BasePredictor:
         with the wallet key. Returns the 0x tx hash. Raises on send/revert."""
         if not requests:
             raise ValueError("no predictions to submit")
+        from satorilib.chain.channels import HOOK_GAS
         payloads = [(int(game_id), bytes([int(direction)])) for game_id, direction in requests]
+        # The bare estimate starves the batch (out of gas at the 63/64 mark on a
+        # fork of Base, tree/neuron-onchain.md): HOOK_GAS over it, as the app
+        # sends every write. Unused gas is not charged.
         return self.client.send(
             self.engine.functions.predictMultipleWithPayloads(payloads),
-            private_key=private_key)
+            private_key=private_key, gas_pad=HOOK_GAS)
 
     # ---- Delegation setup (one-time) ---------------------------------------
     def incoming_delegated_power(self, address: str) -> int:
@@ -281,6 +328,16 @@ class BasePredictor:
         return self.client.send(
             self.rewards.functions.setPredictorFee(0), private_key=private_key)
 
+    def allowed_delegator(self, address: str) -> str:
+        """The one address that may delegate to `address` (0x0: anyone)."""
+        return self.hub.functions.allowedDelegator(to_checksum_address(address)).call()
+
+    def allow_delegator(self, private_key: str, wallet_address: str) -> str:
+        """The signer (the alias) accepts only `wallet_address` as its delegator."""
+        return self.client.send(
+            self.hub.functions.setAllowedDelegator(to_checksum_address(wallet_address)),
+            private_key=private_key)
+
     def delegate_to(self, private_key: str, delegate_address: str) -> str:
         """Delegate the signer's prediction power to `delegate_address` (hub)."""
         return self.client.send(
@@ -289,22 +346,49 @@ class BasePredictor:
 
     def ensure_delegation(self, wallet_key: str, wallet_address: str,
                           alias_key: str, alias_address: str) -> dict:
-        """Idempotent one-time setup: the alias's cut → 0% (alias signs),
-        THEN the wallet delegates its prediction power to the alias (wallet
-        signs). Reads on-chain state first so we never spend gas re-doing a step
-        that's already in place. Signing keys are only needed here (setup)."""
+        """Idempotent one-time setup, the Satori app's (satori src/chain/index.js
+        delegate): the alias's cut → 0% and the alias accepts only this wallet
+        (alias signs), THEN the wallet delegates its prediction power to the
+        alias (wallet signs). Reads on-chain state first so we never spend gas
+        re-doing a step that's already in place. Signing keys are only needed
+        here (setup)."""
         result = {}
         # 1. alias predictor fee -> 0 (before delegation)
         if self.effective_predictor_fee(alias_address) != 0:
             result["fee_tx"] = self.set_predictor_fee_zero(alias_key)
         else:
             result["fee"] = "already 0"
-        # 2. wallet delegates to alias
+        # 2. the alias accepts only this wallet
+        if self.allowed_delegator(alias_address).lower() != wallet_address.lower():
+            result["allowed_tx"] = self.allow_delegator(alias_key, wallet_address)
+        else:
+            result["allowed"] = "already this wallet"
+        # 3. wallet delegates to alias
         if self.current_delegate(wallet_address).lower() != alias_address.lower():
             result["delegate_tx"] = self.delegate_to(wallet_key, alias_address)
         else:
             result["delegate"] = "already delegated"
         return result
+
+    def stake_refusal(self, wallet_address: str, alias_address: str) -> Optional[str]:
+        """Why the hub would refuse the wallet's stake with the alias this round,
+        in plain words (LOCKED, DELEGATE_ACTIVE), or None: read before anything
+        is sent, as the app's stakeRefusal (satori src/chain/index.js)."""
+        current = self.current_delegate(wallet_address)
+        if current.lower() == alias_address.lower():
+            return None
+        rnd = self.current_round()
+        predicted = lambda address: int(self.engine.functions.predictedStreamsCount(
+            to_checksum_address(address), rnd).call()) != 0
+        if int(current, 16) != 0:
+            return DELEGATE_ACTIVE if predicted(current) else None
+        left, unstaked_round = self.hub.functions.lastPredictionDelegation(
+            to_checksum_address(wallet_address)).call()
+        unstaked_now = int(unstaked_round) == rnd
+        if (unstaked_now or predicted(wallet_address)) and not (
+                unstaked_now and left.lower() == alias_address.lower()):
+            return LOCKED
+        return None
 
     def undelegate(self, wallet_key: str) -> str:
         """Undelegate (delegate to address(0)). Frees the wallet's prediction

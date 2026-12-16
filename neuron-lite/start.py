@@ -1379,7 +1379,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             import json
             from satorilib.satori_nostr.models import DatastreamObservation
             from satorineuron.base_predict import (
-                BasePredictor, parse_base_stream, direction_from,
+                BasePredictor, parse_base_stream, direction_for,
                 named_allowed, submit_batch, evm_address_from_pubkey,
                 no_power_reason)
             from satorineuron.base_config import base_config
@@ -1437,16 +1437,16 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                     forecast = float(preds[0].get('value'))
                 except (TypeError, ValueError):
                     continue  # non-numeric forecast (echo) — can't take a direction
-                obs = self.networkDB.get_observations(source, provider, limit=1)
-                if not obs:
+                # newest first; the values before the latest settle a tie (direction_for)
+                values = [_current_value(o.get('value'))
+                          for o in self.networkDB.get_observations(source, provider, limit=50)]
+                if not values or values[0] is None:
                     continue
-                current = _current_value(obs[0].get('value'))
-                if current is None:
-                    continue
+                history = [v for v in reversed(values) if v is not None]
                 gid = predictor.game_for_stream(stream_id)
                 if not gid:
                     continue
-                requests.append((gid, direction_from(forecast, current),
+                requests.append((gid, direction_for(forecast, history),
                                  predictor.is_named(stream_id)))
                 seen.add(stream_id)
 

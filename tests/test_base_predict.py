@@ -180,3 +180,123 @@ def _chain(delegate=ZERO):
 def test_stake_status_says_whether_the_wallet_is_staked():
     assert _chain(delegate=ALIAS).stake_status(WALLET) == {"staked": True}
     assert _chain().stake_status(WALLET) == {"staked": False}
+
+
+# -- The day's direction: a forecast equal to the latest follows the last move --
+
+
+@pytest.mark.parametrize("forecast,history,direction", [
+    (11, [9, 10], bp.UP),            # above the latest
+    (9.5, [9, 10], bp.DOWN),         # below it
+    (10, [9, 10], bp.UP),            # equal (a model that falls back to the last value): the last move was up
+    (10, [11, 10], bp.DOWN),         # the last move was down
+    (10, [9, 10, 10, 10], bp.UP),    # repeats are not a move: the last change counts
+    (10, [10, 10, 10], bp.DOWN),     # a stream that never moved
+    (10, [10], bp.DOWN),
+])
+def test_direction_follows_the_last_move_on_a_tie(forecast, history, direction):
+    assert bp.direction_for(forecast, history) == direction
+
+
+# -- The batch is sent with headroom over its estimate --
+
+
+def test_the_batch_is_sent_with_the_hook_gas_over_its_estimate():
+    from types import SimpleNamespace
+    from satorilib.chain.channels import HOOK_GAS
+    sent = {}
+    p = bp.BasePredictor.__new__(bp.BasePredictor)
+    p.engine = SimpleNamespace(functions=SimpleNamespace(predictMultipleWithPayloads=lambda payloads: payloads))
+    p.client = SimpleNamespace(send=lambda fn, private_key, gas_pad=0: sent.update(fn=fn, gas_pad=gas_pad) or "0xtx")
+    assert p.predict("k", [(3, bp.UP)]) == "0xtx"
+    assert sent == {"fn": [(3, b"\x01")], "gas_pad": HOOK_GAS}
+
+
+# -- A stake the hub would refuse this round is said before anything is sent --
+
+OTHER = "0x9f505692808622fc1F0fbb53324262162C788762"
+ROUND = 20438
+
+
+def _hub(delegate=ZERO, predicted=(), left=ZERO, unstaked_round=0):
+    """A BasePredictor over a faked chain: the wallet's delegate, the addresses
+    that predicted this round, and the wallet's last unstake (whom, which round)."""
+    from types import SimpleNamespace
+    call = lambda value: SimpleNamespace(call=lambda: value)
+    p = bp.BasePredictor.__new__(bp.BasePredictor)
+    p.rewards = SimpleNamespace(functions=SimpleNamespace(
+        predictionDelegateInfo=lambda address: call((delegate, 0))))
+    p.engine = SimpleNamespace(functions=SimpleNamespace(
+        predictedStreamsCount=lambda address, rnd: call(3 if address in predicted and rnd == ROUND else 0)))
+    p.hub = SimpleNamespace(functions=SimpleNamespace(
+        lastPredictionDelegation=lambda address: call((left, unstaked_round))))
+    p.current_round = lambda: ROUND
+    return p
+
+
+def test_a_fresh_wallet_may_stake():
+    assert _hub().stake_refusal(WALLET, ALIAS) is None
+
+
+def test_a_wallet_already_staked_with_the_alias_is_not_refused():
+    assert _hub(delegate=ALIAS, predicted=(ALIAS,)).stake_refusal(WALLET, ALIAS) is None
+
+
+def test_a_wallet_that_predicted_this_round_is_locked():
+    assert _hub(predicted=(WALLET,)).stake_refusal(WALLET, ALIAS) == bp.LOCKED
+
+
+def test_a_wallet_that_unstaked_this_round_is_locked_but_may_return():
+    assert _hub(left=OTHER, unstaked_round=ROUND).stake_refusal(WALLET, ALIAS) == bp.LOCKED
+    assert _hub(left=ALIAS, unstaked_round=ROUND).stake_refusal(WALLET, ALIAS) is None
+    assert _hub(left=OTHER, unstaked_round=ROUND - 1).stake_refusal(WALLET, ALIAS) is None
+
+
+def test_a_switch_from_an_address_that_predicted_this_round_waits():
+    assert _hub(delegate=OTHER, predicted=(OTHER,)).stake_refusal(WALLET, ALIAS) == bp.DELEGATE_ACTIVE
+    assert _hub(delegate=OTHER).stake_refusal(WALLET, ALIAS) is None
+
+
+# -- First stake: the app's setup, each step only when needed --
+
+
+class Setup(bp.BasePredictor):
+    """ensure_delegation over a faked chain: the alias's fee, whom it accepts
+    as its delegator, and the wallet's delegate; each send recorded."""
+
+    def __init__(self, fee=500, allowed=ZERO, delegate=ZERO):
+        self.fee, self.allowed, self.delegate, self.sent = fee, allowed, delegate, []
+
+    def effective_predictor_fee(self, address):
+        return self.fee
+
+    def allowed_delegator(self, address):
+        return self.allowed
+
+    def current_delegate(self, address):
+        return self.delegate
+
+    def set_predictor_fee_zero(self, key):
+        self.sent.append(("setPredictorFee(0)", key))
+        return "0xfee"
+
+    def allow_delegator(self, key, wallet):
+        self.sent.append(("setAllowedDelegator", key, wallet))
+        return "0xallow"
+
+    def delegate_to(self, key, delegate):
+        self.sent.append(("delegatePredictionPower", key, delegate))
+        return "0xdelegate"
+
+
+def test_a_first_stake_sets_the_fee_lets_only_the_wallet_in_then_delegates():
+    s = Setup()
+    s.ensure_delegation(wallet_key="w", wallet_address=WALLET, alias_key="a", alias_address=ALIAS)
+    assert s.sent == [("setPredictorFee(0)", "a"), ("setAllowedDelegator", "a", WALLET),
+                      ("delegatePredictionPower", "w", ALIAS)]
+
+
+def test_a_stake_set_up_before_sends_nothing():
+    s = Setup(fee=0, allowed=WALLET.lower(), delegate=ALIAS.lower())
+    s.ensure_delegation(wallet_key="w", wallet_address=WALLET, alias_key="a", alias_address=ALIAS)
+    assert s.sent == []
