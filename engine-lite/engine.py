@@ -712,6 +712,10 @@ class StreamModel:
             self.adapter = adapter
             self.pilot = adapter(uid=self.streamUuid)
             self.pilot.load(self.modelPath())
+            # A stream that began on the Starter has the Starter for its stable model: as at a restart
+            # (initializeFromServer), a pilot with no model yet is the stable one, and _checkStable tries the extras.
+            if type(getattr(self, 'stable', None)) is StarterAdapter and self.pilot.model is None:
+                self.stable = copy.deepcopy(self.pilot)
         return adapter
 
     def _single_training_iteration(self):

@@ -1047,6 +1047,81 @@ class TestAShortStreamTriesEts:
         assert self._forecast(m) == m.data['value'].iloc[-1]
 
 
+class TestAShortStreamThatGrowsLive:
+    """A stream that starts under MIN_OBSERVATIONS_FOR_TRAINED_MODEL is on a StarterAdapter, and grows by ingestion with
+    no restart: the live path must give what a restart gives (a stable model that is the default model with none under
+    400 values), so the extras are tried at each turn and ETS forecasts from the 30th value."""
+
+    @pytest.fixture(autouse=True)
+    def _ets_alone_in_a_temporary_folder(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(StreamModel, 'modelPath', lambda m: str(tmp_path / f'{m.adapter.__name__}.joblib'))
+        monkeypatch.setattr(engine_module, 'AUTO_EXTRAS', [ETSAdapter])
+        monkeypatch.setattr(StreamModel, 'run_forever', lambda m: setattr(m, '_queued', True))   # no real queue
+
+    @staticmethod
+    def _stream(values, start):
+        """A stream that has `start` of its values when the neuron starts. Returns it and a function that ingests the
+        next value and runs the turn the queue worker would run (once it is queued)."""
+        import threading
+        m = StreamModel.__new__(StreamModel)
+        m._modelLock = threading.RLock()
+        m.streamUuid = m.predictionStreamUuid = 'live-uuid'
+        m.horizonSeconds, m.cpu, m.failedAdapters = None, 4, []
+        m.preferredAdapters = m.defaultAdapters = [XgbAdapter, StarterAdapter]
+        everything = _daily(values)
+        stored = {'rows': everything.iloc[:start]}
+        m.storage = SimpleNamespace(
+            getStreamDataForEngine=lambda uuid: stored['rows'],
+            storeStreamData=lambda uuid, frame: len(frame))
+        m.initializeFromServer()
+
+        def ingestNext():
+            m._ingestData(everything.iloc[len(m.data):len(m.data) + 1])
+            if m._queued:
+                m._single_training_iteration()
+        return m, ingestNext
+
+    @staticmethod
+    def _forecast(m):
+        return m._runForecast(m.stable)['pred'].iloc[0]
+
+    def test_a_stream_that_starts_with_5_values_gets_ets_at_30_with_no_restart(self):
+        values = _level(3, 40)
+        m, ingestNext = self._stream(values, start=5)
+        assert type(m.stable) is StarterAdapter and m.adapter is StarterAdapter and not m._queued
+        while len(m.data) < 29:
+            ingestNext()
+            # no forecast changes at the switch (10 values), nor before the 30th value
+            assert m.extra is None and m.forecastsWith() is None
+            assert self._forecast(m) == m.data['value'].iloc[-1]
+        assert m._queued and m.adapter is XgbAdapter
+        assert type(m.stable) is XgbAdapter and m.stable.model is None
+        ingestNext()
+        assert len(m.data) == 30
+        assert type(m.extra) is ETSAdapter and m.forecastsWith() == 'ETSAdapter'
+        forecast = self._forecast(m)
+        assert forecast != m.data['value'].iloc[-1] and forecast == m.extra.predict(data=m.data)['pred'].iloc[0]
+        while len(m.data) < 40:
+            ingestNext()
+            assert type(m.extra) is ETSAdapter and m.forecastsWith() == 'ETSAdapter'
+
+    def test_the_live_path_gives_what_a_restart_gives(self):
+        values = _level(3, 40)
+        m, ingestNext = self._stream(values, start=5)
+        while len(m.data) < 40:
+            ingestNext()
+        again, _ = self._stream(values, start=40)                    # the neuron restarts
+        assert again.forecastsWith() == m.forecastsWith() == 'ETSAdapter'
+        assert self._forecast(again) == self._forecast(m)
+
+    def test_a_random_walk_grown_live_keeps_the_last_value(self):
+        m, ingestNext = self._stream(_walk(3, 40), start=5)
+        while len(m.data) < 40:
+            ingestNext()
+        assert type(m.stable) is XgbAdapter and m.extra is None and m.forecastsWith() is None
+        assert self._forecast(m) == m.data['value'].iloc[-1]
+
+
 class TestTheEngineChecksAChosenAdapter:
     """StreamModel: an adapter that does not check itself is used only once it has passed."""
 
