@@ -655,12 +655,18 @@ class NetworkDB:
 
     def get_observations(self, stream_name: str, provider_pubkey: str,
                          limit: int = 50) -> list[dict]:
-        """Return recent observations for a stream."""
+        """Return recent observations for a stream, the newest first: by when each
+        was received, and a batch saved in one second (a derived stream's
+        backfill, a relay's history on connecting) shares that second, so it is
+        ordered by the values' own time, observed_at, then by the order stored.
+        observed_at, not seq_num (a publisher that lost its database counts again
+        from 1) and not round (only bridge streams carry one). Base predict reads
+        the first as the stream's current value."""
         conn = self._get_conn()
         rows = conn.execute("""
             SELECT * FROM observations
             WHERE stream_name = ? AND provider_pubkey = ?
-            ORDER BY received_at DESC LIMIT ?
+            ORDER BY received_at DESC, observed_at DESC, id DESC LIMIT ?
         """, (stream_name, provider_pubkey, limit)).fetchall()
         return [dict(r) for r in rows]
 

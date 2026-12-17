@@ -206,6 +206,43 @@ class TestObservations:
         assert obs[0]['value'] == '200'
         assert obs[1]['value'] == '100'
 
+    # A batch saved in one second (a derived stream's backfill, a relay's history on connecting) has one received_at: the order
+    # of its rows is then the values' own, the newest first (base predict reads observations[0] as the stream's current value).
+
+    @pytest.fixture
+    def one_second(self, monkeypatch):
+        monkeypatch.setattr(time, 'time', lambda: 1_797_504_586.4)
+
+    def test_a_batch_saved_in_one_second_comes_back_newest_first(self, db, one_second):
+        for day in range(1, 8):    # a derived stream: oldest day first, each under its round, its seq counting up
+            db.save_observation('km', 'me', str(day), None, seq_num=day, observed_at=day * 86400, round_num=day * 86400)
+        assert [o['value'] for o in db.get_observations('km', 'me')] == ['7', '6', '5', '4', '3', '2', '1']
+        assert [o['value'] for o in db.get_observations('km', 'me', limit=3)] == ['7', '6', '5']   # the newest three, not any three
+
+    def test_the_values_own_time_orders_a_batch_not_the_order_it_was_stored_in(self, db, one_second):
+        for day in (5, 3, 7, 4, 6):    # a relay's history, as it came
+            db.save_observation('btc-price', 'abc123', str(day), f'e{day}', seq_num=day, observed_at=day * 3600)
+        assert [o['value'] for o in db.get_observations('btc-price', 'abc123')] == ['7', '6', '5', '4', '3']
+
+    def test_a_publisher_that_began_counting_again_has_its_newer_values_first(self, db, one_second):
+        """Its seq_num went back to 1 (it lost its database); its values, observed later, are still the newest."""
+        for seq, at in ((8, 1000), (9, 2000), (1, 3000), (2, 4000)):
+            db.save_observation('btc-price', 'abc123', f'{at}', None, seq_num=seq, observed_at=at)
+        assert [o['value'] for o in db.get_observations('btc-price', 'abc123')] == ['4000', '3000', '2000', '1000']
+
+    def test_a_batch_with_no_observed_time_comes_back_newest_stored_first(self, db, one_second):
+        for value in ('a', 'b', 'c'):
+            db.save_observation('btc-price', 'abc123', value)
+        assert [o['value'] for o in db.get_observations('btc-price', 'abc123')] == ['c', 'b', 'a']
+
+    def test_when_it_was_received_still_comes_before_the_values_own_time(self, db, monkeypatch):
+        """A value that came in late is the latest one received: only a tie is broken by the values' time."""
+        monkeypatch.setattr(time, 'time', lambda: 1000.0)
+        db.save_observation('btc-price', 'abc123', 'newer value, early', None, observed_at=9000)
+        monkeypatch.setattr(time, 'time', lambda: 2000.0)
+        db.save_observation('btc-price', 'abc123', 'older value, late', None, observed_at=100)
+        assert [o['value'] for o in db.get_observations('btc-price', 'abc123')] == ['older value, late', 'newer value, early']
+
     def test_get_observations_respects_limit(self, db):
         for i in range(10):
             db.save_observation('btc-price', 'abc123', str(i), f'e{i}')
