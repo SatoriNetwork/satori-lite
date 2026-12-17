@@ -876,6 +876,7 @@
                             <div class="settings-stat-value font-mono-small" id="relayPrivateUrl">{{ relay_status.private_url_hint or '-' }}</div>
                         </div>
                     </div>
+                    <div class="set-help d-none" id="relayDirectLine"></div>
                 </div>
 
                 <div class="set-section">
@@ -1186,8 +1187,19 @@
         label.textContent = 'Relay off';
     }
 
+    // The pipe to this neuron's own relay: said while direct links are on and the relay runs (the route's `direct_links`).
+    function relayDirectLine(status) {
+        return status.direct_links === true
+            ? 'Apps and Lites linked directly to this neuron can also read what this relay holds of your own public streams, with no open port.'
+            : '';
+    }
+
     function renderRelayStatus(status) {
         currentRelayStatus = status;
+        const directLine = relayDirectLine(status);
+        const directBox = document.getElementById('relayDirectLine');
+        directBox.textContent = directLine;
+        directBox.classList.toggle('d-none', !directLine);
         document.getElementById('relayNostrPubkey').textContent = status.nostr_pubkey || 'Not generated';
         document.getElementById('relayPublicUrl').textContent = status.public_url_hint || '-';
         document.getElementById('relayPrivateUrl').textContent = status.private_url_hint || '-';

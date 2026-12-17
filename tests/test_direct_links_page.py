@@ -511,3 +511,119 @@ class TestPageWithTheRoute:
         assert self.say(text, page) == 'Linking directly with 1 app or Lite\u2026'
         neuron._networkLinks[pub(1)].bridge._piping = object()  # its channel carries frames
         assert self.say(text, page) == 'Linked directly with 1 app or Lite.'
+
+
+# ── The Local relay card: the pipe to the neuron's own relay ─────────
+
+LINE = 'Apps and Lites linked directly to this neuron can also read what this relay holds of your own public streams, with no open port.'
+
+
+def relay_up(neuron, running=True):
+    """The neuron's relay manager, as far as the route reads it: `status()` of a relay that runs, or of one that does not."""
+    neuron.localRelay = SimpleNamespace(status=lambda: {
+        'running': running, 'running_mode': 'public' if running else 'off', 'desired_mode': 'public' if running else 'off',
+        'public_port': 7777, 'private_port': 7778, 'last_error': None})
+
+
+class TestRelayCardRoute:
+    """`direct_links` is true when the pipe is in play: direct links are on AND the neuron's own relay runs. That is the whole condition
+    (`Direct.relay()` is asked for the relay's address on each REQ, which is only answered while the relay runs)."""
+
+    def get(self, neuron, page):
+        client = page.app.test_client()
+        with client.session_transaction() as sess:
+            sess['wallet_open'] = True
+            sess['session_id'] = 'sid'
+        return client.get('/api/settings/relay/status').get_json()
+
+    def test_on_and_the_relay_runs_is_a_pipe(self, neuron, page):
+        neuron._networkDirectInit()
+        relay_up(neuron)
+        assert self.get(neuron, page)['direct_links'] is True
+
+    def test_the_relay_off_is_none(self, neuron, page):
+        neuron._networkDirectInit()
+        relay_up(neuron, running=False)
+        assert self.get(neuron, page)['direct_links'] is False
+
+    @pytest.mark.parametrize('how', ['config', 'starting'])
+    def test_direct_links_off_is_none_whatever_the_relay_does(self, neuron, page, how):
+        if how == 'config':
+            direct_links(False)
+            neuron._networkDirectInit()
+        relay_up(neuron)
+        assert self.get(neuron, page)['direct_links'] is False
+
+    def test_a_direct_that_could_not_be_made_is_none(self, neuron, page, monkeypatch):
+        monkeypatch.setattr('satorineuron.direct.Direct', mock.Mock(side_effect=RuntimeError('no')))
+        neuron._networkDirectInit()
+        relay_up(neuron)
+        assert self.get(neuron, page)['direct_links'] is False
+
+    def test_without_a_relay_manager_it_is_none_and_the_rest_of_the_answer_is_as_it_was(self, neuron, page):
+        neuron._networkDirectInit()  # no localRelay on the neuron
+        body = self.get(neuron, page)
+        assert body == {'last_error': 'Relay manager is not available in this runtime.', 'desired_mode': 'off',
+                        'running_mode': 'off', 'running': False, 'direct_links': False}
+
+    def test_the_rest_of_a_status_is_the_managers_own(self, neuron, page):
+        neuron._networkDirectInit()
+        relay_up(neuron)
+        body = self.get(neuron, page)
+        assert body['public_port'] == 7777 and body['running'] is True and body['nostr_pubkey'] == neuron.nostrPubkey
+
+    def test_the_settings_page_gets_the_same_answer(self, neuron, page):
+        neuron._networkDirectInit()
+        relay_up(neuron)
+        assert '"direct_links": true' in page.settings()  # `currentRelayStatus = {{ relay_status|tojson }}`
+
+
+@needs_node
+class TestRelayCardPage:
+
+    def line(self, text, status):
+        return run(text, ['relayDirectLine'], f'console.log(JSON.stringify(relayDirectLine({json.dumps(status)})));')
+
+    def test_the_words_say_what_the_pipe_does_and_no_more(self, text):
+        assert self.line(text, {'direct_links': True}) == LINE
+
+    @pytest.mark.parametrize('status', [{'direct_links': False}, {}, {'running': True}, {'direct_links': None}])
+    def test_otherwise_it_says_nothing(self, text, status):
+        assert self.line(text, status) == ''
+
+    def test_the_line_is_an_element_of_the_card_hidden_until_the_status_says_so(self, text):
+        card = text[text.index('Local Relay Server'):text.index('id="relayStatusTableBody"')]  # the Local relay card, to its status table
+        found = re.findall(r'<div[^>]*id="relayDirectLine"[^>]*>', card)
+        assert len(found) == 1 and 'd-none' in found[0]
+        assert card.index('id="relayNostrPubkey"') < card.index('id="relayDirectLine"')  # in the card's first section, with the stats
+
+    def test_the_words_live_in_one_place_the_template_does_not_copy_them(self, text):
+        assert text.count('with no open port') == 1
+
+    def render(self, text, *statuses):
+        """`renderRelayStatus` of the page for each status in turn, the card's line after each: [{hidden, text}]."""
+        return run(text, ['renderRelayStatus', 'describeRelayStatus', 'relayDirectLine'], '''
+            const els = {};
+            const el = (id) => (els[id] ||= {id, style: {}, className: '', textContent: '', innerHTML: '', value: '', disabled: false,
+                classes: new Set(id === 'relayDirectLine' ? ['d-none'] : []),
+                classList: {add(c) { els[id].classes.add(c); }, remove(c) { els[id].classes.delete(c); },
+                    toggle(c, force) { force ? els[id].classes.add(c) : els[id].classes.delete(c); return force; }},
+                appendChild() {}});
+            const document = {getElementById: el, createElement: () => ({})};
+            let currentRelayStatus = null;
+            function updateModeCards() {}
+            function updateHeroPill() {}
+            const out = [];
+            for (const s of %s) {
+                renderRelayStatus(s);
+                out.push({hidden: els.relayDirectLine.classes.has('d-none'), text: els.relayDirectLine.textContent});
+            }
+            console.log(JSON.stringify(out));
+        ''' % json.dumps(list(statuses)))
+
+    def test_rendering_a_status_shows_the_line_and_the_next_one_takes_it_away(self, text):
+        got = self.render(text, {'direct_links': True, 'running': True}, {'direct_links': False, 'running': False}, {'direct_links': True})
+        assert got == [{'hidden': False, 'text': LINE}, {'hidden': True, 'text': ''}, {'hidden': False, 'text': LINE}]
+
+    def test_an_answer_without_it_leaves_the_card_without_the_line(self, text):
+        assert self.render(text, {'running': True}) == [{'hidden': True, 'text': ''}]
