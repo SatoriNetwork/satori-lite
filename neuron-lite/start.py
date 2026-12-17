@@ -967,12 +967,15 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
 
     async def _networkIngestAsk(self, ConfigClass) -> bool:
         """Ask Ingest which streams are ours, connect to the relay of each
-        and follow them. True when a stream of Ingest's is known, asked or
-        not: an answer that is not valid, or none, leaves what is known."""
+        and follow them. True when the answer changed something (a stream
+        subscribed, or moved to another relay): an answer that is not valid,
+        or none, or one that names what is known, is False and leaves what is
+        known."""
         db = self.networkDB
         url = config.get().get('ingest url') or self.INGEST_URL
+        changed = None
         try:
-            await asyncio.to_thread(
+            changed = await asyncio.to_thread(
                 ingest.ask_directory, db, self._networkSecretHex, url)
         except Exception as e:
             logging.warning(f'Ingest: the directory was not read: {e}')
@@ -989,13 +992,14 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             # A relay already connected is not told of a new stream by
             # connecting; the same follow again is not sent twice.
             await self._networkRefreshFollowed()
-        return bool(rows)
+        return bool(changed)
 
     async def _networkIngestFast(self, ConfigClass) -> None:
-        """After a new code: ask Ingest at once and each minute until a
-        stream is known, an hour at most. A person who has just scanned the
-        code sees their stream within a minute of their first point, not
-        at the next hourly pass."""
+        """After a new code: ask Ingest at once and each minute until an
+        answer changes something (a stream new to us), an hour at most. A
+        person who has just scanned the code, a second phone's too, sees
+        their stream within a minute of their first point, not at the next
+        hourly pass."""
         for attempt in range(self.INGEST_FAST_FOR // self.INGEST_FAST_EVERY):
             if attempt:
                 await asyncio.sleep(self.INGEST_FAST_EVERY)

@@ -2838,6 +2838,15 @@ def register_routes(app):
         if stream_name.endswith('_pred'):
             return jsonify({'error': 'Cannot predict on a prediction stream'}), 400
         provider_pubkey = data['nostr_pubkey']
+        # Ingest's streams are raw points, a JSON object each (a phone's
+        # position, its battery): the engine cannot predict one. The streams
+        # made from them are what is predicted.
+        from satorineuron import ingest
+        ingest_key = ingest.ingest_pubkey(startup.networkDB)
+        if ingest_key and provider_pubkey == ingest_key:
+            return jsonify({'error': (
+                "A stream of Ingest's is a raw point, which cannot be "
+                'predicted: predict a stream derived from it.')}), 400
         # Look up the subscription for metadata
         subs = startup.networkDB.get_active()
         sub = next((s for s in subs

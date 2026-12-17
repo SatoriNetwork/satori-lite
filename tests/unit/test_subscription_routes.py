@@ -6,6 +6,7 @@ from unittest import mock
 
 import pytest
 
+from satorineuron import ingest
 from satorineuron.network_db import NetworkDB
 
 GOLD = {'stream_name': 'gold', 'nostr_pubkey': 'pub_a', 'name': 'Gold', 'description': 'spot',
@@ -145,3 +146,48 @@ def test_a_failure_with_no_text_is_not_answered_as_an_empty_error(client, neuron
     r = client.post('/api/network/publish', json={'stream_name': 'rain', 'value': 3})
     body = r.get_json()
     assert r.status_code >= 400 and 'did not finish' in body['error']
+
+
+# ── Ingest's streams ────────────────────────────────────────────────
+
+INGEST = 'ab' * 32
+
+
+def _ingest_stream(neuron, name='owntracks-ab-location'):
+    ingest.apply_answer(neuron.networkDB, {'ingest': INGEST, 'relay': 'wss://relay.example.com', 'streams': [name]})
+    return name
+
+
+def test_a_stream_of_ingests_key_is_not_predicted_a_raw_point_is_not_a_value_the_engine_can_take(client, neuron):
+    name = _ingest_stream(neuron)
+    r = client.post('/api/network/predict', json={'stream_name': name, 'nostr_pubkey': INGEST})
+    assert r.status_code == 400 and 'Ingest' in r.get_json()['error']
+    assert neuron.networkDB.get_all_publications() == []
+    assert not neuron.networkDB.is_predicting(name, INGEST)
+
+
+def test_the_refusal_is_one_line_that_says_what_is_predicted_instead(client, neuron):
+    name = _ingest_stream(neuron)
+    error = client.post('/api/network/predict', json={'stream_name': name, 'nostr_pubkey': INGEST}).get_json()['error']
+    assert '\n' not in error and 'derived' in error
+
+
+def test_a_stream_of_ingests_key_is_refused_whether_or_not_the_subscription_is_active(client, neuron):
+    name = _ingest_stream(neuron)
+    neuron.networkDB.unsubscribe(name, INGEST)
+    r = client.post('/api/network/predict', json={'stream_name': name, 'nostr_pubkey': INGEST})
+    assert r.status_code == 400 and neuron.networkDB.get_all_publications() == []
+
+
+def test_a_stream_of_another_provider_is_predicted_with_ingest_known(client, neuron):
+    _ingest_stream(neuron)
+    client.post('/api/network/subscribe', json={**GOLD, 'relay_url': 'wss://r1'})
+    r = client.post('/api/network/predict', json={'stream_name': 'gold', 'nostr_pubkey': 'pub_a'})
+    assert r.status_code == 200 and neuron.networkDB.is_predicting('gold', 'pub_a')
+
+
+def test_with_no_ingest_known_a_stream_with_no_key_is_not_taken_for_ingests(client, neuron):
+    client.post('/api/network/subscribe', json={**GOLD, 'relay_url': 'wss://r1'})
+    assert ingest.ingest_pubkey(neuron.networkDB) is None
+    r = client.post('/api/network/predict', json={'stream_name': 'gold', 'nostr_pubkey': 'pub_a'})
+    assert r.status_code == 200

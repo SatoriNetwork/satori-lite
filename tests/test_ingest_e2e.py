@@ -144,14 +144,28 @@ class TestAsk:
         run(neuron._networkIngestAsk(SatoriNostrConfig))
         assert held == [True]
 
-    def test_a_stream_already_known_is_still_one_the_answer_names(self, neuron, server):
+    def test_an_answer_that_changes_nothing_is_not_a_stream_found(self, neuron, server):
+        """True is an ask that changed something: the fast asks end on it, not on any row known."""
         code(neuron)
         stream_of(server, neuron)
         neuron._networkConnect = mock.AsyncMock()
         neuron._networkRefreshFollowed = mock.AsyncMock()
         assert run(neuron._networkIngestAsk(SatoriNostrConfig)) is True
-        assert run(neuron._networkIngestAsk(SatoriNostrConfig)) is True
+        assert run(neuron._networkIngestAsk(SatoriNostrConfig)) is False
         assert len(ingest_rows(neuron, server)) == 1
+
+    def test_a_second_phone_is_a_change_while_the_first_is_known(self, neuron, server):
+        """The old stream is in the rows; the new phone's stream is what the ask must wait for."""
+        code(neuron)
+        stream_of(server, neuron)
+        neuron._networkConnect = mock.AsyncMock()
+        neuron._networkRefreshFollowed = mock.AsyncMock()
+        assert run(neuron._networkIngestAsk(SatoriNostrConfig)) is True
+        code(neuron)                                           # a new code, for the second phone
+        assert run(neuron._networkIngestAsk(SatoriNostrConfig)) is False   # its stream is not in yet
+        stream_of(server, neuron, 'owntracks-cd-location')
+        assert run(neuron._networkIngestAsk(SatoriNostrConfig)) is True
+        assert len(ingest_rows(neuron, server)) == 2
 
     def test_the_follow_is_pushed_to_a_relay_already_connected(self, neuron, server):
         """A relay connected for an earlier stream is not told of a new one by connecting."""
@@ -170,7 +184,7 @@ class TestAsk:
         run(neuron._networkIngestAsk(SatoriNostrConfig))
         neuron._networkConnect.reset_mock()
         neuron.networkDB.unsubscribe(NAME, server.public)
-        assert run(neuron._networkIngestAsk(SatoriNostrConfig)) is True   # no fast asks for a stream it knows
+        assert run(neuron._networkIngestAsk(SatoriNostrConfig)) is False   # known, nothing changed
         neuron._networkConnect.assert_not_called()
 
     def test_the_relay_of_a_known_stream_is_connected_when_ingest_does_not_answer(self, neuron, server):
@@ -182,7 +196,7 @@ class TestAsk:
         run(neuron._networkIngestAsk(SatoriNostrConfig))
         neuron._networkConnect.reset_mock()
         server.override = (503, {'detail': 'down'})
-        assert run(neuron._networkIngestAsk(SatoriNostrConfig)) is True
+        assert run(neuron._networkIngestAsk(SatoriNostrConfig)) is False   # nothing was learnt
         neuron._networkConnect.assert_awaited_once()
 
     @pytest.mark.parametrize('failure', [(503, {'detail': 'no relay'}), (200, {'ingest': 'x'}), (200, 'not json')])
@@ -332,7 +346,7 @@ class TestNewCode:
 
 
 class TestFast:
-    """After a new code: an ask each minute until the answer names a stream, for an hour at most."""
+    """After a new code: an ask each minute until an answer changes something, for an hour at most."""
 
     @staticmethod
     def _fast(neuron, answers):
