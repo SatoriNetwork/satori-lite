@@ -120,6 +120,9 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
     # satorineuron.direct.Direct while direct links are on (_networkDirectInit, at the
     # network loop's start), else None: no tag, no hooks, the neuron runs as it did.
     _direct = None
+    # Why there is no Direct, once `_networkDirectInit` has run: 'config' (the flag is off), 'no-webrtc' (this image
+    # has no aiortc), 'failed' (anything else, in the log); until it has run: 'starting'.
+    _directOff = 'starting'
 
     @classmethod
     def create(
@@ -856,6 +859,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         without aiortc, `_direct` stays None and the neuron runs as it did, no
         tag, no hooks."""
         self._direct = None
+        self._directOff = 'config'
         if not self._directLinks():
             return
         try:
@@ -866,9 +870,12 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 central=lambda: _IceFromCentral(self.server),
                 publish=self._networkSignal,
                 **seam())
+            self._directOff = None
         except ImportError as e:
+            self._directOff = 'no-webrtc'
             logging.info(f'Network: no direct links here: {e}')
         except Exception as e:
+            self._directOff = 'failed'
             logging.warning(f'Network: direct links not started: {e}')
 
     async def _networkSignal(self, event: dict) -> int:
@@ -931,6 +938,22 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             tagged(client) for client in list(self._networkClients.values()))))
         for provider in sorted(takers & waiting, key=lambda p: (-counts[p], p))[:room]:
             await self._networkLinkOpen(provider, ConfigClass, [p for p in pairs if p[0] == provider])
+
+    def networkDirectSnapshot(self) -> dict:
+        """What the settings page tells of direct links, as they are now: {on, off, links}. `off` is why there is no Direct
+        (`_directOff`) and None when there is one; `links` a row for each link, {peer, label, direction, state}: the ones this
+        neuron dialed (`_networkLinks`, the state of each one's bridge) first, then the ones peers made to it (the Direct's
+        `incoming()`), each by key. Read from the web thread: over copies, and never from `_networkClients` (a link is not a relay)."""
+        from satorineuron.direct import npub
+        rows = [(peer, 'out', link.bridge.state if link.bridge is not None else 'connecting')
+                for peer, link in list(self._networkLinks.items())]
+        if self._direct is not None:
+            rows += [(link['peer'], 'in', link['state']) for link in self._direct.incoming()]
+        return {
+            'on': self._direct is not None,
+            'off': None if self._direct is not None else self._directOff,
+            'links': [{'peer': peer, 'label': f'webrtc:{npub(peer)[:12]}', 'direction': direction, 'state': state}
+                      for peer, direction, state in sorted(rows, key=lambda r: (r[1] != 'out', r[0]))]}
 
     async def _networkLinkOpen(self, provider: str, ConfigClass, followed: list):
         """A link to a publisher: its loopback socket, a client on it following

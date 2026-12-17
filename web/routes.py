@@ -3513,7 +3513,12 @@ def register_routes(app):
                 r['source'] = 'local'
         relays = sorted(db_relays.values(),
                         key=lambda r: r.get('last_active') or 0, reverse=True)
-        return jsonify({'relays': relays})
+        # Direct links are not relays: their own list, from what the direct pass holds, never from the relay clients.
+        direct = startup.networkDirectSnapshot()
+        return jsonify({
+            'relays': relays,
+            'direct': {'on': direct['on'], 'off': direct['off']},
+            'links': direct['links']})
 
     @app.route('/api/network/relay', methods=['POST'])
     @login_required

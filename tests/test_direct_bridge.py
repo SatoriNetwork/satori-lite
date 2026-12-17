@@ -295,6 +295,62 @@ async def test_a_callback_that_raises_does_not_end_the_bridge(made, dial):
     await link(bridge, dial, 2)
 
 
+# --- its state: what the settings page tells of a link ----------------------------------------------------------------------
+
+async def test_a_bridge_nobody_has_knocked_on_is_connecting(made):
+    assert (await made()).state == 'connecting'
+
+
+async def test_it_is_connecting_while_the_dial_is_out_and_open_once_the_channel_is_up(made, dial):
+    dial.hold = asyncio.Event()
+    bridge = await made()
+    await connect(bridge.url)
+    await until(lambda: dial.calls)
+    await tick()
+    assert bridge.state == 'connecting'
+    dial.hold.set()
+    await until(lambda: bridge.state == 'open')
+
+
+async def test_a_channel_that_closes_makes_it_connecting_again_until_the_redial_opens(made, dial):
+    bridge = await made()
+    await link(bridge, dial)
+    assert bridge.state == 'open'
+    dial.channels[0].emit('close')
+    await until(lambda: bridge.state == 'connecting')
+    dial.hold = asyncio.Event()  # nostr-sdk's redial, a dial that waits
+    await connect(bridge.url)
+    await until(lambda: len(dial.calls) == 2)
+    await tick()
+    assert bridge.state == 'connecting'
+    dial.hold.set()
+    await until(lambda: bridge.state == 'open')
+
+
+async def test_a_dial_that_fails_leaves_it_connecting(made, dial):
+    dial.fail = RuntimeError('No answer came through the relays.')
+    bridge = await made()
+    ws = await connect(bridge.url)
+    with pytest.raises(ConnectionClosed):
+        await asyncio.wait_for(ws.recv(), 5)
+    assert bridge.state == 'connecting'
+
+
+async def test_a_new_socket_ends_the_earlier_link_without_ending_the_new_ones_state(made, dial):
+    bridge = await made()
+    await link(bridge, dial)
+    await link(bridge, dial, 2)  # its dial answers at once: the earlier handler is cancelled after the new one is open
+    await tick(0.1)
+    assert bridge.state == 'open'
+
+
+async def test_close_leaves_it_connecting(dial):
+    bridge = await Bridge.open(PEER, dial)
+    await link(bridge, dial)
+    await bridge.close()
+    assert bridge.state == 'connecting'
+
+
 # --- close ------------------------------------------------------------------------------------------------------------
 
 async def test_close_stops_the_listener_and_closes_a_live_link_and_its_channel(dial):

@@ -87,6 +87,15 @@ def nip04Decrypt(secret, peer, text):
     return decrypt_json(text, PublicKey.parse(peer), Keys.parse(secret))
 
 
+def npub(pubkey):
+    """The NIP-19 npub of a hex key, as the app names a peer; the text itself when it is not a key."""
+    from nostr_sdk import PublicKey
+    try:
+        return PublicKey.parse(pubkey).to_bech32()
+    except Exception:
+        return pubkey
+
+
 # --- JavaScript's numbers and lists, as filter.js and direct.js read them --------------------------------------------------
 
 def _isNumber(x):
@@ -240,8 +249,8 @@ class Direct:
         return list(self._kept.values())
 
     def incoming(self):
-        """The links others made to us: [{peer, state, since}]."""
-        return [{'peer': l.peer, 'state': l.state, 'since': l.since} for l in self._incoming.values()]
+        """The links others made to us: [{peer, state, since}]. Read from the web thread too: over a copy of the table."""
+        return [{'peer': l.peer, 'state': l.state, 'since': l.since} for l in list(self._incoming.values())]
 
     def stop(self):
         for l in list(self._incoming.values()):

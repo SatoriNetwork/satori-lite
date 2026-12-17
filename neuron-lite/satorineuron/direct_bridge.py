@@ -35,6 +35,7 @@ class Bridge:
         self._server = None
         self._tasks = set()  # the handlers of the sockets that are up or dialling
         self._current = None  # the one of the link that is up
+        self._piping = None  # the handler whose channel is open and carrying frames
 
     @classmethod
     async def open(cls, peer, dial, onDrop=None, onOpen=None, maxFails=3):
@@ -43,6 +44,12 @@ class Bridge:
         bridge._server = await serve(bridge._handle, '127.0.0.1', 0, ping_interval=None, compression=None)
         bridge.url = f'ws://127.0.0.1:{bridge._server.sockets[0].getsockname()[1]}{PREFIX}{peer}'
         return bridge
+
+    @property
+    def state(self):
+        """'open' while a channel is up and carrying frames, else 'connecting': no socket yet, a dial out, or the redial that
+        nostr-sdk makes about 13 s after a drop. What the settings page tells of the link."""
+        return 'open' if self._piping is not None else 'connecting'
 
     async def close(self):
         for task in list(self._tasks):
@@ -72,9 +79,12 @@ class Bridge:
                     self._tell(self._onDrop)
                 return
             self._fails = 0
+            self._piping = me
             self._tell(self._onOpen)
             await self._pipe(ws, channel)
         finally:
+            if self._piping is me:  # a newer socket's link may be open already: only ours is ended
+                self._piping = None
             self._tasks.discard(me)
             if self._current is me:
                 self._current = None
