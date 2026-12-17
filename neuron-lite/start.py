@@ -93,6 +93,17 @@ class _MarketRelays:
         return took
 
 
+class _IceFromCentral:
+    """Direct's `central()`: the ICE servers Central gives this login
+    (getIceServers is a blocking call, so it runs off the loop)."""
+
+    def __init__(self, server):
+        self.server = server
+
+    async def ice(self):
+        return await asyncio.to_thread(self.server.getIceServers)
+
+
 class SingletonMeta(type):
     _instances = {}
 
@@ -105,6 +116,9 @@ class SingletonMeta(type):
 class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
     """a DAG of startup tasks."""
 
+    # satorineuron.direct.Direct while direct links are on (_networkDirectInit, at the
+    # network loop's start), else None: no tag, no hooks, the neuron runs as it did.
+    _direct = None
 
     @classmethod
     def create(
@@ -304,6 +318,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             task.cancel()
         self._dataSourceTasks.clear()
         self._networkFirstRun = True
+        self._networkDirectInit()
 
         try:
             self.market = await asyncio.to_thread(self._networkCreateMarket)
@@ -392,6 +407,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             for _sn, (task, _cad) in list(self._dataSourceTasks.items()):
                 task.cancel()
             self._dataSourceTasks.clear()
+            if self._direct is not None:
+                self._direct.stop()
 
     # ── Central's relay plan ─────────────────────────────────────────────
     # A neuron does not connect to every relay. Central gives it its own
@@ -812,6 +829,51 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             f'Network: published NIP-65 relay list '
             f'({len(relay_urls)} relays)', color='cyan')
 
+    # ── Direct links (WebRTC between neurons: satorineuron/direct.py) ─────
+    # A relay client takes setup messages for the Direct and hands it what the
+    # neuron publishes, so an app can follow this neuron over a link
+    # (lite-direct design, sections 4 and 6).
+
+    def _directLinks(self) -> bool:
+        """The config's `direct links`, on by default: off by hand in the
+        config file for a network where WebRTC does not belong (as
+        `nostr relay enabled`)."""
+        return bool(config.get().get('direct links', True))
+
+    def _networkDirectInit(self) -> None:
+        """Make this loop's Direct, or none: with the flag off, or on an image
+        without aiortc, `_direct` stays None and the neuron runs as it did, no
+        tag, no hooks."""
+        self._direct = None
+        if not self._directLinks():
+            return
+        try:
+            from satorineuron.direct import Direct, Key
+            from satorineuron.direct_rtc import seam
+            self._direct = Direct(
+                key=Key(self._networkSecretHex, self.nostrPubkey),
+                central=lambda: _IceFromCentral(self.server),
+                publish=self._networkSignal,
+                **seam())
+        except ImportError as e:
+            logging.info(f'Network: no direct links here: {e}')
+        except Exception as e:
+            logging.warning(f'Network: direct links not started: {e}')
+
+    async def _networkSignal(self, event: dict) -> int:
+        """Send a setup message the Direct signed to every connected relay at
+        the same time, as _networkSend does. Returns how many took it."""
+        async def send(relay_url, client) -> int:
+            try:
+                return 1 if await client.publish_event(event) else 0
+            except Exception as e:
+                logging.warning(
+                    f'Network: setup message failed on {relay_url}: {e}')
+                return 0
+        return sum(await asyncio.gather(*(
+            send(relay_url, client)
+            for relay_url, client in list(self._networkClients.items()))))
+
     async def _networkConnect(self, relay_url: str, ConfigClass):
         """Connect to a relay if not already connected. Returns client or None."""
         from satorilib.satori_nostr import SatoriNostr
@@ -824,8 +886,15 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             cfg = ConfigClass(
                 keys=self._networkSecretHex,
                 relay_urls=[relay_url],
-                follow_public=False)
+                follow_public=False,
+                direct=self._direct is not None)
             client = SatoriNostr(cfg)
+            # Before start(): its subscription is what brings a setup message,
+            # and one that comes at once must find its handler.
+            if self._direct is not None:
+                client.set_direct_hooks(
+                    on_signal=self._direct.onSignal,
+                    record=self._direct.record)
             await client.start()
             try:
                 await client.set_followed_streams(
@@ -1530,13 +1599,18 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 'epoch': [epoch], 'value': [value], 'id': [str(obs.observation.seq_num)]})):
             engine.holdInput(uuid)
 
-    async def _networkListen(self, relay_url: str):
+    async def _networkListen(self, relay_url: str, client=None):
         """Listen for observations on a relay and save them to the DB.
 
         After saving each observation, runs the mock engine to produce
         a prediction (echoes the value) and saves it to the predictions table.
+
+        A client given is the one read, whatever `relay_url` names in the
+        relays held (a direct link is not one: it passes its own label, which
+        is then only for the log).
         """
-        client = self._networkClients.get(relay_url)
+        if client is None:
+            client = self._networkClients.get(relay_url)
         if not client:
             return
         try:
