@@ -1,0 +1,126 @@
+"""A direct link dressed as a loopback websocket, for nostr-sdk (design: /tmp/owner-satori/lite-direct-design.md, sections 6 and 7).
+
+nostr-sdk takes `ws://127.0.0.1:<port>/webrtc/<peer>` for a relay, reads events over it and dials it again about 13 s after it drops.
+This is the app's peerSocket (src/nostr/peer.js) the other way round: there the socket class is given a dial, here the socket is
+served and the dial is made for each socket that comes. It knows nothing of nostr or of WebRTC: `dial(peer)` (Direct.dial) gives
+an open channel with `.on('message' | 'close')`, `.send(str)` and `.close()`.
+
+- Each socket on the right path makes ONE dial of the peer; on any other path it is closed and nothing is dialled.
+- Its text frames go to the channel and the channel's text messages to it, in order. Nothing else crosses.
+- The channel closing closes the socket; the socket closing closes the channel.
+- One link at a time: a new socket ends the earlier one (nostr-sdk dials again while the old end may still think it is up).
+- A dial that fails closes its socket and counts. `maxFails` in a row, with no link opened between, call `onDrop()` (once for the
+  streak: the link is not coming up, and whoever owns the bridge ends it). A link that opens calls `onOpen()` and clears the count.
+- `close()` stops the listener, ends the links and a dial in flight.
+"""
+import asyncio
+import logging
+
+from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
+
+log = logging.getLogger(__name__)
+
+PREFIX = '/webrtc/'
+
+
+class Bridge:
+    """One link's loopback socket. Made by `await Bridge.open(peer, dial, ...)`; its `url` is what a nostr client is given."""
+
+    def __init__(self, peer, dial, onDrop=None, onOpen=None, maxFails=3):
+        self.peer = peer
+        self.url = None
+        self._dial, self._onDrop, self._onOpen, self._maxFails = dial, onDrop, onOpen, maxFails
+        self._fails = 0
+        self._server = None
+        self._tasks = set()  # the handlers of the sockets that are up or dialling
+        self._current = None  # the one of the link that is up
+
+    @classmethod
+    async def open(cls, peer, dial, onDrop=None, onOpen=None, maxFails=3):
+        bridge = cls(peer, dial, onDrop, onOpen, maxFails)
+        # Loopback needs no keepalive (a loop busy for 20 s must not read as a dead link) and no compression.
+        bridge._server = await serve(bridge._handle, '127.0.0.1', 0, ping_interval=None, compression=None)
+        bridge.url = f'ws://127.0.0.1:{bridge._server.sockets[0].getsockname()[1]}{PREFIX}{peer}'
+        return bridge
+
+    async def close(self):
+        for task in list(self._tasks):
+            task.cancel()  # each closes its socket and its channel on the way out
+        self._server.close()
+        await self._server.wait_closed()
+
+    # -- a socket ---------------------------------------------------------------------------------------------------------
+
+    async def _handle(self, ws):
+        if ws.request.path != PREFIX + self.peer:
+            await ws.close(1008)
+            return
+        me = asyncio.current_task()
+        self._tasks.add(me)
+        if self._current is not None:
+            self._current.cancel()
+        self._current = me
+        channel = None
+        try:
+            try:
+                channel = await self._dial(self.peer)
+            except Exception as err:
+                log.info('direct link %s: no link: %s', self.peer[:8], err)
+                self._fails += 1
+                if self._fails == self._maxFails:
+                    self._tell(self._onDrop)
+                return
+            self._fails = 0
+            self._tell(self._onOpen)
+            await self._pipe(ws, channel)
+        finally:
+            self._tasks.discard(me)
+            if self._current is me:
+                self._current = None
+            if channel is not None:
+                try:
+                    channel.close()
+                except Exception as err:
+                    log.info('direct link %s: closing the channel failed: %s', self.peer[:8], err)
+            await ws.close()  # a handler that was cancelled leaves its socket open on websockets 16 (the image's), closes it on 17
+
+    async def _pipe(self, ws, channel):
+        """Frames both ways until either end closes. The channel's side goes through a queue: its events are plain calls, and the
+        frames must reach the socket in the order they came."""
+        out = asyncio.Queue()
+        channel.on('message', lambda data: out.put_nowait(data) if isinstance(data, str) else None)
+        channel.on('close', lambda *_: out.put_nowait(None))
+
+        async def toSocket():
+            try:
+                while (data := await out.get()) is not None:
+                    await ws.send(data)
+            except ConnectionClosed:
+                pass
+
+        async def toChannel():
+            try:
+                async for data in ws:
+                    if isinstance(data, str):
+                        channel.send(data)
+            except ConnectionClosed:
+                pass
+            except Exception as err:  # the channel cannot send: the link is over
+                log.info('direct link %s: sending over the link failed: %s', self.peer[:8], err)
+
+        tasks = [asyncio.ensure_future(toSocket()), asyncio.ensure_future(toChannel())]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _tell(self, callback):
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception as err:
+            log.warning('direct link %s: its owner\'s callback failed: %s', self.peer[:8], err)

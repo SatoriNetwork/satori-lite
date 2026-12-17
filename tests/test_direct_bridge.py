@@ -1,0 +1,324 @@
+"""Direct links, the bridge (satorineuron/direct_bridge.py; design /tmp/owner-satori/lite-direct-design.md, sections 6 and 7, test 6).
+
+What the bridge is: a link dressed as a loopback websocket, `ws://127.0.0.1:<port>/webrtc/<peer>`, the app's peerSocket (src/nostr/peer.js)
+for nostr-sdk, which takes it for a relay and redials it about 13 s after it drops. It knows nothing of nostr: every socket that
+reaches it makes ONE dial of the peer, and its text frames and the channel's go to each other. The tests run a real `websockets`
+client against it and a fake channel (tests/fake_direct.py's Emitter, which has the `.on`, `.send` and `.close` of aiortc's).
+"""
+import asyncio
+
+import pytest
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed, InvalidStatus
+
+from satorineuron.direct_bridge import Bridge
+from tests.fake_direct import Emitter, until
+
+PEER = 'ab' * 32
+
+
+async def tick(seconds=0.02):
+    await asyncio.sleep(seconds)
+
+
+class Chan(Emitter):
+    """An open data channel: what the bridge sends it is in `sent`; close() ends it (the 'close' event comes a moment later, as
+    aiortc's does) and is counted."""
+
+    def __init__(self):
+        super().__init__()
+        self.sent, self.closed, self.broken = [], 0, False
+
+    def send(self, data):
+        if self.broken:
+            raise RuntimeError('InvalidStateError')
+        self.sent.append(data)
+
+    def close(self):
+        self.closed += 1
+        if self.closed == 1:
+            asyncio.get_running_loop().call_soon(self.emit, 'close')
+
+
+class Dial:
+    """`dial(peer)` of Direct: the open channel, or what `fail` says to raise; `hold` makes it wait (an event)."""
+
+    def __init__(self):
+        self.calls, self.channels, self.fail, self.hold, self.cancelled = [], [], None, None, 0
+
+    async def __call__(self, peer):
+        self.calls.append(peer)
+        try:
+            if self.hold is not None:
+                await self.hold.wait()
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        if self.fail is not None:
+            raise self.fail
+        ch = Chan()
+        self.channels.append(ch)
+        return ch
+
+
+@pytest.fixture
+def dial():
+    return Dial()
+
+
+@pytest.fixture
+async def made(dial):
+    """Bridges made by the test, closed after it; `made(**kw)` is Bridge.open for PEER with the fixture's dial."""
+    bridges = []
+
+    async def make(**kw):
+        b = await Bridge.open(PEER, dial, **kw)
+        bridges.append(b)
+        return b
+    yield make
+    for b in bridges:
+        await b.close()
+
+
+async def link(bridge, dial, n=1):
+    """A client of the bridge, once the dial of it has made its channel number n."""
+    ws = await connect(bridge.url)
+    await until(lambda: len(dial.channels) >= n)
+    await tick()
+    return ws
+
+
+# --- the socket ---------------------------------------------------------------------------------------------------------
+
+async def test_the_url_is_a_loopback_socket_on_a_port_of_its_own_and_the_peers_path(made):
+    a, b = await made(), await made()
+    assert a.url.startswith('ws://127.0.0.1:') and a.url.endswith('/webrtc/' + PEER)
+    assert int(a.url.split(':')[2].split('/')[0]) > 0
+    assert a.url != b.url  # port 0: each link has its own
+
+
+async def test_a_frame_goes_each_way(made, dial):
+    ws = await link(await made(), dial)
+    [ch] = dial.channels
+    await ws.send('["REQ","a",{"kinds":[34601]}]')
+    await until(lambda: ch.sent)
+    assert ch.sent == ['["REQ","a",{"kinds":[34601]}]']
+    ch.emit('message', '["EVENT","a",{"id":"x"}]')
+    assert await asyncio.wait_for(ws.recv(), 5) == '["EVENT","a",{"id":"x"}]'
+    ch.emit('message', '["EOSE","a"]')
+    assert await asyncio.wait_for(ws.recv(), 5) == '["EOSE","a"]'
+
+
+async def test_frames_keep_their_order(made, dial):
+    ws = await link(await made(), dial)
+    [ch] = dial.channels
+    for i in range(300):
+        ch.emit('message', str(i))
+        await ws.send(str(i))
+    assert [await asyncio.wait_for(ws.recv(), 5) for _ in range(300)] == [str(i) for i in range(300)]
+    await until(lambda: len(ch.sent) == 300)
+    assert ch.sent == [str(i) for i in range(300)]
+
+
+async def test_only_text_crosses_in_either_direction(made, dial):
+    """NIP-01 is text. A binary frame from the channel is not sent on, one from the socket not sent to the channel; the link stays."""
+    ws = await link(await made(), dial)
+    [ch] = dial.channels
+    ch.emit('message', b'\x00\x01')
+    await ws.send(b'\x00\x02')
+    ch.emit('message', 'text')
+    assert await asyncio.wait_for(ws.recv(), 5) == 'text'
+    await ws.send('x')
+    await until(lambda: ch.sent)
+    assert ch.sent == ['x'] and ch.closed == 0
+
+
+async def test_the_channel_closing_closes_the_socket(made, dial):
+    ws = await link(await made(), dial)
+    [ch] = dial.channels
+    ch.emit('close')
+    with pytest.raises(ConnectionClosed):
+        await asyncio.wait_for(ws.recv(), 5)
+
+
+async def test_the_socket_closing_closes_the_channel(made, dial):
+    ws = await link(await made(), dial)
+    [ch] = dial.channels
+    await ws.close()
+    await until(lambda: ch.closed)
+    assert ch.closed == 1
+
+
+async def test_a_channel_that_cannot_send_ends_the_link(made, dial):
+    ws = await link(await made(), dial)
+    [ch] = dial.channels
+    ch.broken = True
+    await ws.send('x')
+    with pytest.raises(ConnectionClosed):
+        await asyncio.wait_for(ws.recv(), 5)
+    await until(lambda: ch.closed)
+
+
+# --- one dial per connection --------------------------------------------------------------------------------------------
+
+async def test_each_socket_makes_one_dial_of_the_peer_and_a_new_one_ends_the_earlier_link(made, dial):
+    bridge = await made()
+    first = await link(bridge, dial)
+    assert dial.calls == [PEER]
+    second = await link(bridge, dial, 2)  # nostr-sdk dials again while the first end still thinks it is up
+    assert dial.calls == [PEER, PEER]
+    with pytest.raises(ConnectionClosed):
+        await asyncio.wait_for(first.recv(), 5)
+    await until(lambda: dial.channels[0].closed)
+    assert dial.channels[1].closed == 0
+    dial.channels[1].emit('message', 'on the second')
+    assert await asyncio.wait_for(second.recv(), 5) == 'on the second'
+
+
+async def test_a_redial_after_the_socket_dropped_dials_again(made, dial):
+    bridge = await made()
+    first = await link(bridge, dial)
+    await first.close()
+    await until(lambda: dial.channels[0].closed)
+    second = await link(bridge, dial, 2)
+    assert len(dial.calls) == 2
+    dial.channels[1].emit('message', 'again')
+    assert await asyncio.wait_for(second.recv(), 5) == 'again'
+
+
+@pytest.mark.parametrize('path', ['/', '/webrtc/', '/webrtc/' + 'cd' * 32, '/webrtc/' + PEER + '/x', '/webrtc/' + PEER + '?a=1', '/relay/' + PEER])
+async def test_a_socket_on_another_path_is_closed_and_makes_no_dial(made, dial, path):
+    bridge = await made()
+    base = bridge.url.rsplit('/webrtc/', 1)[0]
+    try:
+        ws = await connect(base + path)
+    except InvalidStatus:  # refused at the handshake is as good
+        ws = None
+    if ws is not None:
+        with pytest.raises(ConnectionClosed):
+            await asyncio.wait_for(ws.recv(), 5)
+    await tick()
+    assert dial.calls == []
+
+
+async def test_a_socket_closed_while_the_dial_is_out_does_not_keep_the_link(made, dial):
+    dial.hold = asyncio.Event()
+    ws = await connect((await made()).url)
+    await until(lambda: dial.calls)
+    await ws.close()
+    await tick()
+    dial.hold.set()
+    await until(lambda: dial.channels)
+    await until(lambda: dial.channels[0].closed)
+    assert dial.channels[0].closed == 1
+
+
+# --- failures ---------------------------------------------------------------------------------------------------------
+
+async def test_a_dial_that_fails_closes_the_socket(made, dial):
+    dial.fail = RuntimeError('No answer came through the relays.')
+    ws = await connect((await made()).url)
+    with pytest.raises(ConnectionClosed):
+        await asyncio.wait_for(ws.recv(), 5)
+
+
+async def fails(bridge, dial, n):
+    for _ in range(n):
+        ws = await connect(bridge.url)
+        with pytest.raises(ConnectionClosed):
+            await asyncio.wait_for(ws.recv(), 5)
+
+
+async def test_maxfails_failed_dials_in_a_row_call_onDrop_once(made, dial):
+    drops = []
+    bridge = await made(onDrop=lambda: drops.append(1), maxFails=3)
+    dial.fail = RuntimeError('x')
+    await fails(bridge, dial, 2)
+    assert drops == []
+    await fails(bridge, dial, 1)
+    await until(lambda: drops)
+    await fails(bridge, dial, 3)
+    assert drops == [1]
+    assert len(dial.calls) == 6  # the bridge dials on: whoever got the call closes it
+
+
+async def test_an_open_link_resets_the_count(made, dial):
+    drops = []
+    bridge = await made(onDrop=lambda: drops.append(1), maxFails=3)
+    dial.fail = RuntimeError('x')
+    await fails(bridge, dial, 2)
+    dial.fail = None
+    ws = await link(bridge, dial)
+    await ws.close()
+    await until(lambda: dial.channels[0].closed)
+    dial.fail = RuntimeError('x')
+    await fails(bridge, dial, 2)
+    await tick()
+    assert drops == []  # 4 failures, never 3 in a row
+    await fails(bridge, dial, 1)
+    await until(lambda: drops)
+
+
+async def test_a_link_that_opened_and_then_dropped_is_not_a_failure(made, dial):
+    drops = []
+    bridge = await made(onDrop=lambda: drops.append(1), maxFails=1)
+    for n in range(1, 4):
+        ws = await link(bridge, dial, n)
+        dial.channels[-1].emit('close')
+        with pytest.raises(ConnectionClosed):
+            await asyncio.wait_for(ws.recv(), 5)
+    await tick()
+    assert drops == []
+
+
+async def test_onOpen_is_called_for_each_link_that_opened_and_not_for_one_that_failed(made, dial):
+    opened = []
+    bridge = await made(onOpen=lambda: opened.append(1))
+    dial.fail = RuntimeError('x')
+    await fails(bridge, dial, 1)
+    assert opened == []
+    dial.fail = None
+    await link(bridge, dial)
+    assert opened == [1]
+
+
+async def test_a_callback_that_raises_does_not_end_the_bridge(made, dial):
+    def boom():
+        raise RuntimeError('the callback broke')
+    bridge = await made(onOpen=boom, onDrop=boom, maxFails=1)
+    ws = await link(bridge, dial)
+    dial.channels[0].emit('message', 'still works')
+    assert await asyncio.wait_for(ws.recv(), 5) == 'still works'
+    dial.fail = RuntimeError('x')
+    await fails(bridge, dial, 1)
+    dial.fail = None
+    await link(bridge, dial, 2)
+
+
+# --- close ------------------------------------------------------------------------------------------------------------
+
+async def test_close_stops_the_listener_and_closes_a_live_link_and_its_channel(dial):
+    bridge = await Bridge.open(PEER, dial)
+    ws = await link(bridge, dial)
+    [ch] = dial.channels
+    await bridge.close()
+    assert ch.closed >= 1
+    with pytest.raises(ConnectionClosed):
+        await asyncio.wait_for(ws.recv(), 5)
+    with pytest.raises(OSError):
+        await connect(bridge.url)  # refused: nobody listens
+    await bridge.close()  # twice is fine
+
+
+async def test_close_ends_a_dial_in_flight_and_calls_no_callback(dial):
+    dial.hold = asyncio.Event()
+    calls = []
+    bridge = await Bridge.open(PEER, dial, onDrop=lambda: calls.append('drop'), onOpen=lambda: calls.append('open'), maxFails=1)
+    ws = await connect(bridge.url)
+    await until(lambda: dial.calls)
+    await asyncio.wait_for(bridge.close(), 5)  # it does not wait out the dial
+    assert dial.cancelled == 1
+    with pytest.raises(ConnectionClosed):
+        await asyncio.wait_for(ws.recv(), 5)
+    await tick()
+    assert calls == [] and dial.channels == []

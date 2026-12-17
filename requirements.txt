@@ -61,6 +61,9 @@ nostr-sdk>=0.45.0
 # image's Python 3.10 (1.16 needs 3.11): a move to 3.11 lifts the bound. It brings av (109 MB installed), which
 # aiortc imports whole though a data channel never uses it.
 aiortc>=1.14,<1.16
+# The loopback socket a link is served on (satorineuron/direct_bridge.py): websockets.asyncio.server, from 13. web3 brought it in; the
+# image has 16.1.1.
+websockets>=13
 
 # Web UI
 flask>=3.0.0
