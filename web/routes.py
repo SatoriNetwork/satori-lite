@@ -2739,7 +2739,7 @@ def register_routes(app):
     def api_network_subscribe():
         """Subscribe to a datastream."""
         from satorineuron.network_db import (
-            getMaxTotalStreams, is_private, PRIVATE, PUBLIC)
+            stream_cap_refusal, is_private, PRIVATE, PUBLIC)
         startup = get_startup()
         if not startup:
             return jsonify({'error': 'Startup not initialized'}), 503
@@ -2754,15 +2754,9 @@ def register_routes(app):
         # Combined per-neuron cap on active publications + subscriptions.
         # Re-subscribing to an already active subscription is a no-op.
         if not startup.networkDB.is_subscribed(stream_name, nostr_pubkey):
-            total = (startup.networkDB.count_active_user_publications()
-                     + startup.networkDB.count_active_subscriptions())
-            cap = getMaxTotalStreams()
-            if total >= cap:
-                return jsonify({
-                    'error': f'Combined publication+subscription limit reached '
-                             f'({cap}). Remove an existing publication '
-                             f'or subscription before adding a new one.'
-                }), 400
+            refusal = stream_cap_refusal(startup.networkDB)
+            if refusal:
+                return jsonify({'error': refusal}), 400
         # Look up price server-side from discovered streams — don't trust the client value
         server_stream = next(
             (s for s in startup.networkStreams
@@ -2891,10 +2885,10 @@ def register_routes(app):
         # One prediction stream per name: taking it over would silently end
         # the prediction of the other provider's stream (one of the Satori
         # Network's, perhaps).
-        if startup.networkDB.prediction_source(pred_name) not in (provider_pubkey, None):
-            return jsonify({'error': (
-                f'This neuron already predicts a stream named {stream_name} '
-                'from another provider. Stop predicting that one first.')}), 400
+        from satorineuron.network_db import foreign_prediction_refusal
+        refusal = foreign_prediction_refusal(startup.networkDB, stream_name, provider_pubkey)
+        if refusal:
+            return jsonify({'error': refusal}), 400
         startup.networkDB.set_stopped_predicting(stream_name, False, provider_pubkey)
         startup.networkDB.add_publication(
             stream_name=pred_name,
@@ -3164,7 +3158,7 @@ def register_routes(app):
         from satorineuron.classifications import (
             CLASSIFICATIONS, CLASSIFICATION_VALUES)
         from satorineuron.network_db import (
-            getMaxTotalStreams, is_private, PRIVATE, PUBLIC)
+            foreign_prediction_refusal, stream_cap_refusal, is_private, PRIVATE, PUBLIC)
         startup = get_startup()
         if not startup:
             return jsonify({'error': 'Startup not initialized'}), 503
@@ -3199,11 +3193,10 @@ def register_routes(app):
             # prediction of another provider's stream (api_network_predict).
             if not startup.nostrPubkey:
                 return jsonify({'error': 'This neuron has no network key yet.'}), 400
-            if startup.networkDB.prediction_source(pred_name) not in (
-                    startup.nostrPubkey, None):
-                return jsonify({'error': (
-                    f'This neuron already predicts a stream named {stream_name} '
-                    'from another provider. Stop predicting that one first.')}), 400
+            refusal = foreign_prediction_refusal(
+                startup.networkDB, stream_name, startup.nostrPubkey)
+            if refusal:
+                return jsonify({'error': refusal}), 400
         # Combined per-neuron cap on active publications + subscriptions.
         # Editing an already-active publication is allowed; net-new or
         # reactivated publications count toward the cap.
@@ -3212,15 +3205,9 @@ def register_routes(app):
             is_new_or_reactivated = (
                 existing is None or not existing.get('active'))
             if is_new_or_reactivated:
-                total = (startup.networkDB.count_active_user_publications()
-                         + startup.networkDB.count_active_subscriptions())
-                cap = getMaxTotalStreams()
-                if total >= cap:
-                    return jsonify({
-                        'error': f'Combined publication+subscription limit reached '
-                                 f'({cap}). Remove an existing publication '
-                                 f'or subscription before adding a new one.'
-                    }), 400
+                refusal = stream_cap_refusal(startup.networkDB)
+                if refusal:
+                    return jsonify({'error': refusal}), 400
         url = data.get('url', '').strip()
         cadence = data.get('cadence_seconds') or 0
         parser_type = data.get('parser_type', '') if url else ''
@@ -3373,7 +3360,7 @@ def register_routes(app):
         The output is a publication of this neuron's, with its private `_pred`. A refusal writes nothing and wakes
         nothing; a success wakes the derived loop."""
         from satorineuron import derived
-        from satorineuron.network_db import getMaxTotalStreams
+        from satorineuron.network_db import stream_cap_refusal
         startup = get_startup()
         if not startup:
             return jsonify({'error': 'Startup not initialized'}), 503
@@ -3427,11 +3414,9 @@ def register_routes(app):
                 f'{pred_name} is the prediction stream of something else already: one prediction stream per name.'
             )}), 400
         # Net-new or made again, so it counts as a new stream does (api_network_data_source_create).
-        cap = getMaxTotalStreams()
-        if db.count_active_user_publications() + db.count_active_subscriptions() >= cap:
-            return jsonify({
-                'error': f'Combined publication+subscription limit reached ({cap}). Remove an existing '
-                         f'publication or subscription before adding a new one.'}), 400
+        refusal = stream_cap_refusal(db)
+        if refusal:
+            return jsonify({'error': refusal}), 400
         try:
             made = derived.create(db, transform, inputs, pubkey, stream_name, params=data.get('params'), name=name)
         except ValueError as e:
