@@ -287,7 +287,7 @@ class TestRelayRuns:
     @pytest.mark.parametrize('kinds, sent', [
         (None, [34600, 34601]), ([34601], [34601]), ([34600, 34601], [34600, 34601]), ([34601, 10002, 25050], [34601]),
         ([1, 4, 10002, 25050, 34602], 'dropped'), ([], 'dropped'), ('34601', 'dropped'), ([True], 'dropped'),
-        ([34601.0], 'dropped')])
+        ([34601.0], 'dropped'), (34601, 'dropped')])
     async def test_the_kinds_are_cut_down_to_the_two_a_link_carries(self, net, strfry, kinds, sent):
         b, app = await publisher(net, strfry)
         f = {} if kinds is None else {'kinds': kinds}
@@ -401,7 +401,7 @@ class TestRelayRuns:
         assert app.ids() == [e['id']]
 
     async def test_a_closed_from_the_relay_in_answer_to_the_req_ends_the_wait_for_its_eose(self, net, strfry):
-        b, app = await publisher(net, strfry)
+        b, app = await publisher(net, strfry, pipeS=30)  # so that only the CLOSED can end the wait in time, not the timer
         strfry.refuse = 'error: too many filters'
         r = own(b, 's1', 1, T0 + 1)
         b.record(r)
@@ -516,6 +516,27 @@ class TestWhatALinkCarries:
         app.send(['REQ', 'f', {}])
         await until(lambda: app.kinds('EOSE'))
         assert app.ids() == [held['ours']['id']]
+
+    @pytest.mark.parametrize('bad', [
+        {'kind': 10002}, {'kind': 1}, {'id': 5}, {'id': None}, {'created_at': '1'}, {'created_at': None}, {'created_at': True}])
+    async def test_an_event_of_ours_of_a_stream_that_is_not_well_formed_is_not_carried(self, net, strfry, bad):
+        """The kind, the id and created_at each alone: the event is ours, has a `d` tag and no `p` tag, and is otherwise whole."""
+        b, app = await publisher(net, strfry)
+        good = own(b, 's1', 1, T0 + 1)
+        strfry.leaky = True
+        strfry.events += [good, {**own(b, 's1', 2, T0 + 2), **bad}]
+        app.send(['REQ', 'f', {}])
+        await until(lambda: app.kinds('EOSE'))
+        assert app.ids() == [good['id']]
+
+    @pytest.mark.parametrize('tags', [None, 'dd', {'d': 's1'}, 5])
+    async def test_an_event_whose_tags_are_not_a_list_is_not_carried(self, net, strfry, tags):
+        """Not told over a link in any case (a `d` tag is read from a list), so the rule is held to directly: `record` keeps by it."""
+        b, app = await publisher(net, strfry)
+        good = own(b, 's1', 1, T0 + 1)
+        assert direct.Direct._carried(b, good) is True
+        assert direct.Direct._carried(b, {**good, 'tags': tags}) is False
+        assert direct.Direct._carried(b, {k: v for k, v in good.items() if k != 'tags'}) is False
 
     async def test_the_ring_and_the_pipe_carry_the_same_events(self, net, strfry):
         """One rule: what `record` keeps is what `_carried` says, for each of these (what the pipe and the ring's answer both start
@@ -652,6 +673,25 @@ class TestRelayStoppedOrDropping:
         app.send(['REQ', 'g', {'kinds': [34601]}])
         await until(lambda: len(app.kinds('EOSE')) == 2)
         assert app.ids() == [ringed['id'], piped['id'], ringed['id']]
+
+    @pytest.mark.parametrize('then', ['stopped', 'moved'])
+    async def test_a_relay_that_stops_or_moves_ends_the_wait_of_a_subscription_that_was_on_it(self, net, strfry, then):
+        other = await FakeRelay().start()
+        try:
+            at = {'url': strfry.url}
+            b, app = await publisher(net, None, relay=lambda: at['url'], pipeS=30)  # only the move can end the wait in time
+            strfry.delay = 30  # never answers the EOSE
+            r = own(b, 's1', 1, T0 + 1)
+            b.record(r)
+            app.send(['REQ', 'f', {'kinds': [34601]}])
+            await until(lambda: app.ids() == [r['id']] and len(strfry.reqs()) == 1)
+            assert app.kinds('EOSE') == []  # waiting on the relay
+            at['url'] = None if then == 'stopped' else other.url
+            app.send(['REQ', 'g', {'kinds': [34601]}])  # the next question to the relay's state: it has moved
+            await until(lambda: 'f' in [m[1] for m in app.got if m[0] == 'EOSE'])
+            await until(lambda: 'g' in [m[1] for m in app.got if m[0] == 'EOSE'])
+        finally:
+            await other.stop()
 
     async def test_a_relay_the_neuron_thinks_runs_but_that_refuses_the_connection_the_wait_ends_and_the_ring_answered(self, net, strfry):
         url = strfry.url
