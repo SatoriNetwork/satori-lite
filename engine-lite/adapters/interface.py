@@ -35,9 +35,9 @@ CHECK_HISTORY = 5000
 # ones as that many values give with none), over the newest CHECK_FORECASTS
 # forecasts, each from at least SHORT_MIN_PREFIX values (ETS fits from 5), and
 # the forecast must be lower than the last value's in SHORT_MIN_WIN_SHARE of
-# them as well as CHECK_MAX_ERROR in all. Measured on real daily series
-# (testground/short_series_measure.py): at 30 values no class does worse than
-# the last value, and a random walk passes in 2 of 100 windows.
+# them as well as CHECK_MAX_ERROR in all. What it gives on real daily series
+# (how often it passes, how the forecasts then compare with the last value) is
+# measured by testground/short_series_measure.py.
 SHORT_MIN_VALUES = 30
 SHORT_MIN_PREFIX = 5
 SHORT_MIN_WIN_SHARE = 0.60

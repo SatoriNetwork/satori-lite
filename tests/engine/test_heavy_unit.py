@@ -894,10 +894,13 @@ class TestCheckOnAShortStream:
         assert model.seen == list(range(values - forecasts, values))    # from 5 values up to the last but one's answer
 
     @pytest.mark.parametrize('values, wins, passes', [
-        (30, 14, False), (30, 15, True), (30, 25, True), (45, 23, False), (45, 24, True), (100, 23, False), (100, 24, True)])
+        (30, 14, False), (30, 15, True), (30, 25, True), (45, 23, False), (45, 24, True), (100, 23, False), (100, 24, True),
+        # 60 percent is not a whole number: of 26 forecasts 15.6 (16 wins needed), of 39 forecasts 23.4 (24)
+        (31, 15, False), (31, 16, True), (44, 23, False), (44, 24, True)])
     def test_it_must_win_on_60_percent_of_them_in_whole_numbers_and_a_tie_is_no_win(self, values, wins, passes):
         data = _daily(_walk(5, values))
-        origins = data['date_time'].iloc[values - (25 if values == 30 else 40) - 1:values - 1]
+        forecasts = min(40, values - 5)
+        origins = data['date_time'].iloc[values - 1 - forecasts:values - 1]
         exact = set(origins.sample(wins, random_state=1))
         model = _WinsOn(self._answers(data), exact)
         assert len(model.exact) == wins
