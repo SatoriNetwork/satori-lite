@@ -464,6 +464,49 @@ class TestRelayHalf:
         await tick()
         assert link.seqs() == [1, 2]
 
+    async def test_a_req_that_comes_in_the_batch_that_opens_the_channel_is_served(self, net, rtc, monkeypatch):
+        """aiortc emits 'datachannel' and, with no turn of the loop between, the next message of the same packet. A dialer that has
+        its REQ ready (the bridge: nostr-sdk's REQ sits in the loopback socket while the dial runs, and is sent as the channel
+        opens) sends it in that packet; a REQ that finds no listener is lost, the link stays open and the follower reads nothing
+        over it (found live: two Lites, `incomingSubs` empty on the publisher a minute after the link opened)."""
+        req = json.dumps(['REQ', 'f', {'#d': ['s1']}])
+        emit = rtc.RTCPeerConnection.emit
+
+        def emitThenTheNextMessage(self, name, *args):
+            emit(self, name, *args)
+            if name == 'datachannel':
+                args[0].emit('message', req)  # the same call stack: nothing ran between
+        monkeypatch.setattr(rtc.RTCPeerConnection, 'emit', emitThenTheNextMessage)
+        a, b = net.party(), net.party()
+        b.record(own(b, 's1', 1, T0 + 1))
+        got = []
+        ch = await a.dial(b.key.pubkey)
+        ch.on('message', lambda data: got.append(json.loads(data)))
+        await until(lambda: 'f' in b._incoming[a.key.pubkey].subs)
+        b.record(own(b, 's1', 2, T0 + 2))  # pushed live to the subscription the REQ made
+        await until(lambda: [json.loads(m[2]['content'])['seq_num'] for m in got if m[0] == 'EVENT'][-1:] == [2])
+
+    async def test_a_link_whose_serving_fails_as_the_channel_arrives_is_ended_and_not_kept(self, net, rtc, monkeypatch):
+        """The serving now starts inside aiortc's 'datachannel' event (aiortc hands over a channel already open): what it raises
+        must not go on into aiortc's receive loop, and the link is ended as before."""
+        emit = rtc.RTCPeerConnection.emit
+
+        def emitOpen(self, name, *args):
+            if name == 'datachannel':
+                args[0].readyState = 'open'  # as aiortc's is when it is emitted: _serve runs `opened` at once
+            emit(self, name, *args)
+        monkeypatch.setattr(rtc.RTCPeerConnection, 'emit', emitOpen)
+        seen = []
+
+        def onChange():
+            seen.append(1)
+            raise RuntimeError('the owner failed')
+        a, b = net.party(), net.party(onChange=onChange)
+        ch = await a.dial(b.key.pubkey)
+        await until(lambda: len(seen) >= 1)
+        await tick(0.05)
+        assert b.incoming() == [] and b._incoming == {}
+
     async def test_a_copy_is_not_pushed_live_twice_nor_served_twice(self, net):
         link = await up(net)
         b = link.b

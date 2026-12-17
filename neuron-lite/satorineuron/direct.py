@@ -401,6 +401,14 @@ class Direct:
                 if channel.label != CHANNEL:
                     channel.close()
                 elif not adopted.done():
+                    # Served here, in the event: aiortc emits 'datachannel' and then the next message of the same packet with no turn
+                    # of the loop between, and a dialer with its REQ ready (the bridge's) sends it in that packet. A listener put
+                    # on after an `await` would miss it, and the link would stay open with nothing read over it.
+                    link.channel = channel
+                    try:
+                        self._serve(link)
+                    except Exception as err:  # as it was when this ran after the await: the link is closed below
+                        return adopted.set_exception(err)
                     adopted.set_result(channel)
             pc.on('datachannel', onChannel)
             await pc.setRemoteDescription(SimpleNamespace(type='offer', sdp=m['sdp']))
@@ -411,8 +419,7 @@ class Direct:
                 earlier.pc.close()  # its earlier link: it dialled again
             self._incoming[peer] = link
             await self._signal(peer, {'type': 'answer', 'sid': m['sid'], 'sdp': pc.localDescription.sdp})
-            link.channel = await self._within(adopted, self.openMs, 'The link did not open.')
-            self._serve(link)
+            await self._within(adopted, self.openMs, 'The link did not open.')
         except BaseException as err:
             try:
                 pc.close()
