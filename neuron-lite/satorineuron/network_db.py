@@ -983,6 +983,40 @@ class NetworkDB:
             (stream_name,)).fetchone()
         return dict(row) if row else None
 
+    # ── Derived streams ──────────────────────────────────────────
+
+    def add_derived(self, stream_name, transform, inputs, params, tz_from, pubkey,
+                    trigger='day', name='', description=''):
+        raise NotImplementedError
+
+    def get_derived(self, stream_name):
+        raise NotImplementedError
+
+    def get_active_derived(self):
+        raise NotImplementedError
+
+    def get_all_derived(self):
+        raise NotImplementedError
+
+    def set_derived_cursor(self, stream_name, cursor):
+        raise NotImplementedError
+
+    def set_derived_params(self, stream_name, params, tz_from=None):
+        raise NotImplementedError
+
+    def remove_derived(self, stream_name):
+        raise NotImplementedError
+
+    def derived_privacy(self, inputs, pubkey):
+        raise NotImplementedError
+
+    def has_round(self, stream_name, provider_pubkey, round_num):
+        raise NotImplementedError
+
+    def observed_range(self, stream_name, provider_pubkey, lo=None, hi=None,
+                       newest_first=False, limit=None):
+        raise NotImplementedError
+
     # ── Access Requests (producer side) ───────────────────────────
 
     def add_access_request(

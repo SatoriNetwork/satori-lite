@@ -35,3 +35,8 @@ def validate(name, n_inputs, params):
 
 
 register(KmMoved())
+
+# After the registry above: these read it.
+from .create import create, owner_tz, set_owner_tz  # noqa: E402,F401
+from .runner import GRACE, run_pass  # noqa: E402,F401
+from .series import DbSeries  # noqa: E402,F401
