@@ -152,12 +152,20 @@ def own(party, stream, seq, at=None, tags=None):
         'content': json.dumps({'stream_name': stream, 'timestamp': at, 'value': str(seq), 'seq_num': seq})}, party.key.secret)
 
 
-def announced(party, stream='s1', at=None):
+def announced(party, stream='s1', at=None, version=None):
+    """An announcement; one of another `version` is a changed one (another content), not a copy."""
     at = party.now() if at is None else at
     return FAKE_CRYPTO['signEvent']({
         'created_at': at, 'kind': KIND_DATASTREAM_ANNOUNCE,
         'tags': [['d', stream], ['satori', 'datastream'], ['stream', f'satori:stream:{stream}']],
-        'content': json.dumps({'stream_name': stream, 'nostr_pubkey': party.key.pubkey})}, party.key.secret)
+        'content': json.dumps({'stream_name': stream, 'nostr_pubkey': party.key.pubkey, **({} if version is None else {'version': version})})},
+        party.key.secret)
+
+
+def again(party, e, at):
+    """The same event signed again at another time, as a second relay client or a resend after a refusal does: tags and content
+    as they were, so created_at, id and sig differ."""
+    return FAKE_CRYPTO['signEvent']({'created_at': at, 'kind': e['kind'], 'tags': e['tags'], 'content': e['content']}, party.key.secret)
 
 
 # --- 4. the filter: the app's own answers ------------------------------------------------------------------------------
@@ -226,9 +234,71 @@ class TestRecord:
         b.record(dict(e))
         assert b.kept() == [e]
 
+    def test_a_copy_of_an_observation_is_kept_once_whatever_its_created_at_and_id(self, net):
+        """The same observation signed again (a second relay client signs it too; a resend after a refusal does) has the tags and
+        the content and another created_at, so another id: not a second observation."""
+        b = net.party()
+        o1, o2 = own(b, 's1', 1, T0), own(b, 's1', 2, T0 + 1)
+        later, earlier = again(b, o1, T0 + 5), again(b, o1, T0 - 5)
+        assert len({o1['id'], later['id'], earlier['id']}) == 3
+        for e in (o1, o2, later, earlier, dict(later)):
+            b.record(e)
+        assert b.kept() == [o1, o2]  # the first kept stays, wherever the copy comes in the order
+
+    def test_the_same_tags_with_another_content_is_another_observation(self, net):
+        """A stream deleted and made again restarts its seq at 1: the new value has the old tags."""
+        b = net.party()
+        old, new = own(b, 's1', 1, T0), own(b, 's1', 1, T0 + 9)
+        assert old['tags'] == new['tags'] and old['content'] != new['content']
+        b.record(old)
+        b.record(new)
+        assert b.kept() == [old, new]
+
+    def test_the_same_content_with_other_tags_is_another_observation(self, net):
+        b = net.party()
+        one, two = own(b, 's1', 1, T0), own(b, 's1', 1, T0)
+        two = FAKE_CRYPTO['signEvent']({**two, 'tags': two['tags'] + [['x', 'y']]}, b.key.secret)
+        b.record(one)
+        b.record(two)
+        assert b.kept() == [one, two]
+
+    def test_an_event_with_no_content_does_not_break_the_comparison_for_the_ones_after_it(self, net):
+        b = net.party()
+        bare = own(b, 's1', 1, T0)
+        del bare['content']
+        b.record(bare)
+        b.record(own(b, 's1', 2, T0 + 1))  # the hook that raised here would raise for every later event of the stream
+        b.record(bare | {'id': 'x' * 64})
+        assert [json.loads(e['content'])['seq_num'] for e in b.kept() if 'content' in e] == [2]
+        assert len(b.kept()) == 2
+
+    def test_a_copy_of_an_announcement_is_kept_once_and_a_changed_one_still_replaces(self, net):
+        b = net.party()
+        a1 = announced(b, 's1', T0)
+        for e in (a1, again(b, a1, T0 + 1), again(b, a1, T0 - 1)):
+            b.record(e)
+        assert b.kept() == [a1]
+        changed = announced(b, 's1', T0 + 3, 2)
+        b.record(changed)
+        b.record(again(b, changed, T0 + 4))
+        assert b.kept() == [changed]
+        tombstone = FAKE_CRYPTO['signEvent']({**announced(b, 's1', T0 + 6), 'tags': [['d', 's1'], ['satori', 'datastream'], ['status', 'deleted']]}, b.key.secret)
+        b.record(tombstone)
+        assert b.kept() == [tombstone]
+
+    def test_the_50_a_stream_are_not_eaten_by_copies(self, net):
+        """60 observations through two relay clients, the second signing each a second later: 50 distinct, none twice."""
+        b = net.party()
+        for i in range(1, 61):
+            o = own(b, 's1', i, T0 + i)
+            b.record(o)
+            b.record(again(b, o, T0 + i + 1))
+        got = b.kept()
+        assert [json.loads(e['content'])['seq_num'] for e in got] == list(range(11, 61))
+
     def test_a_newer_announcement_replaces_the_older_one_of_its_stream_and_an_older_one_does_not_replace_a_newer(self, net):
         b = net.party()
-        a1, a2, a3 = announced(b, 's1', T0), announced(b, 's1', T0 + 5), announced(b, 's1', T0 + 2)
+        a1, a2, a3 = announced(b, 's1', T0, 1), announced(b, 's1', T0 + 5, 2), announced(b, 's1', T0 + 2, 3)
         b.record(a1)
         b.record(a2)
         assert b.kept() == [a2]
@@ -240,14 +310,14 @@ class TestRecord:
         s1, s2, obs = announced(b, 's1', T0), announced(b, 's2', T0), own(b, 's1', 1)
         for e in (s1, s2, obs):
             b.record(e)
-        newer = announced(b, 's1', T0 + 9)
+        newer = announced(b, 's1', T0 + 9, 2)
         b.record(newer)
         assert b.kept() == [s2, obs, newer]
 
     def test_an_announcement_without_a_d_tag_is_one_stream_of_its_own(self, net):
         b = net.party()
         e1 = {**announced(b), 'tags': [['satori', 'datastream']]}
-        e2 = {**announced(b, at=T0 + 1), 'id': 'e2', 'tags': [['satori', 'datastream']]}
+        e2 = {**announced(b, at=T0 + 1), 'id': 'e2', 'tags': [['satori', 'datastream']], 'content': '{"changed": true}'}
         b.record(e1)
         b.record(e2)
         assert b.kept() == [e2]
@@ -279,6 +349,74 @@ class TestRecord:
         for i in range(1, 4):
             b.record(own(b, f'x{i}', 1))
         assert len(b.kept()) == 4
+
+
+class TestCopiesFromRealClients:
+    """What the record hook really sees: satorilib's own clients (real _sign, _send_public and record hook; a fake relay
+    connection) hooked to one Direct, as the neuron wires one per relay, an observation sent as _networkSend sends it. A relay
+    client signs for itself, so the second's copy has its own created_at (the same second, or the slot stamp ahead: satorilib's
+    _sign stamps an addressable event max(now, last + 1) per client), and _networkResendUnsent signs the same observation again."""
+
+    @staticmethod
+    def wired(n=2):
+        pytest.importorskip('nostr_sdk')
+        from nostr_sdk import Keys
+        from satorilib.satori_nostr import SatoriNostr, SatoriNostrConfig
+        from satorilib.satori_nostr.models import DatastreamMetadata
+        keys = Keys.generate()
+        secret, pub = keys.secret_key().to_hex(), keys.public_key().to_hex()
+        d = Direct(key=Key(secret, pub), central=lambda: None)
+        clients = []
+        for i in range(n):
+            c = SatoriNostr(SatoriNostrConfig(keys=secret, relay_urls=[f'wss://relay{i}.test'], follow_public=False, direct=True))
+            c._running = True
+            c._client = SimpleNamespace(send_event=lambda ev: asyncio.sleep(0, SimpleNamespace(success=True)))
+            c.set_direct_hooks(record=d.record)
+            clients.append(c)
+        meta = DatastreamMetadata(stream_name='s', nostr_pubkey=pub, name='', description='', encrypted=False, price_per_obs=0,
+                                  created_at=1, cadence_seconds=60, tags=[])
+        return d, clients, meta
+
+    @staticmethod
+    def obs(seq):
+        from satorilib.satori_nostr.models import DatastreamObservation
+        return DatastreamObservation(stream_name='s', timestamp=1000 + seq, value=seq, seq_num=seq)
+
+    @staticmethod
+    def seqs(d):
+        return [json.loads(e['content'])['seq_num'] for e in d.kept() if e['kind'] == KIND_DATASTREAM_DATA]
+
+    async def test_one_observation_through_two_relay_clients_is_kept_once(self):
+        d, (c1, c2), meta = self.wired()
+        await asyncio.gather(c1.publish_observation(self.obs(7), meta), c2.publish_observation(self.obs(7), meta))
+        assert self.seqs(d) == [7]
+
+    async def test_also_when_the_second_clients_stamp_is_ahead(self):
+        d, (c1, c2), meta = self.wired()
+        c2._slot_stamps[(KIND_DATASTREAM_DATA, 's')] = int(time.time()) + 5  # it signed this stream again within the second, as a resend does
+        await asyncio.gather(c1.publish_observation(self.obs(7), meta), c2.publish_observation(self.obs(7), meta))
+        signed = [e for e in d.kept()]
+        assert self.seqs(d) == [7] and len(signed) == 1
+
+    async def test_a_resend_by_one_client_is_kept_once(self):
+        d, (c1,), meta = self.wired(1)
+        await c1.publish_observation(self.obs(7), meta)
+        await c1.publish_observation(self.obs(7), meta)  # _networkResendUnsent: the relay refused it, it is signed again (a stamp later)
+        assert self.seqs(d) == [7]
+
+    async def test_60_observations_through_two_clients_leave_50_distinct_and_none_twice(self):
+        d, (c1, c2), meta = self.wired()
+        c2._slot_stamps[(KIND_DATASTREAM_DATA, 's')] = int(time.time()) + 5
+        for i in range(1, 61):
+            await c1.publish_observation(self.obs(i), meta)
+            await c2.publish_observation(self.obs(i), meta)
+        assert self.seqs(d) == list(range(11, 61))
+
+    async def test_an_announcement_through_two_clients_is_kept_once(self):
+        d, (c1, c2), meta = self.wired()
+        await c1.announce_datastream(meta)
+        await c2.announce_datastream(meta)
+        assert [e['kind'] for e in d.kept()] == [KIND_DATASTREAM_ANNOUNCE]
 
 
 # --- 2. the relay half: a publisher answers over the link as a relay would ---------------------------------------------
@@ -325,6 +463,20 @@ class TestRelayHalf:
         b.record(own(b, 's1', 3, T0 + 3))
         await tick()
         assert link.seqs() == [1, 2]
+
+    async def test_a_copy_is_not_pushed_live_twice_nor_served_twice(self, net):
+        link = await up(net)
+        b = link.b
+        link.send(['REQ', 'f', {'kinds': [34601, 34600]}])
+        await until(lambda: link.got == [['EOSE', 'f']])
+        o, a = own(b, 's1', 1, T0), announced(b, 's1', T0 + 2)  # a REQ answers oldest first: o, then a
+        for e in (o, again(b, o, T0 + 1), a, again(b, a, T0 + 3)):
+            b.record(e)
+        await tick()
+        assert [m[2]['id'] for m in link.events()] == [o['id'], a['id']]
+        link.send(['REQ', 'again', {'kinds': [34601, 34600]}])
+        await until(lambda: link.got[-1] == ['EOSE', 'again'])
+        assert [m[2]['id'] for m in link.events() if m[1] == 'again'] == [o['id'], a['id']]
 
     async def test_what_a_req_finds_comes_oldest_first_and_a_limit_keeps_the_newest(self, net):
         link = await up(net)

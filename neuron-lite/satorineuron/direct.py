@@ -480,13 +480,17 @@ class Direct:
 
     def record(self, e):
         """An event of ours that was published: kept to serve (announcements and observations, none addressed to anyone), and
-        pushed live to the links that asked for it."""
+        pushed live to the links that asked for it. A copy of one kept is neither: the same event signed again (a second relay
+        client signs it for itself, a resend after a refusal signs it again, each at its own created_at, so with its own id) has
+        the kept one's kind, tags and content, and would take up a second place of the stream's 50 and be pushed twice."""
         if (not isinstance(e, dict) or e.get('kind') not in SERVED or e.get('pubkey') != self.key.pubkey
                 or not isinstance(e.get('id'), str) or e['id'] in self._kept or not isinstance(e.get('tags'), list)
                 or not _isNumber(e.get('created_at')) or any(_isTag(x) and x[0] == 'p' for x in e['tags'])):
             return
         d = _tag(e, 'd')
         same = [x for x in self._kept.values() if x['kind'] == e['kind'] and _tag(x, 'd') == d]
+        if any(x['tags'] == e['tags'] and x.get('content') == e.get('content') for x in same):
+            return  # the content too: a stream deleted and made again restarts its seq, so a new value has the old tags
         if e['kind'] == KIND_DATASTREAM_ANNOUNCE:  # replaceable: the newest one per stream
             if any(x['created_at'] > e['created_at'] for x in same):
                 return
