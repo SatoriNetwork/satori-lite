@@ -4,30 +4,40 @@ Two parts, kept apart:
   - the panel's routes (/api/agent-token): the person, in the unlocked browser, makes, sees the state of, and revokes the
     agent token (satorineuron/agent_token.py); the usual login_required;
   - the agent's routes (/api/own/...): the streams, a stream's history, a stream's predictions and how they have
-    scored. Every one is behind `agent_token_required` and answers to nothing else: the browser's session is no token,
-    and a token is no session (no other route takes it).
+    scored, and a value logged to a private stream of the person's. Every one is behind `agent_token_required` and
+    answers to nothing else: the browser's session is no token, and a token is no session (no other route takes it).
 
-The reads touch only startup.networkDB, startup.nostrPubkey, startup._networkPlan, startup.aiengine and the token file in
-the config folder: not the wallet, so they answer on a neuron no browser has unlocked. A route added here later is held
-to the token by the test that walks the url_map (tests/unit/test_own_routes.py).
+The routes touch only startup.networkDB, startup.nostrPubkey, startup._networkPlan, startup.aiengine, the network loop
+(startup._networkLoop) and the token file in the config folder: not the wallet, so they answer on a neuron no browser
+has unlocked. A route added here later is held to the token by the test that walks the url_map
+(tests/unit/test_own_routes.py).
 """
+import asyncio
+import concurrent.futures
 import functools
+import logging
 import math
 import re
+import threading
+import time
 from bisect import bisect_right
 
 from flask import Blueprint, jsonify, request
 
 from satorineuron import agent_token, ingest, relay_ids
-from satorineuron.network_db import is_private, stored_value
+from satorineuron.network_db import (
+    foreign_prediction_refusal, is_private, stored_value, stream_cap_refusal)
 from web import routes
 
 own = Blueprint('own', __name__)
+logger = logging.getLogger(__name__)
 
 KINDS = ('raw', 'derived', 'mine', 'prediction', 'subscribed', 'network')
 HISTORY_DEFAULT, HISTORY_MAX = 100, 1000
 PREDICTIONS_DEFAULT, PREDICTIONS_MAX = 50, 1000
 SKILL_MIN_SCORED = 5      # skill is not given on fewer scored pairs than this: a mean of two says nothing
+LOG_WAIT = 120            # seconds a log waits for the save: the engine may be training; past it the answer is a 504
+LOG_AHEAD = 60            # a value may be dated this many seconds ahead of the clock, no more (the clocks differ)
 
 CONFIDENCE_NOTE = (
     "There is no confidence number: the engine keeps one point forecast per value and nothing of its spread. How sure "
@@ -212,7 +222,12 @@ def own_history(startup):
 # ── A stream's predictions, and how sure ────────────────────────────
 
 def _number(x):
-    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    if not isinstance(x, (int, float)) or isinstance(x, bool):
+        return False
+    try:
+        return math.isfinite(x)
+    except OverflowError:                     # a whole number too big for a float is no number to log or to score
+        return False
 
 
 def _forecasts_with(startup, stream, provider):
@@ -265,3 +280,127 @@ def own_predictions(startup):
     return jsonify({'stream': stream, 'provider': provider, 'confidence': None, 'confidence_note': CONFIDENCE_NOTE,
                     'forecasts_with': _forecasts_with(startup, stream, provider),
                     'track_record': _track_record(scored), 'predictions': shown})
+
+
+# ── A value logged ──────────────────────────────────────────────────
+
+_log_lock = threading.Lock()      # one log at a time: the seq a log reads back after its save is its own
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _logged_value(body):
+    """The `value` of a log: a finite number, or text with something in it. Anything else is no value to keep."""
+    value = body.get('value')
+    if _number(value) or (isinstance(value, str) and value.strip()):
+        return value
+    raise _Refused('value is needed: a number, or some text (not a list, an object, true/false, NaN or an empty text)')
+
+
+def _logged_at(body):
+    """When it happened, whole seconds since 1970: `at`, or now. A minute ahead of the clock at most."""
+    at = body.get('at')
+    now = _now()
+    if at is None:
+        return int(now)
+    if not _number(at) or at < 0:
+        raise _Refused('at must be a number of seconds since 1970 (as time.time() gives), or left out for now')
+    if at > now + LOG_AHEAD:
+        raise _Refused(f'at is in the future (more than {LOG_AHEAD} seconds ahead of the neuron\'s clock): '
+                       'is it in milliseconds? Seconds are wanted.')
+    return int(at)
+
+
+def _refused_stream(db, stream, pub):
+    """Refuse, in words an agent can act on, a stream the neuron has that is not logged to. Only a stream that is
+    private, the person's own, and filled by no one else is: not a deleted one, a derived one, a public one, one that
+    predicts another, nor one the neuron fetches from an address (a data source with none is a manual stream)."""
+    if not pub['active']:
+        raise _Refused(f'{stream} was deleted: the person chose that, so it is not made again. Log to another name, '
+                       'or the person makes it again on the Pub/Sub page.')
+    derived = db.get_derived(stream)
+    if derived and derived['active']:
+        raise _Refused(f'{stream} is a derived stream: the neuron computes it from other streams. Log to a stream of '
+                       'your own.')
+    if not is_private(pub):
+        raise _Refused(f'{stream} is a public stream: a value logged would go to the network. Only a private stream '
+                       'is logged to; use another name.')
+    if pub.get('source_stream_name'):
+        raise _Refused(f'{stream} predicts another stream ({pub["source_stream_name"]}): the neuron makes its values. '
+                       'Log to a stream of your own.')
+    source = db.get_data_source(stream)
+    if source and source['active'] and (source.get('url') or '').strip():
+        raise _Refused(f'{stream} is a data source: the neuron fetches its values from an address. Log to a stream '
+                       'with no address, or to another name.')
+
+
+@own.route('/api/own/log', methods=['POST'])
+@agent_token_required
+def own_log(startup):
+    """Log a value to a private stream of the person's, made on the first log: `{stream, value, at?}`. The neuron saves
+    it and forecasts the next, and nothing leaves it: no relay, no buyer, not Central (a private stream is sent to
+    none). The answer comes after the save, so a read after it sees the value.
+
+    No wallet is needed: the private publish needs the database, the neuron's network key and the network loop, so it
+    answers on a neuron no browser has unlocked. A refusal is a 400 that wrote nothing; the network not running is a
+    503 that wrote nothing."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise _Refused('The body must be a JSON object: {"stream": "lunch", "value": "a burrito"} (and "at": seconds '
+                       'since 1970, if it was not now).')
+    stream = body.get('stream')
+    stream = stream.strip() if isinstance(stream, str) else ''
+    if not stream:
+        raise _Refused('stream is needed: the name of the stream to log to, any text; made on the first log.')
+    if stream.endswith('_pred'):
+        raise _Refused('A name ending _pred is a prediction stream, which the neuron fills: pick another name.')
+    value = _logged_value(body)
+    at = _logged_at(body)
+
+    db, me = startup.networkDB, startup.nostrPubkey
+    pub = next((p for p in db.get_all_publications() if p['stream_name'] == stream), None)
+    if pub:
+        _refused_stream(db, stream, pub)
+    if any(s['stream_name'] == stream for s in db.get_active()):
+        raise _Refused(f'{stream} is a stream the neuron is subscribed to: it fills it. Log to a stream of your own.')
+    if not pub:
+        refusal = foreign_prediction_refusal(db, stream, me) or stream_cap_refusal(db)
+        if refusal:
+            raise _Refused(refusal)
+    loop = getattr(startup, '_networkLoop', None)
+    if not me or loop is None or loop.is_closed() or not loop.is_running():
+        raise _Refused("The value was not saved: the neuron's network is not running (it is starting, or it was "
+                       'started with no network). Try again in a minute.', 503)
+
+    with _log_lock:
+        created = not pub
+        if created:
+            db.add_publication(stream, privacy='private')
+            db.add_publication(stream + '_pred', name='Predictions for ' + stream, source_stream_name=stream,
+                               source_provider_pubkey=me, privacy='private')
+        before = _last_seq(db, stream)
+        waiting = False
+        try:
+            asyncio.run_coroutine_threadsafe(
+                startup._networkPublishObservation(stream, value, timestamp=at), loop).result(LOG_WAIT)
+        except concurrent.futures.TimeoutError:
+            waiting = True
+        except Exception as e:                    # what it was is the neuron's log, not the agent's answer
+            logger.warning(f'log to {stream} failed after its save began: {e!r}')
+        seq = _last_seq(db, stream)
+        saved = seq > before and any(
+            o['seq_num'] == seq and o['observed_at'] == at for o in db.get_observations(stream, me, 20))
+    if saved:                                     # whatever the engine did after it
+        return jsonify({'stream': stream, 'seq': seq, 'observed_at': at, 'created': created, 'private': True})
+    if waiting:
+        return jsonify({'error': f'The value is not saved yet: the neuron is still at it (waited {LOG_WAIT} seconds) '
+                                 'and it may still land. Look at /api/own/history?stream=' + stream +
+                                 ' before logging it again.'}), 504
+    return jsonify({'error': 'The value was not saved: the neuron could not. Try again; if it keeps failing, the '
+                             "person finds why in the neuron's log."}), 500
+
+
+def _last_seq(db, stream):
+    return next((p['last_seq_num'] for p in db.get_all_publications() if p['stream_name'] == stream), 0)
