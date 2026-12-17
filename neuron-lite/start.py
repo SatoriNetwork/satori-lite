@@ -810,8 +810,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             cfg = ConfigClass(
                 keys=self._networkSecretHex,
                 relay_urls=[relay_url],
-                follow_public=False,
-                channels_and_bounties=False)
+                follow_public=False)
             client = SatoriNostr(cfg)
             await client.start()
             try:

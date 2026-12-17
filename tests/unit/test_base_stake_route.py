@@ -87,9 +87,8 @@ class Eth:
 
 
 @pytest.fixture
-def stake(monkeypatch):
+def stake():
     """stake(chain, eth) -> what a logged-in neuron UI answers to Stake."""
-    monkeypatch.delenv('SATORI_BASE_STAKING', raising=False)
     from web.app import create_app
     import web.routes as routes
     from satorineuron import config

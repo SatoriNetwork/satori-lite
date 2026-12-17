@@ -15,7 +15,7 @@ that predicts the target stream.
 ## 1. Motivation and idea
 
 The Satori network rewards neurons for accurate next-value predictions on data
-streams (MAE scoring, both central and bounty paths). Today every stream is
+streams (MAE scoring). Today every stream is
 predicted univariately: each `StreamModel` sees only its own
 `[date_time, value, id]` history, and every active adapter (Starter, ETS, XGB,
 TimesFM) reduces its input to a single `value` series.
@@ -286,7 +286,7 @@ flowchart TB
     end
 
     subgraph OUT["5 · Output"]
-        REL["{stream}_pred publish<br/>+ bounty DMs"]
+        REL["{stream}_pred publish"]
         CEN["prediction queue →<br/>POST /predictions/batch"]
         PRED --> REL
         PRED --> CEN
@@ -345,7 +345,7 @@ Detailed version with code entry points:
         v
   {'date_time', 'pred'}
         |
-        +--> relay: {stream}_pred publish + bounty DMs
+        +--> relay: {stream}_pred publish
         +--> central: prediction queue -> POST /api/v1/predictions/batch
 ```
 
@@ -395,8 +395,8 @@ not at subscribe time):
 - Free unencrypted streams: `subscribe_datastream` + listen; no payment, no
   approval. These are the v1 candidate pool.
 - Paid streams (`price_per_obs > 0`): delivered NIP-04-encrypted per
-  subscriber, gated on payment-channel state (`_channelPayForObservation`,
-  `start.py:739`). Every peer observation costs real sats; feature acquisition
+  subscriber, paid for by a voucher on the neuron's Base payment channel
+  (`market.received`, `start.py`). Every peer observation costs real SATORI; feature acquisition
   has a marginal cost that the accuracy gain must beat. Exclude from the
   auto-pool in v1.
 - Approval-gated streams (`approval_required=True`): need a kind-34609 access
@@ -445,8 +445,7 @@ events), but the *publishing neuron* keeps everything it ever published in its
 own networkDB (`_networkPublishObservation` saves each observation locally
 under its own pubkey before broadcasting). The transport and crypto plumbing
 for encrypted request/response DMs already exists: kind-34609 access requests
-(`request_access`, `client.py:1009`) and bounty prediction DMs
-(`submitPrediction`) are exactly this shape.
+(`request_access`, `client.py:1009`) are exactly this shape.
 
 **Protocol (two new event kinds):**
 
@@ -577,10 +576,8 @@ The two global choke points where a multivariate adapter adds pressure:
    TimesFM-based predict (central or relay) queues behind it. Measured
    figures: single call ~0.5 s, batch-of-32 ~4.3 s (~134 ms/series) on 2 vCPU;
    a K<=10 call is well under ~1.5 s. Queueing adds latency, never deadlock.
-   The latency budget that matters is bounty scoring's late cutoff
-   (`scoring/mae.py` disqualifies predictions received after
-   prev_observed_at + window x 0.9), so TimesFM queue depth should be
-   monitored if many multivariate targets fire simultaneously.
+   TimesFM queue depth should be monitored if many multivariate targets fire
+   simultaneously.
 2. **Single training worker**: multivariate fits are heavier (peer loading +
    alignment). They queue like all other fits; prediction latency is
    unaffected except for the same target while it fits.
@@ -729,6 +726,5 @@ opt-in until it proves itself.
    months to become useful.
 5. **TimesFM head-of-line blocking.** The process-wide inference lock means a
    batched K-peer call delays every other TimesFM predict. Bounded (~1.5 s at
-   K<=10) and harmless at current cadences, but it interacts with bounty
-   scoring's late cutoff; monitor queue depth as multivariate targets
+   K<=10) and harmless at current cadences; monitor queue depth as multivariate targets
    multiply (section 5.3).

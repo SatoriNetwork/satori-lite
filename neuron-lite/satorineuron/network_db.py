@@ -587,16 +587,6 @@ class NetworkDB:
         """, (stream_name, provider_pubkey, limit)).fetchall()
         return [dict(r) for r in rows]
 
-    def get_observation_by_seq(self, stream_name: str, provider_pubkey: str,
-                               seq_num: int) -> Optional[dict]:
-        """Return a single observation row by (stream, provider, seq_num), or None."""
-        conn = self._get_conn()
-        row = conn.execute("""
-            SELECT * FROM observations
-            WHERE stream_name = ? AND provider_pubkey = ? AND seq_num = ?
-        """, (stream_name, provider_pubkey, seq_num)).fetchone()
-        return dict(row) if row else None
-
     def last_observation_time(self, stream_name: str,
                               provider_pubkey: str) -> int | None:
         """Get the timestamp of the last received observation for a stream."""

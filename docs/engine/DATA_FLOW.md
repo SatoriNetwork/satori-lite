@@ -23,7 +23,7 @@ time. They share no code, no dataframe, and no model state.
 | Method | Simple stats (mean / linear regression) | XGBoost or Starter adapter, with training |
 | Uses XGB? | **No** | **Yes**, when a stream has >10 rows |
 | Model files / training | None (stateless) | Yes — joblib model files, training queue |
-| Prediction out | `{stream}_pred` relay channel + bounty DMs | Batched submit back to central |
+| Prediction out | `{stream}_pred` relay channel | Batched submit back to central |
 
 The mental model of *"XGB for >10 rows, simple predictions below that, fed by
 central, submitted back as batches for scoring"* describes **Path B**. The
@@ -90,7 +90,6 @@ Stateless — no dataframe, no model, timestamps not used.
 
 - `networkDB.save_prediction(...)` → SQLite `predictions` table.
 - Publish to `{stream}_pred` channel on every connected relay.
-- For each bounty host: send prediction as encrypted DM via `submitPrediction()`.
 
 ---
 
@@ -269,7 +268,7 @@ stream's cadence. The one game today, daily, has a target delay of 24 hours.
 |---|---|
 | HTTP path (`createFromServer`'s default) | `CENTRAL_HORIZON_SECONDS`, 24 h |
 | Relay path, central's publisher | the game's `target_delay_seconds` (daily: 24 h) |
-| Relay path, another provider (its bounties score the next value) | `None`, the next value |
+| Relay path, another provider | `None`, the next value |
 
 **The game's rules come from central** (`/peer/relay-config`: `game_types`, the
 rules of each game type in seconds; `default_game`; and on each stream its

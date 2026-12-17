@@ -1043,11 +1043,6 @@
         return String(s ?? '').replace(/[&<>"']/g, c => (
             {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
-    // The same text as a quoted argument inside an onclick attribute.
-    function jsArg(s) {
-        return esc(String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'")
-            .replace(/\n/g, '\\n').replace(/\r/g, '\\r'));
-    }
 let predictionsChart = null;
 let errorChart = null;
 let currentStream = '';
