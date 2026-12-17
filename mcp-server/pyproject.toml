@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "satori-mcp"
+description = "An MCP server for a person's own Satori neuron: read its streams and predictions, log a value, change its code."
+requires-python = ">=3.10"
+dynamic = ["version", "dependencies"]      # both read below: one source for each, the module and requirements.txt
+
+[project.scripts]
+satori-mcp = "satori_mcp_server:main"
+
+[tool.setuptools]
+py-modules = ["satori_mcp_server"]
+
+[tool.setuptools.dynamic]
+version = {attr = "satori_mcp_server.__version__"}
+dependencies = {file = ["requirements.txt"]}
