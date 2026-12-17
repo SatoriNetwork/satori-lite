@@ -10,9 +10,12 @@ import json
 import re
 import shutil
 import subprocess
+from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
+from satorineuron.relay_ids import relay_uuid
 from tests.unit.test_derived_page import function_source
 from tests.unit.test_own_routes import (  # noqa: F401  (the fixtures, and the builders of the world the reads are made on)
     INGEST, KM, LOC, ME, agent, app, browser, folder, get, neuron, token, _obs, _predict, _predictions, _series, _world)
@@ -289,7 +292,142 @@ def test_a_skill_that_rounds_to_nothing_is_as_close(skill, state, detail):
     assert (words['state'], words['detail']) == (state, detail + ' (9 predictions)')
 
 
+# ── What made the next prediction (short-series design, section 6) ──
+# The one source is own._forecasts_with, the adapter that forecasts the stream: 'last value' when no model has beaten the
+# last value on the stream's past, None when that is not known. The page only puts it in words.
+
+LAST = 'Next prediction is repeating the last value: no model has beaten it on your past yet'
+ETS = 'Made with smoothing of your own past values: it beat repeating the last value on your past'
+
+
+def a_stream(neuron, values, forecasts_with, stream='lunch'):
+    """A predicted private stream of `values` values, and an engine whose model of it forecasts with `forecasts_with`
+    (what StreamModel.forecastsWith says: an adapter's name, None for the last value)."""
+    lunch(neuron.networkDB, list(range(values)), lambda i, v: v[i], stream=stream)
+    neuron.aiengine = neuron.aiengine or SimpleNamespace(streamModels={})        # each stream a model of its own
+    neuron.aiengine.streamModels[relay_uuid(stream, ME)] = SimpleNamespace(forecastsWith=lambda: forecasts_with)
+
+
+def made_with(browser, stream='lunch'):
+    return streams(browser)[stream]['made_with']
+
+
+def test_a_stream_on_the_last_value_says_no_model_has_beaten_it(neuron, browser):
+    a_stream(neuron, 40, None)
+    assert made_with(browser) == {'adapter': 'last value', 'text': LAST}
+
+
+def test_a_stream_on_ets_says_it_is_made_with_smoothing_and_that_it_beat_the_last_value(neuron, browser):
+    a_stream(neuron, 40, 'ETSAdapter')
+    assert made_with(browser) == {'adapter': 'ETSAdapter', 'text': ETS}
+
+
+def test_the_page_takes_it_from_own_forecasts_with_and_not_from_a_copy_of_its_logic(neuron, browser):
+    """The engine here knows nothing of these streams (a copy of the logic would say nothing), so what each says is what
+    own._forecasts_with answered, asked as the route asks it: the neuron, the stream, its provider."""
+    for stream in ('a', 'b', 'c'):
+        lunch(neuron.networkDB, list(range(40)), lambda i, v: v[i], stream=stream)
+    answers = {'a': 'ETSAdapter', 'b': 'last value', 'c': None}
+    from web import own
+    with mock.patch.object(own, '_forecasts_with', side_effect=lambda startup, stream, provider: answers[stream]) as asked:
+        listed = streams(browser)
+    assert sorted(asked.call_args_list, key=lambda c: c.args[1]) == [mock.call(neuron, s, ME) for s in 'abc']
+    assert listed['a']['made_with'] == {'adapter': 'ETSAdapter', 'text': ETS}
+    assert listed['b']['made_with'] == {'adapter': 'last value', 'text': LAST}
+    assert listed['c']['made_with'] is None
+
+
+@pytest.mark.parametrize('engine', [
+    None,                                                                                   # no engine yet
+    SimpleNamespace(streamModels={}),                                                       # no model of this stream
+    SimpleNamespace(streamModels={relay_uuid('lunch', ME): SimpleNamespace(forecastsWith=lambda: 'XgbAdapter')}),
+    SimpleNamespace(streamModels={relay_uuid('lunch', ME): SimpleNamespace(forecastsWith=lambda: None)}),
+    SimpleNamespace(streamModels={relay_uuid('lunch', ME): SimpleNamespace()}),             # a model that cannot say
+])
+def test_the_page_and_the_prediction_route_say_the_same_of_a_stream(neuron, browser, agent, token, engine):
+    lunch(neuron.networkDB, list(range(40)), lambda i, v: v[i])
+    neuron.aiengine = engine
+    route = _predictions(agent, token, stream='lunch')[1]['forecasts_with']
+    said = made_with(browser)
+    assert (said and said['adapter']) == route
+
+
+def test_a_stream_the_engine_knows_nothing_of_says_nothing_of_what_made_it(neuron, browser):
+    lunch(neuron.networkDB, list(range(40)), lambda i, v: v[i])
+    assert made_with(browser) is None                      # no engine yet (the neuron fixture's)
+    neuron.aiengine = SimpleNamespace(streamModels={})
+    assert made_with(browser) is None                      # an engine with no model of it
+
+
+def test_a_stream_the_neuron_does_not_predict_has_no_made_with(neuron, browser):
+    _world(neuron)
+    neuron.aiengine = SimpleNamespace(streamModels={relay_uuid(LOC, INGEST): SimpleNamespace(forecastsWith=lambda: None)})
+    assert streams(browser)[LOC]['made_with'] is None
+
+
+@pytest.mark.parametrize('values', [1, 12, 29])
+def test_under_30_values_it_says_it_is_waiting_for_30_and_how_many_there_are(neuron, browser, values):
+    a_stream(neuron, values, None)
+    assert made_with(browser) == {
+        'adapter': 'last value',
+        'text': f'Next prediction is repeating the last value: waiting for 30 values ({values} so far)'}
+
+
+@pytest.mark.parametrize('values', [30, 31, 400])
+def test_from_30_values_it_is_no_longer_waiting_and_says_no_model_has_beaten_it(neuron, browser, values):
+    a_stream(neuron, values, None)
+    assert made_with(browser) == {'adapter': 'last value', 'text': LAST}
+
+
+def test_waiting_is_only_for_the_last_value_a_model_that_forecasts_is_named_whatever_the_count(neuron, browser):
+    a_stream(neuron, 12, 'ETSAdapter')
+    assert made_with(browser) == {'adapter': 'ETSAdapter', 'text': ETS}
+
+
+def test_the_count_it_waits_for_is_the_engines_constant_and_not_a_second_30(neuron, browser, monkeypatch):
+    from satoriengine.veda.adapters import interface
+    monkeypatch.setattr(interface, 'SHORT_MIN_VALUES', 45)
+    a_stream(neuron, 40, None, stream='a')
+    a_stream(neuron, 50, None, stream='b')
+    listed = streams(browser)
+    assert listed['a']['made_with']['text'] == 'Next prediction is repeating the last value: waiting for 45 values (40 so far)'
+    assert listed['b']['made_with']['text'] == LAST
+
+
+def test_an_adapter_the_page_has_no_words_for_is_named_in_the_same_form(neuron, browser):
+    a_stream(neuron, 40, 'FutureAdapter')
+    assert made_with(browser) == {
+        'adapter': 'FutureAdapter',
+        'text': 'Made with FutureAdapter: it beat repeating the last value on your past'}
+
+
+def test_every_adapter_the_engine_can_name_has_its_words_in_the_one_form():
+    """A stream shows an adapter's name only if the engine says it forecasts with it (StreamModel.forecastsWith): each
+    one it can say has words here, so no person reads a class name."""
+    from satoriengine.veda import engine
+    from satoriengine.veda.adapters import StarterAdapter, XgbAdapter
+    from web import my_life
+    adapters = {XgbAdapter, *engine.ADAPTER_REGISTRY.values(), *engine.AUTO_EXTRAS} - {None, StarterAdapter}   # the Starter is the last value
+    assert {'ETSAdapter', 'XgbAdapter', 'XgbTreesAdapter', 'NeighboursAdapter'} <= {a.__name__ for a in adapters}
+    for adapter in adapters:
+        said = my_life.made_with_words(adapter.__name__, 40)
+        assert said['adapter'] == adapter.__name__
+        assert re.fullmatch(r'Made with .+: it beat repeating the last value on your past', said['text'])
+        assert adapter.__name__ not in said['text']
+
+
 # ── The words ───────────────────────────────────────────────────────
+
+def test_the_words_of_what_made_it_avoid_the_never_say_words():
+    from satoriengine.veda import engine
+    from web import my_life
+    names = [None, 'last value', 'FutureAdapter', *(a.__name__ for a in engine.AUTO_EXTRAS), 'XgbAdapter', 'XgbTreesAdapter']
+    for name in names:
+        for values in (3, 40):
+            said = my_life.made_with_words(name, values)
+            for label, pattern in NEVER.items():
+                assert not said or not re.search(pattern, said['text'], flags=re.I), (label, said)
+
 
 def test_the_words_the_page_builds_avoid_the_never_say_words(neuron, browser):
     """test_words reads a template's text; these are built in python, so they are held to the same list here."""
@@ -353,6 +491,7 @@ def an_answer(**over):
     base = {'stream': 'lunch', 'provider': 'p', 'predicted': True,
             'latest': {'text': 'a burrito', 'at': 100},
             'next': {'text': '12', 'made_at': 101},
+            'made_with': None,
             'accuracy': {'state': 'too_few', 'headline': 'Too few predictions are scored yet',
                          'detail': '2 of 5 scored so far', 'track_record': {'scored': 2}}}
     return {**base, **over}
@@ -382,4 +521,30 @@ def test_the_page_shows_a_predicted_stream_with_no_prediction_yet():
     assert 'No prediction yet' in render(page, an_answer(next=None))
     shown = render(page, an_answer())
     assert 'a burrito' in shown and 'T100' in shown and '12' in shown and 'T101' in shown
+    assert 'Too few predictions are scored yet' in shown and '2 of 5 scored so far' in shown
+
+
+@needs_node
+def test_the_page_shows_what_made_the_next_prediction_under_past_accuracy():
+    page = (TEMPLATES / 'my_life.html').read_text()
+    shown = render(page, an_answer(made_with={'adapter': 'ETSAdapter', 'text': ETS}))
+    under = shown.split('Past accuracy', 1)[1]                  # the third column: its label, the words, the line under them
+    assert '2 of 5 scored so far' in under and ETS in under
+    assert under.index('2 of 5 scored so far') < under.index(ETS)
+    assert shown.count(ETS) == 1
+
+
+@needs_node
+def test_the_page_puts_what_made_it_in_as_text_never_as_markup():
+    page = (TEMPLATES / 'my_life.html').read_text()
+    shown = render(page, an_answer(made_with={'adapter': 'x', 'text': 'Made with <b>x</b>'}))
+    assert '<b>' not in shown and 'Made with &lt;b&gt;x&lt;/b&gt;' in shown
+
+
+@needs_node
+@pytest.mark.parametrize('answer', [an_answer(made_with=None), {k: v for k, v in an_answer().items() if k != 'made_with'}])
+def test_the_page_says_nothing_of_what_made_it_when_the_neuron_does_not_know(answer):
+    page = (TEMPLATES / 'my_life.html').read_text()
+    shown = render(page, answer)
+    assert 'Made with' not in shown and 'repeating the last value' not in shown
     assert 'Too few predictions are scored yet' in shown and '2 of 5 scored so far' in shown
