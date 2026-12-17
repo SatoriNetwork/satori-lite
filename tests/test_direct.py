@@ -1,0 +1,830 @@
+"""Direct links, the core (satorineuron/direct.py, a port of the app's src/neuron/direct.js with the same names and numbers;
+docs: /tmp/owner-satori/lite-direct-design.md, section 4). The model for the cases is the app's src/neuron/direct.test.js.
+
+What the core is: the filter (matches, select), the relay half a publisher runs over a link (record, serve), the setup
+messages through the relays (kind 25050, NIP-04: build, validate, rate limits, maxIn), and the peer connection it is given
+(the seam). No aiortc here, and the tests of the relay half take a fake crypto too (tests/fake_direct.py), so they need no
+nostr-sdk either. The tests of the setup messages use the real nostr-sdk crypto: a round trip, a signature that does not hold.
+
+Filter parity: tests/fixtures/direct_filter.json holds the answers of the app's own `select` (src/nostr/filter.js) on a set of
+events and filters. Regenerate it, from the neuron's checkout, with
+    node tests/fixtures/direct_filter_gen.mjs /code/Satori/satori > tests/fixtures/direct_filter.json
+"""
+import asyncio
+import json
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from satorineuron import direct
+from satorineuron.direct import (
+    CHANNEL, KIND_DATASTREAM_ANNOUNCE, KIND_DATASTREAM_DATA, KIND_SIGNAL, Direct, Key, matches, select)
+from tests.fake_direct import FAKE_CRYPTO, fakePubkey, fakeRTC
+
+ICE = {'ice_servers': [{'urls': ['stun:stun.test']}], 'ttl': 3600}
+FIXTURE = json.loads((Path(__file__).parent / 'fixtures' / 'direct_filter.json').read_text())
+T0 = 1_800_000_000
+
+
+async def tick(seconds=0.01):
+    await asyncio.sleep(seconds)
+
+
+async def until(check, seconds=3.0):
+    """Wait for `check()` to hold (a test's vi.waitFor)."""
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            assert check()
+            return
+        except AssertionError:
+            if time.monotonic() > end:
+                raise
+            await asyncio.sleep(0.005)
+
+
+class Clock:
+    def __init__(self, t=T0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+class Ice:
+    """Central's ice servers: `answer()` gives the reply, or raises."""
+
+    def __init__(self, answer=lambda: ICE):
+        self.calls = 0
+        self.answer = answer
+
+    async def ice(self):
+        self.calls += 1
+        return self.answer()
+
+
+def refuse():
+    raise RuntimeError('central down')
+
+
+@pytest.fixture
+def clock():
+    return Clock()
+
+
+@pytest.fixture
+def rtc():
+    return fakeRTC()
+
+
+class Net:
+    """Parties over one fake set of relays: what one publishes, the other's onSignal gets (while `on`). A link that comes up
+    has 4 s for the answer and the open (on a loaded box the first signing and encryption alone took over 300 ms in the
+    app's tests); a test that waits for a dial to time out gives `answerMs=300`."""
+
+    def __init__(self, rtc, clock, real=False):
+        self.rtc, self.clock, self.real = rtc, clock, real
+        self.on = True
+        self.sent = []
+        self.parties = {}
+        self.tasks = []
+        self.ice = Ice()
+        self.c = SimpleNamespace(**(dict(signEvent=direct.signEvent, verifyEvent=direct.verifyEvent,
+                                         nip04Encrypt=direct.nip04Encrypt, nip04Decrypt=direct.nip04Decrypt)
+                                    if real else FAKE_CRYPTO))
+        self.count = 0
+
+    def newKey(self):
+        if self.real:
+            from nostr_sdk import Keys
+            k = Keys.generate()
+            return Key(k.secret_key().to_hex(), k.public_key().to_hex())
+        self.count += 1
+        secret = f'secret-{id(self)}-{self.count}'
+        return Key(secret, fakePubkey(secret))
+
+    def party(self, ice=None, publish=True, **limits):
+        key = self.newKey()
+
+        async def send(ev):
+            self.sent.append(ev)
+            target = self.parties.get(next((t[1] for t in ev['tags'] if t[0] == 'p'), None))
+            if self.on and target:
+                self.tasks.append(asyncio.ensure_future(target.onSignal(ev)))
+            return 1
+        kw = dict(gatherMs=50, answerMs=4000, openMs=4000)
+        kw.update(limits)
+        d = Direct(key=key, central=lambda: ice or self.ice, RTCPeerConnection=self.rtc.RTCPeerConnection, now=self.clock,
+                   publish=send if publish else None, **vars(self.c), **kw)
+        self.parties[key.pubkey] = d
+        return d
+
+    def message(self, sender, to, msg, at=None, kind=KIND_SIGNAL, tags=None, content=None):
+        """A setup event signed by `sender` (a Key): `msg` encrypted to `to`, as a dial makes it."""
+        return self.c.signEvent({
+            'created_at': self.clock() if at is None else at, 'kind': kind, 'tags': [['p', to]] if tags is None else tags,
+            'content': self.c.nip04Encrypt(sender.secret, to, json.dumps(msg)) if content is None else content}, sender.secret)
+
+    def offer(self, sender, to, sid='zz', sdp=None, **kw):
+        """An offer to `to` that its fake peer connection can take (its sdp names a connection that exists)."""
+        pc = self.rtc.RTCPeerConnection({})
+        return self.message(sender, to, {'v': 1, 'type': 'offer', 'sid': sid, 'sdp': f'v=0 offer {pc.id}' if sdp is None else sdp}, **kw)
+
+    async def close(self):
+        for t in self.tasks:
+            t.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+        for d in self.parties.values():
+            d.stop()
+        await tick()
+
+
+@pytest.fixture
+async def net(rtc, clock):
+    n = Net(rtc, clock)
+    yield n
+    await n.close()
+
+
+@pytest.fixture
+async def realnet(rtc, clock):
+    pytest.importorskip('nostr_sdk')
+    n = Net(rtc, clock, real=True)
+    yield n
+    await n.close()
+
+
+def own(party, stream, seq, at=None, tags=None):
+    """An observation `party` publishes of its own stream (what Lite's publish_observation makes), signed."""
+    at = party.now() if at is None else at
+    return FAKE_CRYPTO['signEvent']({
+        'created_at': at, 'kind': KIND_DATASTREAM_DATA,
+        'tags': [['d', stream], ['stream', stream], ['seq', str(seq)], ['satori', 'observation']] if tags is None else tags,
+        'content': json.dumps({'stream_name': stream, 'timestamp': at, 'value': str(seq), 'seq_num': seq})}, party.key.secret)
+
+
+def announced(party, stream='s1', at=None):
+    at = party.now() if at is None else at
+    return FAKE_CRYPTO['signEvent']({
+        'created_at': at, 'kind': KIND_DATASTREAM_ANNOUNCE,
+        'tags': [['d', stream], ['satori', 'datastream'], ['stream', f'satori:stream:{stream}']],
+        'content': json.dumps({'stream_name': stream, 'nostr_pubkey': party.key.pubkey})}, party.key.secret)
+
+
+# --- 4. the filter: the app's own answers ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('case', FIXTURE['cases'], ids=lambda c: c['name'][:70])
+def test_select_gives_the_ids_the_apps_select_gives(case):
+    events = FIXTURE['pools'][case['pool']]
+    got = select(case['filters'], events, case['max']) if 'max' in case else select(case['filters'], events)
+    assert [e['id'] for e in got] == case['ids']
+
+
+def test_the_fixture_is_the_apps_and_says_how_to_make_it_again():
+    assert 'direct_filter_gen.mjs' in FIXTURE['regenerate'] and 'filter.js' in FIXTURE['regenerate']
+    assert len(FIXTURE['cases']) >= 60 and {c['pool'] for c in FIXTURE['cases']} == {'small', 'big'}
+    assert (Path(__file__).parent / 'fixtures' / 'direct_filter_gen.mjs').is_file()
+
+
+def test_select_does_not_change_the_events_or_the_filters():
+    events = json.loads(json.dumps(FIXTURE['pools']['small']))
+    filters = [{'kinds': [34601], 'limit': 2}, {'authors': ['pubkey-b']}]
+    before = json.dumps([events, filters])
+    select(filters, events)
+    assert json.dumps([events, filters]) == before
+
+
+def test_numbers_as_json_gives_them_where_javascript_has_one_number_type():
+    """The fixture holds JSON.stringify's output, where 2.0 is 2: a Python reader meets 2.0 and True too."""
+    events = FIXTURE['pools']['small']
+    two = [e['id'] for e in select([{'kinds': [34601], 'limit': 2}], events)]
+    assert [e['id'] for e in select([{'kinds': [34601], 'limit': 2.0}], events)] == two  # 2.0 is 2 in JavaScript
+    everything = [e['id'] for e in select([{'kinds': [34601]}], events)]
+    for odd in (True, False, float('nan'), float('inf'), 10 ** 20, 2 ** 53):  # not a safe integer: no limit
+        assert [e['id'] for e in select([{'kinds': [34601], 'limit': odd}], events)] == everything, odd
+    e = {'id': 'x', 'pubkey': 'p', 'kind': 1, 'created_at': 0, 'tags': []}
+    assert matches({'since': True}, e) is True  # True is no number: no since (it would be 1)
+    assert matches({'since': float('nan'), 'until': float('inf')}, e) is True
+
+
+def test_the_kinds_are_satorilibs():
+    pytest.importorskip('nostr_sdk')
+    from satorilib.satori_nostr.models import KIND_DATASTREAM_ANNOUNCE as ANNOUNCE, KIND_DATASTREAM_DATA as DATA
+    assert (KIND_DATASTREAM_ANNOUNCE, KIND_DATASTREAM_DATA, KIND_SIGNAL) == (ANNOUNCE, DATA, 25050)
+
+
+# --- 3. record: what a publisher keeps to serve ---------------------------------------------------------------------------
+
+class TestRecord:
+    def test_only_announcements_and_observations_of_its_own_and_none_addressed_to_anyone(self, net):
+        b = net.party()
+        other = net.party()
+        kept = [announced(b), own(b, 's1', 1)]
+        for e in kept:
+            b.record(e)
+        for e in (own(other, 's1', 1),  # signed by someone else
+                  own(b, 's1', 2, tags=[['d', 's1'], ['p', other.key.pubkey]]),  # a paid delivery: addressed
+                  announced(b, 's2') | {'kind': 25050},  # a setup message
+                  {**own(b, 's1', 3), 'kind': 34602}, {**own(b, 's1', 4), 'kind': 1}, {**own(b, 's1', 5), 'kind': 10002},
+                  {**own(b, 's1', 6), 'tags': None}, {**own(b, 's1', 7), 'tags': 'd'}, None, 'x', 5, {}):
+            b.record(e)
+        assert b.kept() == kept
+
+    def test_an_event_twice_is_kept_once(self, net):
+        b = net.party()
+        e = own(b, 's1', 1)
+        b.record(e)
+        b.record(dict(e))
+        assert b.kept() == [e]
+
+    def test_a_newer_announcement_replaces_the_older_one_of_its_stream_and_an_older_one_does_not_replace_a_newer(self, net):
+        b = net.party()
+        a1, a2, a3 = announced(b, 's1', T0), announced(b, 's1', T0 + 5), announced(b, 's1', T0 + 2)
+        b.record(a1)
+        b.record(a2)
+        assert b.kept() == [a2]
+        b.record(a3)  # older than a2
+        assert b.kept() == [a2]
+
+    def test_announcements_of_two_streams_stay_two_and_an_announcement_leaves_the_observations_alone(self, net):
+        b = net.party()
+        s1, s2, obs = announced(b, 's1', T0), announced(b, 's2', T0), own(b, 's1', 1)
+        for e in (s1, s2, obs):
+            b.record(e)
+        newer = announced(b, 's1', T0 + 9)
+        b.record(newer)
+        assert b.kept() == [s2, obs, newer]
+
+    def test_an_announcement_without_a_d_tag_is_one_stream_of_its_own(self, net):
+        b = net.party()
+        e1 = {**announced(b), 'tags': [['satori', 'datastream']]}
+        e2 = {**announced(b, at=T0 + 1), 'id': 'e2', 'tags': [['satori', 'datastream']]}
+        b.record(e1)
+        b.record(e2)
+        assert b.kept() == [e2]
+
+    def test_it_keeps_50_a_stream_the_newest(self, net):
+        b = net.party()
+        for i in range(1, 61):
+            b.record(own(b, 's1', i, T0 + i))
+        got = b.kept()
+        assert len(got) == 50
+        assert [json.loads(e['content'])['seq_num'] for e in got] == list(range(11, 61))
+        b.record(own(b, 's2', 1, T0))  # another stream has its own 50
+        assert len(b.kept()) == 51
+
+    def test_it_keeps_1000_in_all_the_first_kept_going_first(self, net):
+        b = net.party()
+        for s in range(21):
+            for i in range(50):
+                b.record(own(b, f's{s}', i, T0 + i))
+        got = b.kept()
+        assert len(got) == 1000
+        assert {e['tags'][0][1] for e in got} == {f's{s}' for s in range(1, 21)}  # s0 went, the first kept
+
+    def test_the_numbers_are_a_publishers_to_set(self, net):
+        b = net.party(keepMax=4, keepPerStream=2)
+        for i in range(1, 4):
+            b.record(own(b, 's1', i, T0 + i))
+        assert [json.loads(e['content'])['seq_num'] for e in b.kept()] == [2, 3]
+        for i in range(1, 4):
+            b.record(own(b, f'x{i}', 1))
+        assert len(b.kept()) == 4
+
+
+# --- 2. the relay half: a publisher answers over the link as a relay would ---------------------------------------------
+
+class Link:
+    """An app's link to `b`, from the dialer's side: what b sends over it."""
+
+    def __init__(self, a, b, ch):
+        self.a, self.b, self.ch, self.got = a, b, ch, []
+        ch.on('message', lambda data: self.got.append(json.loads(data)))
+
+    def send(self, msg):
+        self.ch.send(msg if isinstance(msg, str) else json.dumps(msg))
+
+    def events(self):
+        return [m for m in self.got if m[0] == 'EVENT']
+
+    def seqs(self):
+        return [json.loads(m[2]['content'])['seq_num'] for m in self.events()]
+
+
+async def up(net, **limits):
+    a, b = net.party(), net.party(**limits)
+    ch = await a.dial(b.key.pubkey)
+    await until(lambda: [x['state'] for x in b.incoming()] == ['open'])
+    return Link(a, b, ch)
+
+
+class TestRelayHalf:
+    async def test_a_req_gets_the_kept_events_that_match_oldest_first_then_eose_and_a_later_one_is_pushed_live_and_close_stops_it(self, net):
+        link = await up(net)
+        b = link.b
+        b.record(own(b, 's1', 1, T0 + 1))
+        b.record(own(b, 's2', 1))
+        b.record(announced(b))
+        link.send(['REQ', 'f', {'kinds': [34601], 'authors': [b.key.pubkey], '#d': ['s1']}])
+        await until(lambda: [(m[0], m[1], m[2]['tags'][0][1] if len(m) > 2 else None) for m in link.got] == [('EVENT', 'f', 's1'), ('EOSE', 'f', None)])
+        b.record(own(b, 's1', 2, T0 + 2))
+        b.record(own(b, 's2', 2))
+        await tick()
+        assert link.seqs() == [1, 2]
+        link.send(['CLOSE', 'f'])
+        await tick()
+        b.record(own(b, 's1', 3, T0 + 3))
+        await tick()
+        assert link.seqs() == [1, 2]
+
+    async def test_what_a_req_finds_comes_oldest_first_and_a_limit_keeps_the_newest(self, net):
+        link = await up(net)
+        for i in (3, 1, 2, 5, 4):
+            link.b.record(own(link.b, 's1', i, T0 + i))
+        link.send(['REQ', 'all', {'kinds': [34601]}])
+        await until(lambda: link.got and link.got[-1] == ['EOSE', 'all'])
+        assert link.seqs() == [1, 2, 3, 4, 5]
+        link.got.clear()
+        link.send(['REQ', 'two', {'kinds': [34601], 'limit': 2}])
+        await until(lambda: link.got and link.got[-1] == ['EOSE', 'two'])
+        assert link.seqs() == [4, 5]
+
+    async def test_a_req_with_no_filter_gets_eose_and_nothing_else(self, net):
+        link = await up(net)
+        link.b.record(own(link.b, 's1', 1))
+        link.send(['REQ', 'none'])
+        await until(lambda: link.got == [['EOSE', 'none']])
+
+    async def test_a_later_event_goes_to_the_subscriptions_that_want_it_each_by_its_id(self, net):
+        link = await up(net)
+        b = link.b
+        link.send(['REQ', 'one', {'#d': ['s1']}])
+        link.send(['REQ', 'two', {'#d': ['s1']}, {'#d': ['s2']}])
+        link.send(['REQ', 'three', {'#d': ['s3']}])
+        await until(lambda: len(link.got) == 3)
+        b.record(own(b, 's1', 1))
+        await until(lambda: len(link.events()) == 2)
+        assert sorted(m[1] for m in link.events()) == ['one', 'two']
+        assert link.events()[0][2] == link.events()[1][2]
+
+    async def test_an_event_from_the_peer_is_refused_with_ok_false_and_a_reason_junk_is_ignored_and_only_its_own_streams_are_kept(self, net):
+        link = await up(net)
+        b = link.b
+        e = own(link.a, 's1', 1)
+        link.send(['EVENT', e])
+        for junk in ('not json', ['EVENT'], ['EVENT', 'x'], {'a': 1}, 'null', '5', '[]', ['NOPE', 'x'], ['REQ', 5, {}], ['REQ', 'x' * 65, {}],
+                     ['CLOSE', 5], '["REQ","n",{"limit":NaN}]', ['REQ']):
+            link.send(junk)
+        await until(lambda: len(link.got) == 1)
+        assert link.got[0][:3] == ['OK', e['id'], False] and link.got[0][3].startswith('blocked: ')
+        b.record(e)  # not ours: never served
+        b.record({**own(b, 's1', 1), 'tags': [['d', 's1'], ['p', link.a.key.pubkey]]})  # addressed to someone: not served
+        link.send(['REQ', 'g', {}])
+        await until(lambda: link.got[-1] == ['EOSE', 'g'])
+        assert link.events() == []
+        assert len(link.got) == 2  # the refusal and the EOSE: no junk was answered
+
+    async def test_a_link_takes_20_subscriptions_the_21st_is_closed_and_a_second_req_with_a_known_id_is_not_a_new_one(self, net):
+        link = await up(net)
+        for i in range(20):
+            link.send(['REQ', f'sub{i}', {'kinds': [34601]}])
+        await until(lambda: len([m for m in link.got if m[0] == 'EOSE']) == 20)
+        link.send(['REQ', 'sub5', {'kinds': [34601]}])  # one it has: replaced
+        await until(lambda: len([m for m in link.got if m[0] == 'EOSE']) == 21)
+        link.send(['REQ', 'sub20', {'kinds': [34601]}])
+        await until(lambda: link.got[-1][0] == 'CLOSED')
+        assert link.got[-1] == ['CLOSED', 'sub20', 'error: too many subscriptions']
+        link.send(['CLOSE', 'sub0'])
+        link.send(['REQ', 'sub20', {'kinds': [34601]}])
+        await until(lambda: link.got[-1] == ['EOSE', 'sub20'])
+
+    async def test_a_second_req_with_an_id_it_has_takes_the_new_filters(self, net):
+        link = await up(net)
+        b = link.b
+        link.send(['REQ', 'f', {'#d': ['s1']}])
+        link.send(['REQ', 'f', {'#d': ['s2']}])
+        await until(lambda: len(link.got) == 2)
+        b.record(own(b, 's1', 1))
+        b.record(own(b, 's2', 1))
+        await until(lambda: len(link.events()) == 1)
+        await tick()
+        assert [m[2]['tags'][0][1] for m in link.events()] == ['s2']
+
+    async def test_two_links_are_two_each_with_its_own_subscriptions_and_one_closing_leaves_the_other(self, net):
+        b = net.party()
+        a1, a2 = net.party(), net.party()
+        l1 = Link(a1, b, await a1.dial(b.key.pubkey))
+        l2 = Link(a2, b, await a2.dial(b.key.pubkey))
+        await until(lambda: [x['state'] for x in b.incoming()] == ['open', 'open'])
+        l1.send(['REQ', 'x', {}])
+        l2.send(['REQ', 'y', {'#d': ['nope']}])
+        await until(lambda: l1.got and l2.got)
+        b.record(own(b, 's1', 1))
+        await until(lambda: len(l1.events()) == 1)
+        await tick()
+        assert l2.events() == []
+        l1.ch.close()
+        await until(lambda: [x['peer'] for x in b.incoming()] == [a2.key.pubkey])
+        b.record(own(b, 's1', 2))
+        await tick()
+        assert len(l1.events()) == 1
+
+    async def test_a_link_that_closes_goes_from_the_list_and_a_later_event_has_nowhere_to_go(self, net):
+        changes = []
+        link = await up(net, onChange=lambda: changes.append(1))
+        link.send(['REQ', 'x', {}])
+        await tick()
+        link.ch.close()
+        await until(lambda: link.b.incoming() == [])
+        assert changes  # the page that lists the links is told
+        link.b.record(own(link.b, 's1', 1))  # nothing to push to, nothing breaks
+
+    async def test_the_page_is_told_when_a_link_opens_and_when_it_goes(self, net):
+        changes = []
+        a = net.party()
+        b = net.party(onChange=lambda: changes.append([x['state'] for x in b.incoming()]))
+        ch = await a.dial(b.key.pubkey)
+        await until(lambda: changes and changes[-1] == ['open'])
+        ch.close()
+        await until(lambda: changes[-1] == [])
+
+    async def test_stop_closes_every_link(self, net):
+        b = net.party()
+        a1, a2 = net.party(), net.party()
+        c1, c2 = await a1.dial(b.key.pubkey), await a2.dial(b.key.pubkey)
+        await until(lambda: len(b.incoming()) == 2)
+        b.stop()
+        assert b.incoming() == []
+        await until(lambda: c1.readyState == 'closed' and c2.readyState == 'closed')
+
+    async def test_a_channel_with_another_label_is_closed_not_taken(self, net, rtc):
+        b = net.party(openMs=300)
+        a = net.newKey()
+        pc = rtc.RTCPeerConnection({})
+        channel = pc.createDataChannel('something-else')
+        offer = net.message(a, b.key.pubkey, {'v': 1, 'type': 'offer', 'sid': 'zz', 'sdp': f'v=0 offer {pc.id}'})
+        task = asyncio.ensure_future(b.onSignal(offer))
+        await until(lambda: net.sent)
+        answer = json.loads(net.c.nip04Decrypt(a.secret, b.key.pubkey, net.sent[0]['content']))
+        await pc.setRemoteDescription(SimpleNamespace(type='answer', sdp=answer['sdp']))
+        await until(lambda: channel.readyState == 'closed')
+        await task
+        assert b.incoming() == []
+
+
+# --- the ice servers --------------------------------------------------------------------------------------------------
+
+class TestIceServers:
+    def party(self, clock, ice):
+        return Direct(key=Key('s', fakePubkey('s')), central=lambda: ice, RTCPeerConnection=fakeRTC().RTCPeerConnection, now=clock, **FAKE_CRYPTO)
+
+    async def test_fetched_once_passed_as_they_are_and_again_when_the_last_answer_is_past_half_its_ttl(self, clock):
+        ice = Ice()
+        d = self.party(clock, ice)
+        assert await d.iceServers() == ICE['ice_servers']
+        await d.iceServers()
+        assert ice.calls == 1
+        clock.t += 1799
+        await d.iceServers()
+        assert ice.calls == 1
+        clock.t += 2
+        await d.iceServers()
+        assert ice.calls == 2
+
+    async def test_a_call_that_fails_none_while_the_last_answer_has_run_out_the_last_answer_while_it_still_holds(self, clock):
+        failing = [True]
+        ice = Ice(lambda: refuse() if failing[0] else ICE)
+        d = self.party(clock, ice)
+        assert await d.iceServers() is None
+        failing[0] = False
+        await d.iceServers()
+        failing[0] = True
+        clock.t += 2000  # past half its ttl, within it
+        assert await d.iceServers() == ICE['ice_servers']
+        clock.t += 2000  # past it
+        assert await d.iceServers() is None
+
+    @pytest.mark.parametrize('reply', [None, {}, {'ttl': 3600}, {'ice_servers': [{'urls': 'x'}]}, {'ice_servers': 'x', 'ttl': 3600},
+                                       {'ice_servers': [], 'ttl': 0}, {'ice_servers': [{'urls': 'x'}], 'ttl': -5}, {'ice_servers': [{'urls': 'x'}], 'ttl': 'soon'}])
+    async def test_an_answer_without_servers_or_a_ttl_is_none(self, clock, reply):
+        assert await self.party(clock, Ice(lambda: reply)).iceServers() is None
+
+
+# --- 1. the setup messages ---------------------------------------------------------------------------------------------
+
+class TestSetup:
+    async def test_an_offer_and_an_answer_kind_25050_p_tagged_to_the_other_side_nip04_encrypted_paired_by_a_session_id_and_the_link_comes_up(self, realnet, rtc):
+        net = realnet
+        a, b = net.party(), net.party()
+        ch = await a.dial(b.key.pubkey)
+        assert ch.readyState == 'open'
+        offer, answer = net.sent
+        assert [offer['kind'], offer['pubkey'], offer['tags']] == [KIND_SIGNAL, a.key.pubkey, [['p', b.key.pubkey]]]
+        assert [answer['kind'], answer['pubkey'], answer['tags']] == [KIND_SIGNAL, b.key.pubkey, [['p', a.key.pubkey]]]
+        assert offer['created_at'] == answer['created_at'] == T0
+        assert '?iv=' in offer['content'] and 'v=0' not in offer['content']  # NIP-04's, and no sdp in the clear
+        o = json.loads(direct.nip04Decrypt(b.key.secret, a.key.pubkey, offer['content']))
+        r = json.loads(direct.nip04Decrypt(a.key.secret, b.key.pubkey, answer['content']))
+        assert list(o) == ['v', 'type', 'sid', 'sdp'] and list(r) == ['v', 'type', 'sid', 'sdp']
+        assert [o['v'], o['type'], r['v'], r['type'], o['sid'] == r['sid'], type(o['sid'])] == [1, 'offer', 1, 'answer', True, str]
+        assert 0 < len(o['sid']) <= 64
+        assert o['sdp'] == 'v=0 offer pc1' and r['sdp'] == 'v=0 answer pc2'
+        assert rtc.made[0].config == {'iceServers': ICE['ice_servers']}
+        assert rtc.made[0].channel.label == CHANNEL == 'nostr'
+        await until(lambda: [(x['peer'], x['state']) for x in b.incoming()] == [(a.key.pubkey, 'open')])
+
+    async def test_the_events_are_signed_and_the_content_opens_only_for_the_two(self, realnet):
+        net = realnet
+        a, b = net.party(), net.party()
+        await a.dial(b.key.pubkey)
+        offer = net.sent[0]
+        assert direct.verifyEvent(offer)
+        stranger = net.newKey()
+        with pytest.raises(Exception):
+            direct.nip04Decrypt(stranger.secret, a.key.pubkey, offer['content'])
+        with pytest.raises(Exception):
+            direct.nip04Decrypt(b.key.secret, stranger.pubkey, offer['content'])
+
+    async def test_the_whole_sdp_goes_in_one_event_once_gathering_is_complete_no_trickle_a_gathering_that_hangs_is_cut_off(self, realnet, rtc):
+        net = realnet
+        rtc.hold = True  # it never completes
+        a, b = net.party(), net.party()
+        t0 = time.monotonic()
+        try:
+            await a.dial(b.key.pubkey)
+        except Exception:
+            pass
+        assert time.monotonic() - t0 >= 0.045  # gatherMs 50: waited, then sent
+        assert net.sent[0]['pubkey'] == a.key.pubkey  # one offer, whatever the answerer then does
+        assert json.loads(direct.nip04Decrypt(b.key.secret, a.key.pubkey, net.sent[0]['content']))['sdp'].startswith('v=0 offer')
+
+    async def test_with_gathering_done_at_once_there_is_no_wait(self, realnet):
+        a, b = realnet.party(gatherMs=60_000), realnet.party()
+        await asyncio.wait_for(a.dial(b.key.pubkey), 3)  # gatherMs is a limit, not a delay
+
+    async def test_no_ice_servers_no_offer_is_sent(self, realnet):
+        net = realnet
+        a, b = net.party(ice=Ice(refuse)), net.party()
+        with pytest.raises(RuntimeError, match='(?i)ice'):
+            await a.dial(b.key.pubkey)
+        assert net.sent == [] and net.rtc.made == []
+
+    async def test_an_answer_that_never_comes_the_dial_fails_and_its_connection_is_closed(self, realnet, rtc):
+        net = realnet
+        a, b = net.party(answerMs=300), net.party()
+        net.on = False
+        with pytest.raises(RuntimeError, match='(?i)answer'):
+            await a.dial(b.key.pubkey)
+        assert rtc.made[0].closed
+
+    async def test_a_dial_is_to_a_pubkey_only(self, realnet):
+        a = realnet.party()
+        for bad in ('', 'x', 'F' * 64, 'f' * 63, 'f' * 65, None, 5):
+            with pytest.raises(ValueError):
+                await a.dial(bad)
+        assert realnet.sent == []
+
+    async def test_no_relay_took_the_setup_message(self, realnet, rtc):
+        net = realnet
+        a, b = net.party(publish=False), net.party()
+        with pytest.raises(RuntimeError, match='(?i)relay'):
+            await a.dial(b.key.pubkey)
+        assert rtc.made[0].closed
+        sent = []
+
+        async def nobody(ev):
+            sent.append(ev)
+            return 0
+        a.use(publish=nobody)
+        with pytest.raises(RuntimeError, match='(?i)relay'):
+            await a.dial(b.key.pubkey)
+        assert len(sent) == 1
+        a.use(publish=None)  # use(publish=None) leaves it as it was
+        with pytest.raises(RuntimeError, match='(?i)relay'):
+            await a.dial(b.key.pubkey)
+        assert len(sent) == 2
+
+    async def test_a_system_without_webrtc_takes_no_links(self, realnet, clock):
+        net = realnet
+        sent = []
+
+        async def send(ev):
+            sent.append(ev)
+            return 1
+        d = Direct(key=net.newKey(), central=lambda: Ice(), RTCPeerConnection=None, now=clock, publish=send)
+        assert d.supported is False
+        with pytest.raises(RuntimeError):
+            await d.dial('f' * 64)
+        offer = net.offer(net.newKey(), d.key.pubkey)
+        made = len(net.rtc.made)
+        await d.onSignal(offer)
+        assert sent == [] and d.incoming() == [] and len(net.rtc.made) == made
+
+    async def test_a_bad_answer_is_ignored_another_senders_with_the_right_session_a_wrong_session_not_for_us_not_signed_stale(self, realnet, rtc, clock):
+        net = realnet
+        a, b = net.party(answerMs=1500), net.party()  # the bad answers all reach it before it times out
+        net.on = False
+        dialing = asyncio.ensure_future(a.dial(b.key.pubkey))
+        await until(lambda: len(net.sent) == 1)
+        o = json.loads(direct.nip04Decrypt(b.key.secret, a.key.pubkey, net.sent[0]['content']))
+        rtc.RTCPeerConnection({})  # pc2: what an answer's sdp names
+        other = net.newKey()
+
+        def answer(sender, sid, at=None, to=None, **kw):
+            return net.message(sender, a.key.pubkey, {'v': 1, 'type': 'answer', 'sid': sid, 'sdp': 'v=0 answer pc2'}, at=at, tags=[['p', to or a.key.pubkey]], **kw)
+        good = answer(b.key, o['sid'])
+        await a.onSignal(answer(other, o['sid']))  # a stranger knowing the session id
+        await a.onSignal(answer(b.key, 'other-sid'))
+        await a.onSignal(answer(b.key, o['sid'], at=clock() - 1000))  # stale
+        await a.onSignal({**good, 'sig': '0' * 128})  # not signed
+        await a.onSignal(answer(b.key, o['sid'], to=other.pubkey))  # addressed to another
+        await a.onSignal({**good, 'content': 'garbage'})  # the id no longer holds
+        await a.onSignal(net.message(b.key, a.key.pubkey, None, content='garbage'))  # signed, not an encryption
+        assert rtc.made[0].remote is None  # none was applied
+        assert len(rtc.made) == 2
+        await a.onSignal(good)  # the right one still is
+        assert (await dialing).readyState == 'open'
+        assert rtc.made[0].remote.sdp == 'v=0 answer pc2'
+
+    # what onSignal drops: the message is not for us, not fresh, not whole, not signed, or past a limit. Each case is one
+    # change to an offer that would be answered; the first test below is that offer, answered.
+    async def test_a_good_offer_is_answered_and_this_is_the_one_the_next_tests_spoil(self, realnet):
+        net = realnet
+        b, k = net.party(openMs=50), net.newKey()
+        offer = net.offer(k, b.key.pubkey, sid='the-sid')
+        await b.onSignal(offer)
+        [answer] = net.sent
+        assert [answer['kind'], answer['pubkey'], answer['tags']] == [KIND_SIGNAL, b.key.pubkey, [['p', k.pubkey]]]
+        m = json.loads(direct.nip04Decrypt(k.secret, b.key.pubkey, answer['content']))
+        assert (m['v'], m['type'], m['sid']) == (1, 'answer', 'the-sid') and m['sdp'].startswith('v=0 answer')
+
+    SPOILED = {
+        'stale': lambda net, b, k: net.offer(k, b.key.pubkey, at=net.clock() - 121),
+        'from the future': lambda net, b, k: net.offer(k, b.key.pubkey, at=net.clock() + 121),
+        'our own': lambda net, b, k: net.offer(b.key, b.key.pubkey),
+        'not for us (another p tag)': lambda net, b, k: net.offer(k, b.key.pubkey, tags=[['p', net.newKey().pubkey]]),
+        'no p tag': lambda net, b, k: net.offer(k, b.key.pubkey, tags=[['e', b.key.pubkey]]),
+        'no tags': lambda net, b, k: net.offer(k, b.key.pubkey, tags=[]),
+        'the p tag has no value': lambda net, b, k: net.offer(k, b.key.pubkey, tags=[['p']]),
+        'another kind': lambda net, b, k: net.offer(k, b.key.pubkey, kind=4),
+        'a bad signature': lambda net, b, k: {**net.offer(k, b.key.pubkey), 'sig': '0' * 128},
+        'a signature that is not hex': lambda net, b, k: {**net.offer(k, b.key.pubkey), 'sig': 'x' * 128},
+        'content changed after signing': lambda net, b, k: {**net.offer(k, b.key.pubkey), 'content': net.c.nip04Encrypt(k.secret, b.key.pubkey, '{}')},
+        'an id that is not the hash': lambda net, b, k: {**net.offer(k, b.key.pubkey), 'id': 'f' * 64},
+        'signed by another key': lambda net, b, k: {**net.offer(k, b.key.pubkey), 'pubkey': net.newKey().pubkey},
+        'sdp over 50,000': lambda net, b, k: net.offer(k, b.key.pubkey, sdp='v=0 offer pc1 ' + 'x' * (50_001 - 14)),
+        'an empty sdp': lambda net, b, k: net.offer(k, b.key.pubkey, sdp=''),
+        'a sdp that is not a string': lambda net, b, k: net.offer(k, b.key.pubkey, sdp=5),
+        'not json': lambda net, b, k: net.message(k, b.key.pubkey, None, content=net.c.nip04Encrypt(k.secret, b.key.pubkey, 'not json')),
+        'json that is not an object': lambda net, b, k: net.message(k, b.key.pubkey, ['offer']),
+        'json null': lambda net, b, k: net.message(k, b.key.pubkey, None),
+        'a version that is not 1': lambda net, b, k: net.message(k, b.key.pubkey, {'v': 2, 'type': 'offer', 'sid': 'z', 'sdp': 'v=0 offer pc1'}),
+        'a version true': lambda net, b, k: net.message(k, b.key.pubkey, {'v': True, 'type': 'offer', 'sid': 'z', 'sdp': 'v=0 offer pc1'}),
+        'no version': lambda net, b, k: net.message(k, b.key.pubkey, {'type': 'offer', 'sid': 'z', 'sdp': 'v=0 offer pc1'}),
+        'a type that is neither': lambda net, b, k: net.message(k, b.key.pubkey, {'v': 1, 'type': 'hello', 'sid': 'z', 'sdp': 'v=0 offer pc1'}),
+        'an empty session id': lambda net, b, k: net.offer(k, b.key.pubkey, sid=''),
+        'a session id of 65 characters': lambda net, b, k: net.offer(k, b.key.pubkey, sid='s' * 65),
+        'a session id that is not a string': lambda net, b, k: net.offer(k, b.key.pubkey, sid=7),
+        'content that is not an encryption': lambda net, b, k: net.message(k, b.key.pubkey, None, content='garbage'),
+        'encrypted to someone else': lambda net, b, k: net.message(k, net.newKey().pubkey, {'v': 1, 'type': 'offer', 'sid': 'z', 'sdp': 'v=0 offer pc1'}, tags=[['p', b.key.pubkey]]),
+        'an answer nobody asked for': lambda net, b, k: net.message(k, b.key.pubkey, {'v': 1, 'type': 'answer', 'sid': 'z', 'sdp': 'v=0 answer pc1'}),
+        'a sdp the connection refuses': lambda net, b, k: net.offer(k, b.key.pubkey, sdp='junk'),
+    }
+
+    @pytest.mark.parametrize('what', list(SPOILED))
+    async def test_dropped(self, realnet, what):
+        net = realnet
+        net.rtc.RTCPeerConnection({})  # pc1, which the sdps above name
+        b, k = net.party(openMs=50), net.newKey()
+        await b.onSignal(self.SPOILED[what](net, b, k))
+        assert net.sent == []  # no answer
+        assert b.incoming() == []
+
+    async def test_the_bounds_of_what_is_taken_are_taken(self, realnet):
+        net = realnet
+        net.rtc.RTCPeerConnection({})
+        b = net.party(openMs=50)
+        for i, kw in enumerate((dict(at=net.clock() - 120), dict(at=net.clock() + 120), dict(sid='s' * 64),
+                                dict(sdp='v=0 offer pc1 ' + 'x' * (50_000 - 14)))):
+            before = len(net.sent)
+            await b.onSignal(net.offer(net.newKey(), b.key.pubkey, **kw))
+            assert len(net.sent) == before + 1, kw
+
+    async def test_the_same_event_twice_is_answered_once_and_a_forgery_of_it_does_not_stand_in_for_it(self, realnet):
+        net = realnet
+        net.rtc.RTCPeerConnection({})
+        b, k = net.party(openMs=50), net.newKey()
+        offer = net.offer(k, b.key.pubkey)
+        await b.onSignal({**offer, 'sig': '0' * 128})  # same id, not signed: dropped, and not remembered
+        assert net.sent == []
+        await b.onSignal(offer)
+        await b.onSignal(offer)
+        await b.onSignal(dict(offer))
+        assert len(net.sent) == 1
+
+    async def test_a_setup_message_that_is_not_an_event_is_ignored(self, realnet):
+        net = realnet
+        b = net.party(openMs=50)
+        for junk in (None, 'x', 5, [], {}, {'kind': KIND_SIGNAL}, {'kind': KIND_SIGNAL, 'tags': 'p', 'created_at': 'now'}):
+            await b.onSignal(junk)
+        assert net.sent == [] and b.incoming() == []
+
+    async def test_no_ice_servers_an_offer_is_not_answered(self, realnet):
+        net = realnet
+        net.rtc.RTCPeerConnection({})
+        b = net.party(ice=Ice(refuse), openMs=50)
+        offer = net.offer(net.newKey(), b.key.pubkey)
+        made = len(net.rtc.made)
+        await b.onSignal(offer)
+        assert net.sent == [] and len(net.rtc.made) == made  # no connection was made for it
+
+    async def test_an_offer_is_bounded_per_sender_the_7th_in_600_seconds_gets_no_answer_and_the_window_slides(self, realnet, clock):
+        net = realnet
+        a, b, c = net.party(answerMs=300), net.party(), net.party()
+        for _ in range(6):
+            await a.dial(b.key.pubkey)
+            await tick()
+        answered = lambda: len([e for e in net.sent if e['pubkey'] == b.key.pubkey])
+        assert answered() == 6
+        with pytest.raises(RuntimeError, match='(?i)answer'):
+            await a.dial(b.key.pubkey)  # the 7th
+        assert answered() == 6
+        await c.dial(b.key.pubkey)  # another sender has its own count
+        assert answered() == 7
+        clock.t += 599
+        with pytest.raises(RuntimeError, match='(?i)answer'):
+            await a.dial(b.key.pubkey)
+        clock.t += 1  # the first six are 600 s old now
+        await a.dial(b.key.pubkey)
+        assert answered() == 8
+
+    async def test_16_senders_make_links_the_17th_gets_no_answer_and_one_of_the_16_dialling_again_is_not_a_17th(self, realnet):
+        net = realnet
+        b = net.party()
+        dialers = [net.party(answerMs=300) for _ in range(17)]
+        channels = []
+        for d in dialers[:16]:
+            channels.append(await d.dial(b.key.pubkey))
+            await tick()
+        await until(lambda: len(b.incoming()) == 16)
+        before = len(net.sent)
+        with pytest.raises(RuntimeError, match='(?i)answer'):
+            await dialers[16].dial(b.key.pubkey)
+        assert len(net.sent) == before + 1  # its offer, no answer
+        assert len(b.incoming()) == 16 and dialers[16].key.pubkey not in [x['peer'] for x in b.incoming()]
+        await dialers[3].dial(b.key.pubkey)  # one of the 16 again: its own place
+        await tick()
+        assert len(b.incoming()) == 16
+        channels[5].close()  # a place frees when a link goes: the 17th is answered then
+        await until(lambda: len(b.incoming()) == 15)
+        await dialers[16].dial(b.key.pubkey)
+        await until(lambda: dialers[16].key.pubkey in [x['peer'] for x in b.incoming()])
+
+    async def test_the_same_sender_dialling_again_replaces_its_earlier_incoming_link(self, realnet):
+        net = realnet
+        a, b = net.party(), net.party()
+        first = await a.dial(b.key.pubkey)
+        await until(lambda: len(b.incoming()) == 1)
+        second = await a.dial(b.key.pubkey)
+        await until(lambda: first.readyState == 'closed')  # the earlier one is closed
+        await tick()
+        assert second.readyState == 'open' and [x['peer'] for x in b.incoming()] == [a.key.pubkey]
+
+    async def test_the_incoming_cap_and_the_per_sender_count_are_numbers_to_set(self, realnet):
+        net = realnet
+        b = net.party(maxIn=1, offersPer=2)
+        a, c = net.party(answerMs=300), net.party(answerMs=300)
+        await a.dial(b.key.pubkey)
+        with pytest.raises(RuntimeError, match='(?i)answer'):
+            await c.dial(b.key.pubkey)  # the cap is one
+        await a.dial(b.key.pubkey)  # the same sender: its own place
+        with pytest.raises(RuntimeError, match='(?i)answer'):
+            await a.dial(b.key.pubkey)  # a third offer, and two are what a sender may make in a window
+
+
+# --- the seam ---------------------------------------------------------------------------------------------------------
+
+async def test_filters_asks_for_kind_25050_addressed_to_us_since_now(clock, rtc):
+    k = Key('s', fakePubkey('s'))
+    d = Direct(key=k, central=lambda: Ice(), RTCPeerConnection=rtc.RTCPeerConnection, now=clock, **FAKE_CRYPTO)
+    clock.t += 500
+    assert d.filters() == [{'kinds': [25050], '#p': [k.pubkey], 'since': T0}]
+
+
+async def test_the_numbers_are_the_apps(clock, rtc):
+    d = Direct(key=Key('s', fakePubkey('s')), central=lambda: Ice(), RTCPeerConnection=rtc.RTCPeerConnection, now=clock)
+    assert (d.gatherMs, d.answerMs, d.openMs, d.maxIn, d.offersPer, d.offerWindowS, d.skewS, d.keepMax, d.keepPerStream, d.subsPerLink) == (
+        5000, 20_000, 15_000, 16, 6, 600, 120, 1000, 50, 20)
+    assert CHANNEL == 'nostr' and direct.SERVED == [34600, 34601]
+
+
+def test_importing_direct_needs_neither_nostr_sdk_nor_aiortc():
+    import subprocess
+    import sys
+    here = Path(direct.__file__).resolve().parent.parent  # neuron-lite
+    code = (f"import sys; sys.path.insert(0, {str(here)!r}); sys.modules['nostr_sdk'] = None; sys.modules['aiortc'] = None; "
+            "import satorineuron.direct as d; d.Direct(key=d.Key('a', 'b'), central=lambda: None)")
+    r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=120, env={**__import__('os').environ})
+    assert r.returncode == 0, r.stderr
