@@ -132,10 +132,44 @@ def accuracy_words(record, predicting, numeric):
     return {'state': state, 'headline': headline, 'detail': f'{detail} ({n} predictions)', 'track_record': record}
 
 
+# ── What made the next prediction, in words ─────────────────────────
+
+# What each adapter forecasts from, for 'Made with {this}: it beat repeating the last value on your past'. The engine
+# names an adapter as forecasting a stream (StreamModel.forecastsWith) only once it has beaten the last value on the
+# stream's own past. A name not here is shown as it is.
+MADE_WITH = {
+    'ETSAdapter': 'smoothing of your own past values',
+    'XgbAdapter': 'a model trained on your own past values',
+    'XgbTreesAdapter': 'a model trained on your own past values',
+    'NeighboursAdapter': "the values of your other streams as well as this one's",
+    'TimesFmAdapter': 'a model trained beforehand on many other streams',
+}
+
+
+def made_with_words(adapter, values):
+    """What forecasts the stream, said plainly: `adapter` is own._forecasts_with's answer (own.LAST_VALUE, an adapter's
+    name, or None when it is not known), `values` how many values the stream holds. None when it is not known.
+    A stream on the last value that holds fewer values than the engine's check starts from says it is waiting for them."""
+    if adapter is None:
+        return None
+    if adapter == own.LAST_VALUE:
+        from satoriengine.veda.adapters import interface          # the engine's count, read when it is asked for
+        needed = interface.SHORT_MIN_VALUES
+        why = (f'waiting for {needed} values ({values} so far)' if values < needed
+               else 'no model has beaten it on your past yet')
+        return {'adapter': adapter, 'text': f'Next prediction is repeating the last value: {why}'}
+    return {'adapter': adapter,
+            'text': f'Made with {MADE_WITH.get(adapter, adapter)}: it beat repeating the last value on your past'}
+
+
 # ── The streams ─────────────────────────────────────────────────────
 
-def _entry(db, stream):
+def _entry(startup, stream):
+    db = startup.networkDB
     name, provider, predicted = stream['stream'], stream['provider'], stream['predicting']
+    made_with = None
+    if predicted:
+        made_with = made_with_words(own._forecasts_with(startup, name, provider), db.observed_extent(name, provider)[0])
     newest = db.observed_page(name, provider, None, 1)
     raw = stored_value(newest[0][3]) if newest else None
     latest = {'text': readable(raw), 'at': newest[0][0]} if newest and raw is not None else None
@@ -143,6 +177,7 @@ def _entry(db, stream):
     open_one = pairs[0] if pairs and pairs[0]['actual'] is None else None
     return {'stream': name, 'provider': provider, 'predicted': predicted, 'latest': latest,
             'next': {'text': readable(open_one['value']), 'made_at': open_one['made_at']} if open_one else None,
+            'made_with': made_with,
             'accuracy': accuracy_words(record, predicted, raw is None or own.is_number(raw))}
 
 
@@ -150,7 +185,7 @@ def private_streams(startup):
     """Each private stream of the person's, by name: not a stream's own predictions, nor a public stream, nor the Satori
     Network's."""
     mine = [s for s in own.stream_entries(startup) if s['private'] and s['kind'] != 'prediction']
-    return [_entry(startup.networkDB, s) for s in sorted(mine, key=lambda s: s['stream'].lower())]
+    return [_entry(startup, s) for s in sorted(mine, key=lambda s: s['stream'].lower())]
 
 
 @my_life.route('/my-life')

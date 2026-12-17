@@ -255,12 +255,15 @@ def is_number(x):
         return False
 
 
+LAST_VALUE = 'last value'         # what _forecasts_with says of a stream whose forecast is the last value
+
+
 def _forecasts_with(startup, stream, provider):
-    """The adapter whose model forecasts this stream, 'last value' when its model did not beat the last value (the
+    """The adapter whose model forecasts this stream, LAST_VALUE when its model did not beat the last value (the
     forecast is the last value), None when that is not known: no engine yet, or none of this stream."""
     models = getattr(getattr(startup, 'aiengine', None), 'streamModels', None) or {}
     method = getattr(models.get(relay_ids.relay_uuid(stream, provider)), 'forecastsWith', None)
-    return None if method is None else (method() or 'last value')
+    return None if method is None else (method() or LAST_VALUE)
 
 
 def _track_record(scored):

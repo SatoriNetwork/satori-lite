@@ -54,6 +54,7 @@
   color: var(--text-secondary);
   margin-top: 0.15rem;
 }
+.ml-note { margin-top: 0.5rem; }
 .ml-none { color: var(--text-muted); font-weight: 500; }
 .ml-closer { color: #16a34a; }
 .ml-further { color: #dc3545; }
@@ -144,11 +145,12 @@ function timeText(at) {
 
 // A stream's card: its latest value, its next prediction, how its past predictions did.
 function renderStream(s) {
-  // One column: its label (shown where the columns are stacked), the words, and a line under them.
-  const column = (label, main, sub, quiet, subClass) => `<div class="col-md-4">
+  // One column: its label (shown where the columns are stacked), the words, a line under them, and a note under that.
+  const column = (label, main, sub, quiet, subClass, note) => `<div class="col-md-4">
     <div class="ml-label d-md-none">${esc(label)}</div>
     <div class="ml-main ${quiet ? 'ml-none' : ''}">${esc(main)}</div>
     ${sub ? `<div class="ml-sub ${subClass || ''}">${esc(sub)}</div>` : ''}
+    ${note ? `<div class="ml-sub ml-note">${esc(note)}</div>` : ''}
   </div>`;
   const latest = s.latest
     ? column('Latest', s.latest.text, timeText(s.latest.at))
@@ -161,7 +163,7 @@ function renderStream(s) {
   const a = s.accuracy;
   const scored = ['closer', 'as_close', 'further', 'unchanging'].includes(a.state);
   const tone = a.state === 'closer' ? 'ml-closer' : a.state === 'further' ? 'ml-further' : '';
-  const accuracy = column('Past accuracy', a.headline, a.detail, !scored, tone);
+  const accuracy = column('Past accuracy', a.headline, a.detail, !scored, tone, s.made_with && s.made_with.text);
   return `<div class="card mb-3">
     <div class="card-header"><span class="ml-name">${esc(s.stream)}</span></div>
     <div class="card-body"><div class="row g-3">${latest}${next}${accuracy}</div></div>
