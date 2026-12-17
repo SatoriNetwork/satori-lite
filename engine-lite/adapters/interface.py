@@ -30,6 +30,17 @@ CHECK_MIN_WINS = 4
 # values took 14 s).
 CHECK_FORECASTS = 40
 CHECK_HISTORY = 5000
+# Under CHECK_MIN_ROWS answered values the check is made on a short stream's
+# own past: from SHORT_MIN_VALUES values (with a horizon, as many answered
+# ones as that many values give with none), over the newest CHECK_FORECASTS
+# forecasts, each from at least SHORT_MIN_PREFIX values (ETS fits from 5), and
+# the forecast must be lower than the last value's in SHORT_MIN_WIN_SHARE of
+# them as well as CHECK_MAX_ERROR in all. Measured on real daily series
+# (testground/short_series_measure.py): at 30 values no class does worse than
+# the last value, and a random walk passes in 2 of 100 windows.
+SHORT_MIN_VALUES = 30
+SHORT_MIN_PREFIX = 5
+SHORT_MIN_WIN_SHARE = 0.60
 
 
 def beatsLastValue(model: "ModelAdapter", data: pd.DataFrame, horizonSeconds: Optional[int]) -> bool:
@@ -37,7 +48,10 @@ def beatsLastValue(model: "ModelAdapter", data: pd.DataFrame, horizonSeconds: Op
     The check for a model that does not check itself (ModelAdapter.checksItself).
     It makes CHECK_FORECASTS forecasts on the stream's past, each from only the
     values up to its own (the last CHECK_HISTORY of them), spread over the
-    newest half of the answered values.
+    newest half of the answered values. Under CHECK_MIN_ROWS answered values
+    they are the newest ones, each from at least SHORT_MIN_PREFIX values, and
+    each is a part of its own (the check of a short stream); under
+    SHORT_MIN_VALUES - 1 answered values the answer is False.
     The answer is what a forecast is judged against: the next value or, with a
     horizon, the first value at or after the top of the clock hour plus the
     horizon. A forecast that is not a number fails it.
@@ -50,16 +64,24 @@ def beatsLastValue(model: "ModelAdapter", data: pd.DataFrame, horizonSeconds: Op
         answer = np.asarray(times.searchsorted(
             times.dt.floor('H') + pd.Timedelta(seconds=horizonSeconds)))
     answered = np.flatnonzero(answer < len(data))
-    if len(answered) < CHECK_MIN_ROWS:
+    if len(answered) >= CHECK_MIN_ROWS:
+        picked = answered[np.linspace(
+            len(answered) // 2, len(answered) - 1, CHECK_FORECASTS).astype(int)]
+        periods = np.array_split(picked, CHECK_PERIODS)
+        winsNeeded = CHECK_MIN_WINS
+    elif len(answered) >= SHORT_MIN_VALUES - 1:
+        picked = answered[answered + 1 >= SHORT_MIN_PREFIX][-CHECK_FORECASTS:]
+        periods = np.array_split(picked, len(picked))
+        # whole numbers: 60 percent of 25 is 15 (0.6 * 25 may not be)
+        winsNeeded = -(-len(picked) * round(SHORT_MIN_WIN_SHARE * 100) // 100)
+    else:
         return False
-    picked = answered[np.linspace(
-        len(answered) // 2, len(answered) - 1, CHECK_FORECASTS).astype(int)]
     # Every forecast is asked for first: a model that can make them in one
     # call does (ModelAdapter.predictMany).
     forecasts = iter(model.predictMany(
         [data.iloc[max(0, row + 1 - CHECK_HISTORY):row + 1] for row in picked], horizonSeconds))
     error, lastValueError, wins = 0.0, 0.0, 0
-    for period in np.array_split(picked, CHECK_PERIODS):
+    for period in periods:
         periodError, periodLast = 0.0, 0.0
         for row in period:
             periodError += abs(values[answer[row]] - next(forecasts))
@@ -67,7 +89,7 @@ def beatsLastValue(model: "ModelAdapter", data: pd.DataFrame, horizonSeconds: Op
         error += periodError
         lastValueError += periodLast
         wins += periodError < periodLast
-    return bool(error <= CHECK_MAX_ERROR * lastValueError and wins >= CHECK_MIN_WINS)
+    return bool(error <= CHECK_MAX_ERROR * lastValueError and wins >= winsNeeded)
 
 
 class TrainingResult:

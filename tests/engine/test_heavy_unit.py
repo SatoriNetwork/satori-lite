@@ -465,6 +465,11 @@ def _walk(seed, n=1000):
     return 100 + np.cumsum(np.random.default_rng(seed).normal(0, 1, n))
 
 
+def _level(seed, n=1000):
+    """Noise around a level: a forecast of the level beats the last value."""
+    return 100 + np.random.default_rng(seed).normal(0, 1, n)
+
+
 def _temperature(seed, n=1000):
     """A daily cycle, and a swing about it that returns to normal over a day or so. Below 0 too."""
     rng = np.random.default_rng(seed)
@@ -480,6 +485,11 @@ BOTH = ('xgboost', 'same time')
 def _hourly(values):
     return _observed(
         pd.date_range('2026-01-01 00:00:01', periods=len(values), freq='h', tz='UTC'), values)
+
+
+def _daily(values):
+    return _observed(
+        pd.date_range('2026-01-01 00:00:01', periods=len(values), freq='D', tz='UTC'), values)
 
 
 class TestXgbVerdict:
@@ -809,13 +819,14 @@ class TestCheckAgainstTheLastValue:
                 return super().predict(data, horizonSeconds)
         assert beatsLastValue(TwoPeriods(answers), data, DAY) is False
 
-    def test_too_few_answered_values_and_no_forecast_is_asked(self):
-        data = _hourly(_walk(6, 423))           # 399 have an answer a day on
+    def test_from_400_answered_values_the_forecasts_are_spread_over_the_newest_half(self):
+        data = _hourly(_walk(6, 423))           # 399 have an answer a day on: the check of a short stream
         model = _Told(self._answers(data, DAY))
-        assert beatsLastValue(model, data, DAY) is False and model.seen == []
+        assert beatsLastValue(model, data, DAY) is True and model.seen == list(range(360, 400))
         data = _hourly(_walk(6, 424))           # 400
         model = _Told(self._answers(data, DAY))
         assert beatsLastValue(model, data, DAY) is True and len(model.seen) == 40
+        assert model.seen[0] == 201 and model.seen[-1] == 400       # over the newest half: 201 to 400
 
     def test_a_forecast_is_made_from_at_most_the_last_5000_values(self):
         data = _hourly(_walk(9, 12000))
@@ -838,6 +849,134 @@ class TestCheckAgainstTheLastValue:
         adapter = ETSAdapter()
         adapter.fit(data=data)
         assert beatsLastValue(adapter, data, DAY) is False
+
+
+class _WinsOn(_Told):
+    """The answer at the times in `exact` (a win there) and the last value at every other (a tie, no win)."""
+
+    def __init__(self, answers, exact):
+        super().__init__(answers)
+        self.exact = exact
+
+    def predict(self, data, horizonSeconds=None, **kwargs):
+        self.seen.append(len(data))
+        now = data['date_time'].iloc[-1]
+        return pd.DataFrame({'pred': [self.answers[now] if now in self.exact else data['value'].iloc[-1]]})
+
+
+class TestCheckOnAShortStream:
+    """interface.beatsLastValue under 400 answered values (design /tmp/owner-satori/short-series-design.md, section 2):
+    from 30 values (SHORT_MIN_VALUES), each forecast from at least 5 values, the newest 40 of them at most, and a
+    forecast is used where its error is at most 0.90 of the last value's and lower on at least 60 percent of them."""
+
+    @staticmethod
+    def _answers(data):
+        return TestCheckAgainstTheLastValue._answers(data, None)
+
+    @pytest.mark.parametrize('values, passes', [(5, False), (28, False), (29, False), (30, True), (31, True)])
+    def test_under_30_values_the_last_value_stays_and_no_forecast_is_asked(self, values, passes):
+        data = _daily(_walk(4, values))
+        model = _Told(self._answers(data))      # exact: it would pass
+        assert beatsLastValue(model, data, None) is passes
+        assert bool(model.seen) is passes
+
+    @pytest.mark.parametrize('values, passes', [(52, False), (53, True)])
+    def test_with_a_horizon_the_floor_is_the_same_count_of_answered_values(self, values, passes):
+        data = _hourly(_walk(4, values))        # 24 of them have no answer a day on: 28 and 29 do
+        model = _Told(TestCheckAgainstTheLastValue._answers(data, DAY))
+        assert beatsLastValue(model, data, DAY) is passes
+
+    @pytest.mark.parametrize('values, forecasts', [(30, 25), (44, 39), (45, 40), (100, 40), (399, 40)])
+    def test_each_forecast_is_from_at_least_5_values_the_newest_40_at_most_and_from_the_past_alone(self, values, forecasts):
+        data = _daily(_walk(4, values))
+        model = _Told(self._answers(data))
+        assert beatsLastValue(model, data, None) is True
+        assert model.seen == list(range(values - forecasts, values))    # from 5 values up to the last but one's answer
+
+    @pytest.mark.parametrize('values, wins, passes', [
+        (30, 14, False), (30, 15, True), (30, 25, True), (45, 23, False), (45, 24, True), (100, 23, False), (100, 24, True)])
+    def test_it_must_win_on_60_percent_of_them_in_whole_numbers_and_a_tie_is_no_win(self, values, wins, passes):
+        data = _daily(_walk(5, values))
+        origins = data['date_time'].iloc[values - (25 if values == 30 else 40) - 1:values - 1]
+        exact = set(origins.sample(wins, random_state=1))
+        model = _WinsOn(self._answers(data), exact)
+        assert len(model.exact) == wins
+        # (the error is far under 0.90 of the last value's: only the share decides)
+        assert beatsLastValue(model, data, None) is passes
+
+    @pytest.mark.parametrize('off, passes', [(0.0, True), (0.85, True), (0.95, False), (1.0, False), (1.5, False)])
+    def test_the_error_must_be_at_most_90_percent_of_the_last_values(self, off, passes):
+        data = _daily(_walk(6, 45))             # it wins everywhere at off < 1: only the error decides
+        assert beatsLastValue(_Told(self._answers(data), off), data, None) is passes
+
+    def test_a_forecast_that_is_not_a_number_fails_it(self):
+        data = _daily(_walk(7, 60))
+        answers = self._answers(data)
+
+        class OnceNan(_Told):
+            def predict(self, data, horizonSeconds=None, **kwargs):
+                out = super().predict(data, horizonSeconds)
+                return out if len(self.seen) != 7 else pd.DataFrame({'pred': [float('nan')]})
+        assert beatsLastValue(OnceNan(answers), data, None) is False
+
+    @pytest.mark.parametrize('values', [30, 100])
+    def test_the_real_ets_beats_the_last_value_on_noise_around_a_level_and_not_on_a_random_walk(self, values):
+        for data, passes in ((_daily(_level(3, values)), True), (_daily(_walk(3, values)), False)):
+            adapter = ETSAdapter()
+            adapter.fit(data=data)
+            assert beatsLastValue(adapter, data, None) is passes
+
+
+class TestAShortStreamTriesEts:
+    """StreamModel on Automatic, under 400 values, as a neuron that restarts finds it (the stable model is a copy of
+    the default model, which has none under 400 values): the real ETS forecasts once it has beaten the last value
+    on the stream's own past, and the last value otherwise."""
+
+    @pytest.fixture(autouse=True)
+    def _ets_alone_in_a_temporary_folder(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(StreamModel, 'modelPath', lambda m: str(tmp_path / f'{m.adapter.__name__}.joblib'))
+        monkeypatch.setattr(engine_module, 'AUTO_EXTRAS', [ETSAdapter])
+
+    @staticmethod
+    def _stream(values, turn=True):
+        import threading
+        m = StreamModel.__new__(StreamModel)
+        m._modelLock = threading.RLock()
+        m.streamUuid = m.predictionStreamUuid = 'short-uuid'
+        m.horizonSeconds, m.cpu, m.failedAdapters = None, 4, []
+        m.preferredAdapters = m.defaultAdapters = [XgbAdapter, StarterAdapter]
+        data = _daily(values)
+        m.storage = SimpleNamespace(getStreamDataForEngine=lambda uuid: data)
+        m.initializeFromServer()
+        if turn:
+            m._single_training_iteration()
+        return m
+
+    @staticmethod
+    def _forecast(m):
+        return m._runForecast(m.stable)['pred'].iloc[0]
+
+    @pytest.mark.parametrize('values', [30, 45, 100])
+    def test_noise_around_a_level_is_forecast_by_ets_and_over_a_restart(self, values):
+        m = self._stream(_level(3, values))
+        assert isinstance(m.stable, XgbAdapter) and m.stable.model is None
+        assert type(m.extra) is ETSAdapter and m.forecastsWith() == 'ETSAdapter'
+        forecast = self._forecast(m)
+        assert forecast != m.data['value'].iloc[-1] and forecast == m.extra.predict(data=m.data)['pred'].iloc[0]
+        again = self._stream(_level(3, values), turn=False)         # the neuron restarts
+        assert again.forecastsWith() == 'ETSAdapter' and self._forecast(again) == forecast
+
+    @pytest.mark.parametrize('values', [29, 20, 10])
+    def test_under_30_values_the_forecast_is_the_last_value(self, values):
+        m = self._stream(_level(3, values))
+        assert m.extra is None and m.forecastsWith() is None
+        assert self._forecast(m) == m.data['value'].iloc[-1]
+
+    @pytest.mark.parametrize('values', [30, 100])
+    def test_a_random_walk_keeps_the_last_value(self, values):
+        m = self._stream(_walk(3, values))
+        assert m.extra is None and m.forecastsWith() is None
+        assert self._forecast(m) == m.data['value'].iloc[-1]
 
 
 class TestTheEngineChecksAChosenAdapter:
