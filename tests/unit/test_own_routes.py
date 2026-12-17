@@ -135,11 +135,13 @@ def test_the_token_is_shown_once_and_only_its_hash_is_kept(browser, agent, folde
 
 def test_a_token_is_made_only_in_the_unlocked_browser(agent, folder):
     from satorineuron import agent_token
-    r = agent.post('/api/agent-token')
-    assert r.status_code == 302 and '/login' in r.headers['Location']
-    assert not os.path.exists(os.path.join(folder, agent_token.FILE))
-    assert agent.get('/api/agent-token').status_code == 302
-    assert agent.delete('/api/agent-token').status_code == 302
+    import web.routes as routes
+    with mock.patch.object(routes, 'check_wallet_file_exists', return_value=True):     # a locked neuron, not a new one
+        r = agent.post('/api/agent-token')
+        assert r.status_code == 302 and '/login' in r.headers['Location']
+        assert not os.path.exists(os.path.join(folder, agent_token.FILE))
+        assert agent.get('/api/agent-token').status_code == 302
+        assert agent.delete('/api/agent-token').status_code == 302
 
 
 def test_the_panel_sees_no_token_before_one_is_made(browser):
@@ -556,16 +558,25 @@ def test_a_word_stream_has_its_forecasts_and_actuals_as_words_and_no_score(neuro
     assert body['track_record']['scored'] == 0
 
 
-def test_limit_keeps_the_newest_predictions_and_the_record_is_of_those(neuron, agent, token):
+def test_limit_keeps_the_newest_predictions_in_the_list_and_the_record_is_of_every_pair_stored(neuron, agent, token):
+    """How sure must not change with how many rows the agent asked to see."""
     db = neuron.networkDB
     values = list(range(0, 12))
     t = _series(db, 'lunch', values)
     for i in range(11):
-        _predict(db, 'lunch', t[i], values[i + 1] + (100 if i < 5 else 0))     # the first five are far off
-    body = _predictions(agent, token, stream='lunch', limit=6)[1]
-    assert [p['made_after'] for p in body['predictions']] == t[10:4:-1]
-    assert body['track_record']['mean_abs_error'] == 0.0
-    assert _predictions(agent, token, stream='lunch')[1]['track_record']['mean_abs_error'] > 0
+        _predict(db, 'lunch', t[i], values[i + 1] + (100 if i < 5 else 0))     # the first five are 100 off
+    everything = _predictions(agent, token, stream='lunch')[1]
+    assert len(everything['predictions']) == 11
+    # by hand: 11 pairs, five 100 off and six exact: 500 / 11; the last value is 1 off every time
+    assert everything['track_record']['scored'] == 11
+    assert everything['track_record']['mean_abs_error'] == pytest.approx(500 / 11)
+    assert everything['track_record']['last_value_mean_abs_error'] == pytest.approx(1.0)
+    assert everything['track_record']['skill'] == pytest.approx(1 - 500 / 11)
+    for limit in (6, 3):                      # the list is the newest `limit`; the five far-off ones are outside it
+        body = _predictions(agent, token, stream='lunch', limit=limit)[1]
+        assert [p['made_after'] for p in body['predictions']] == t[10:10 - limit:-1]
+        assert body['track_record'] == everything['track_record']
+        assert body['track_record']['skill'] is not None              # three rows shown must not mean skill null
 
 
 @pytest.mark.parametrize('limit', [0, -3, 'all', '2.5'])

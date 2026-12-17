@@ -3835,3 +3835,7 @@ def register_routes(app):
             return jsonify(result)
         except Exception as e:
             return jsonify({'error': str(e)}), 400
+
+    # An agent's access: its token's panel routes and the reads it makes (web/own.py).
+    from web.own import own
+    app.register_blueprint(own)
