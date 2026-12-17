@@ -181,3 +181,78 @@ def test_the_browsers_zone_is_what_intl_gives_or_nothing(page):
         (() => { const was = Intl.DateTimeFormat; Intl.DateTimeFormat = () => { throw new Error('none'); };
                  try { return browserZone(); } finally { Intl.DateTimeFormat = was; } })() ?? null]))''')
     assert got == [True, None]
+
+
+# ── The stored value ─────────────────────────────────────────────────
+# One reader of what a stored observation holds: the whole observation JSON ({"stream_name","timestamp","value","seq_num"}:
+# everything received, every private publication) or what a public publication saves, str(value).
+
+OBS = '{"stream_name": "s", "timestamp": 1797465600, "value": %s, "seq_num": 12}'
+POINT = {'_type': 'location', 'lat': 51.5, 'lon': -0.12, 'tst': 1797465600}
+READER = ['readStoredValue', 'storedValueText', 'tryParseFloat']
+
+
+@needs_node
+def test_a_number_reads_the_same_stored_bare_or_wrapped(page):
+    got = run(page, READER, f'''const wrapped = {json.dumps(OBS % '14.09')}, bare = '14.09';
+        console.log(JSON.stringify([tryParseFloat(wrapped), tryParseFloat(bare), storedValueText(wrapped), storedValueText(bare),
+            tryParseFloat({json.dumps(OBS % '"14.09"')}), tryParseFloat('4.4e-07'), tryParseFloat({json.dumps(OBS % '0')}),
+            tryParseFloat('12 km'), tryParseFloat('rain'), tryParseFloat(null), tryParseFloat('')]))''')
+    assert got == [14.09, 14.09, '14.09', '14.09', 14.09, 4.4e-07, 0, 12, None, None, None]
+
+
+@needs_node
+def test_an_object_value_is_its_json_in_a_table_and_no_point_on_a_chart(page):
+    point = json.dumps(POINT)
+    got = run(page, READER, f'''const wrapped = {json.dumps(OBS % point)}, bare = {json.dumps(point)};
+        console.log(JSON.stringify([storedValueText(wrapped), storedValueText(bare), tryParseFloat(wrapped), tryParseFloat(bare),
+            storedValueText({json.dumps(OBS % 'null')}), storedValueText({json.dumps(OBS % 'true')}),
+            storedValueText({json.dumps(OBS % '"rain"')}), storedValueText('rain'), storedValueText(null), storedValueText(''),
+            tryParseFloat({json.dumps(OBS % 'true')}), tryParseFloat({json.dumps(OBS % '[1, 2]')}), tryParseFloat('[1, 2]')]))''')
+    assert got[0] == got[1] == point.replace(': ', ':').replace(', ', ',')       # its JSON, compact: not [object Object]
+    assert got[2] is None and got[3] is None
+    assert got[4:10] == ['', 'true', 'rain', 'rain', '', '']
+    assert got[10:] == [None, None, None]
+
+
+@needs_node
+def test_a_long_value_is_cut_for_a_table_and_whole_in_the_csv(page):
+    long, quoted = 'x' * 100, OBS % json.dumps('a, "b"')     # a value with a comma and a quote in it
+    got = run(page, READER + ['buildObsCsv'], f'''const o = (value, seq) => ({{seq_num: seq, observed_at: 1797465600, received_at: 1797465601, value}});
+        console.log(JSON.stringify([storedValueText({json.dumps(long)}, 80), storedValueText('short', 80), buildObsCsv([
+            o({json.dumps(OBS % '14.09')}, 1), o('3.5', 2), o({json.dumps(OBS % json.dumps(POINT))}, 3), o({json.dumps(OBS % 'null')}, 4),
+            o({json.dumps(quoted)}, 5), o(null, 6)])]))''')
+    assert got[0] == 'x' * 80 + '...' and got[1] == 'short'
+    point = json.dumps(POINT, separators=(',', ':')).replace('"', '""')
+    assert got[2].split('\n') == [
+        'seq_num,observed_at,received_at,value', '1,1797465600,1797465601,14.09', '2,1797465600,1797465601,3.5',
+        f'3,1797465600,1797465601,"{point}"', '4,1797465600,1797465601,', '5,1797465600,1797465601,"a, ""b"""', '6,1797465600,1797465601,']
+
+
+@needs_node
+def test_a_chart_has_its_points_in_time_order_whatever_order_the_rows_came_in(page):
+    """The rows come newest first by when they were saved: no order at all for a derived stream's days, saved in one pass."""
+    got = run(page, READER + ['chartPoints'], f'''const wrap = (v) => {json.dumps(OBS)}.replace('%s', v);
+        const at = (observed_at, value, received_at = 1797504586) => ({{observed_at, received_at, created_at: received_at, value}});
+        console.log(JSON.stringify([
+            chartPoints([at(300, wrap('3')), at(100, wrap('1')), at(400, '4'), at(200, wrap('2'))], 'received_at'),
+            chartPoints([at(100, wrap({json.dumps(json.dumps(POINT))})), at(200, 'rain'), at(300, null), at(400, wrap('0'))], 'received_at'),
+            chartPoints([at(null, '5', 600), at(0, '6', 500)], 'created_at'), chartPoints([], 'received_at')]))''')
+    assert got[0] == [{'x': 100000, 'y': 1}, {'x': 200000, 'y': 2}, {'x': 300000, 'y': 3}, {'x': 400000, 'y': 4}]
+    assert got[1] == [{'x': 400000, 'y': 0}]                       # an object, a word and none are no point; 0 is
+    assert got[2] == [{'x': 500000, 'y': 6}, {'x': 600000, 'y': 5}]   # with no observed time, the time it came in
+    assert got[3] == []
+
+
+def test_every_place_a_stored_value_is_shown_or_drawn_reads_it_through_the_one_reader(page):
+    """Two charts, two drawer tables, two exports: none keeps its own copy of the unwrap."""
+    obs, pub = function_source(page, 'renderObsChart'), function_source(page, 'renderPubChart')
+    assert "chartPoints(obsDrawerData.observations, 'received_at')" in obs and "chartPoints(obsDrawerData.predictions, 'created_at')" in obs
+    assert "chartPoints(pubDrawerData.observations, 'received_at')" in pub and "chartPoints(pubDrawerData.predictions, 'created_at')" in pub
+    assert 'tryParseFloat(r.value)' in function_source(page, 'chartPoints')
+    for name in ('renderObsDrawer', 'renderPubDrawerTable'):
+        assert 'storedValueText(' in function_source(page, name)
+    assert 'storedValueText(o.value)' in function_source(page, 'buildObsCsv')
+    assert 'readStoredValue(' in function_source(page, 'storedValueText') and 'readStoredValue(' in function_source(page, 'tryParseFloat')
+    assert 'JSON.parse(val)' not in page and 'JSON.parse(o.value)' not in page
+    assert page.count('parsed.value') == 1 and page.count("'stream_name' in parsed") == 1       # unwrapped in one place

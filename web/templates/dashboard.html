@@ -3544,30 +3544,56 @@
     function buildObsCsv(observations) {
         const lines = ['seq_num,observed_at,received_at,value'];
         observations.forEach(o => {
-            let val = o.value == null ? '' : String(o.value);
-            try {
-                const parsed = JSON.parse(val);
-                if (parsed && parsed.value != null) val = String(parsed.value);
-            } catch(e) {}
             const fields = [
                 o.seq_num == null ? '' : String(o.seq_num),
                 o.observed_at == null ? '' : String(o.observed_at),
                 o.received_at == null ? '' : String(o.received_at),
-                val
+                storedValueText(o.value)
             ];
             lines.push(fields.map(f => f.includes(',') || f.includes('"') ? '"' + f.replace(/"/g, '""') + '"' : f).join(','));
         });
         return lines.join('\n');
     }
 
-    function tryParseFloat(val) {
-        if (val == null) return null;
+    // What a stored observation holds is kept two ways: the whole observation JSON ({"stream_name","timestamp","value",
+    // "seq_num"}: everything received, every private publication, a derived stream's values) or, for a public publication,
+    // str(value). This is the one reader of it, for both charts, both drawer tables and both CSV exports: the value it
+    // carries whichever way it was stored (a number, text as written, an object, or null for none).
+    function readStoredValue(raw) {
+        if (raw == null) return null;
         try {
-            const parsed = JSON.parse(val);
-            if (typeof parsed === 'number') return parsed;
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object') {
+                return ('stream_name' in parsed && 'value' in parsed) ? parsed.value : parsed;
+            }
         } catch(e) {}
-        const n = parseFloat(val);
+        return raw;
+    }
+
+    // The value as a table or a CSV shows it: an object as its JSON, none as nothing, cut to `max` if one is given.
+    function storedValueText(raw, max) {
+        const value = readStoredValue(raw);
+        const text = value == null ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+        return max && text.length > max ? text.substring(0, max) + '...' : text;
+    }
+
+    // The value as a chart draws it: a number, or null (an object, a word or none is no point).
+    function tryParseFloat(raw) {
+        const value = readStoredValue(raw);
+        if (typeof value === 'number') return value;
+        if (typeof value !== 'string') return null;
+        const n = parseFloat(value);
         return isNaN(n) ? null : n;
+    }
+
+    // A chart's points, oldest first: each row's time (when it was observed, else when it came in) and its number, none for a
+    // value that is no number. The rows come newest first by when they were saved, which is no order for many saved at once (a
+    // derived stream's days, in one pass), so they are put in time order here.
+    function chartPoints(rows, receivedKey) {
+        return rows
+            .map(r => ({x: (r.observed_at || r[receivedKey]) * 1000, y: tryParseFloat(r.value)}))
+            .filter(p => p.y !== null)
+            .sort((a, b) => a.x - b.x);
     }
 
     function renderObsChart() {
@@ -3575,18 +3601,12 @@
         const ctx = document.getElementById('obsChart');
         if (obsChart) { obsChart.destroy(); obsChart = null; }
         // Build observation points (oldest first)
-        const obsPoints = obsDrawerData.observations
-            .slice().reverse()
-            .map(o => ({x: (o.observed_at || o.received_at) * 1000, y: tryParseFloat(o.value)}))
-            .filter(p => p.y !== null);
+        const obsPoints = chartPoints(obsDrawerData.observations, 'received_at');
         // Predictions are shifted forward: prediction made at T1 is for
         // the next observation, so align with the next obs timestamp.
         // The last prediction has no next obs yet — extrapolate using cadence.
         const obsTimes = obsPoints.map(p => p.x);
-        const rawPreds = obsDrawerData.predictions
-            .slice().reverse()
-            .map(p => ({x: (p.observed_at || p.created_at) * 1000, y: tryParseFloat(p.value)}))
-            .filter(p => p.y !== null);
+        const rawPreds = chartPoints(obsDrawerData.predictions, 'created_at');
         // Estimate cadence from observation spacing
         let cadenceMs = 0;
         if (obsTimes.length >= 2) {
@@ -3665,9 +3685,7 @@
             const start = (obsObsCurrentPage - 1) * PAGE_SIZE;
             allItems.slice(start, start + PAGE_SIZE).forEach(o => {
                 const row = document.createElement('tr');
-                let val = o.value || '';
-                try { const parsed = JSON.parse(val); val = (parsed && typeof parsed === 'object' && parsed.value != null) ? String(parsed.value) : JSON.stringify(parsed); } catch(e) {}
-                if (val.length > 80) val = val.substring(0, 80) + '...';
+                const val = storedValueText(o.value, 80);
                 row.innerHTML =
                     '<td>' + esc(o.seq_num != null ? o.seq_num : '-') + '</td>' +
                     '<td>' + (o.observed_at ? formatTimeAgo(o.observed_at) : '-') + '</td>' +
@@ -3685,9 +3703,7 @@
             const start = (obsPredCurrentPage - 1) * PAGE_SIZE;
             allItems.slice(start, start + PAGE_SIZE).forEach(p => {
                 const row = document.createElement('tr');
-                let val = p.value || '';
-                try { const parsed = JSON.parse(val); val = (parsed && typeof parsed === 'object' && parsed.value != null) ? String(parsed.value) : JSON.stringify(parsed); } catch(e) {}
-                if (val.length > 80) val = val.substring(0, 80) + '...';
+                const val = storedValueText(p.value, 80);
                 row.innerHTML =
                     '<td>' + esc(p.observation_seq != null ? p.observation_seq : '-') + '</td>' +
                     '<td>' + (p.observed_at ? formatTimeAgo(p.observed_at) : '-') + '</td>' +
@@ -4442,9 +4458,7 @@
         const start = (pubObsCurrentPage - 1) * PAGE_SIZE;
         allItems.slice(start, start + PAGE_SIZE).forEach(o => {
             const row = document.createElement('tr');
-            let val = o.value || '';
-            try { const parsed = JSON.parse(val); val = (parsed && typeof parsed === 'object' && parsed.value != null) ? String(parsed.value) : JSON.stringify(parsed); } catch(e) {}
-            if (val.length > 80) val = val.substring(0, 80) + '...';
+            const val = storedValueText(o.value, 80);
             row.innerHTML =
                 '<td>' + esc(o.seq_num != null ? o.seq_num : '-') + '</td>' +
                 '<td>' + formatTimeAgo(o.observed_at || o.received_at) + '</td>' +
@@ -4463,15 +4477,9 @@
         const container = document.getElementById('pubChartContainer');
         const ctx = document.getElementById('pubChart');
         if (pubChart) { pubChart.destroy(); pubChart = null; }
-        const obsPoints = pubDrawerData.observations
-            .slice().reverse()
-            .map(o => ({x: (o.observed_at || o.received_at) * 1000, y: tryParseFloat(o.value)}))
-            .filter(p => p.y !== null);
+        const obsPoints = chartPoints(pubDrawerData.observations, 'received_at');
         const obsTimes = obsPoints.map(p => p.x);
-        const rawPreds = pubDrawerData.predictions
-            .slice().reverse()
-            .map(p => ({x: (p.observed_at || p.created_at) * 1000, y: tryParseFloat(p.value)}))
-            .filter(p => p.y !== null);
+        const rawPreds = chartPoints(pubDrawerData.predictions, 'created_at');
         let cadenceMs = 0;
         if (obsTimes.length >= 2) {
             const diffs = [];
