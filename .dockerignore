@@ -13,7 +13,8 @@ engine-lite/db/
 .vscode/
 .idea/
 
-# Python cache
+# Python cache, and the MCP server's own venv (made to run its tests)
+mcp-server/.venv/
 **/__pycache__/
 **/*.py[cod]
 **/*.so

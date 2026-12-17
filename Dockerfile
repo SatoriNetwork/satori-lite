@@ -39,6 +39,8 @@ COPY --from=satorilib src/satorilib /Satori/Lib/satorilib
 COPY neuron-lite /Satori/Neuron
 COPY engine-lite /Satori/Engine
 COPY web /Satori/web
+# The MCP server an agent runs on the host (not by the neuron): here so a person can docker cp it out of the image
+COPY mcp-server /Satori/mcp-server
 
 # Copy requirements and install
 COPY requirements.txt /Satori/requirements.txt
