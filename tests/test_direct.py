@@ -20,7 +20,7 @@ import pytest
 
 from satorineuron import direct
 from satorineuron.direct import (
-    CHANNEL, KIND_DATASTREAM_ANNOUNCE, KIND_DATASTREAM_DATA, KIND_SIGNAL, Direct, Key, matches, select)
+    CHANNEL, KIND_DATASTREAM_ANNOUNCE, KIND_DATASTREAM_DATA, KIND_SIGNAL, Direct, Key, SeenSet, matches, select)
 from tests.fake_direct import FAKE_CRYPTO, fakePubkey, fakeRTC
 
 ICE = {'ice_servers': [{'urls': ['stun:stun.test']}], 'ttl': 3600}
@@ -474,6 +474,69 @@ class TestRelayHalf:
         assert b.incoming() == []
 
 
+# --- the ids seen -------------------------------------------------------------------------------------------------------
+
+def test_a_seen_set_forgets_the_longest_unused_past_its_cap_and_a_use_makes_an_id_the_newest():
+    s = SeenSet(3)
+    for k in 'abc':
+        s.add(k)
+    assert s.has('a')  # used: now the newest, so b is the longest unused
+    s.add('d')
+    assert len(s) == 3 and not s.has('b') and s.has('c') and s.has('a') and s.has('d')
+    s.add('a')  # an id already in it takes no second place
+    assert len(s) == 3 and s.has('c')
+
+
+class TestSeen:
+    """Direct remembers 1000 setup events by id (the app's SeenSet(1000)): past it the memory would grow with every message. An
+    event is seen again as new when it is decrypted again, so the tests count the decryptions."""
+
+    def party(self, clock, decrypted):
+        def count(secret, peer, text):
+            decrypted.append(text)
+            return FAKE_CRYPTO['nip04Decrypt'](secret, peer, text)
+        return Direct(key=Key('s', fakePubkey('s')), central=lambda: Ice(), RTCPeerConnection=fakeRTC().RTCPeerConnection, now=clock,
+                      **{**FAKE_CRYPTO, 'nip04Decrypt': count})
+
+    @staticmethod
+    def event(i, to):
+        """A valid setup event, an answer nobody asked for (it is read, and that is all), each its own id."""
+        sender = 'someone'
+        msg = {'v': 1, 'type': 'answer', 'sid': f'n{i}', 'sdp': 'v=0 answer pc1'}
+        return FAKE_CRYPTO['signEvent']({'created_at': T0, 'kind': KIND_SIGNAL, 'tags': [['p', to]],
+                                         'content': FAKE_CRYPTO['nip04Encrypt'](sender, to, json.dumps(msg))}, sender)
+
+    @pytest.mark.parametrize('others, forgotten', [(999, False), (1000, True)])
+    async def test_an_id_past_1000_others_is_new_again_and_with_999_it_is_still_seen(self, clock, others, forgotten):
+        decrypted = []
+        d = self.party(clock, decrypted)
+        first = self.event(0, d.key.pubkey)
+        await d.onSignal(first)
+        for i in range(1, others + 1):
+            await d.onSignal(self.event(i, d.key.pubkey))
+        read = len(decrypted)
+        assert read == others + 1
+        await d.onSignal(first)
+        assert len(decrypted) == read + (1 if forgotten else 0)
+
+    async def test_an_id_that_is_used_again_stays_while_one_that_is_not_goes(self, clock):
+        decrypted = []
+        d = self.party(clock, decrypted)
+        used, unused = self.event('used', d.key.pubkey), self.event('unused', d.key.pubkey)
+        await d.onSignal(used)
+        await d.onSignal(unused)
+        for i in range(1500):
+            await d.onSignal(self.event(i, d.key.pubkey))
+            if i % 100 == 0:
+                await d.onSignal(used)  # seen: not read again, and the newest again
+        read = len(decrypted)
+        assert read == 1502
+        await d.onSignal(used)
+        assert len(decrypted) == read  # still seen
+        await d.onSignal(unused)
+        assert len(decrypted) == read + 1  # forgotten: read as new
+
+
 # --- the ice servers --------------------------------------------------------------------------------------------------
 
 class TestIceServers:
@@ -629,12 +692,13 @@ class TestSetup:
         dialing = asyncio.ensure_future(a.dial(b.key.pubkey))
         await until(lambda: len(net.sent) == 1)
         o = json.loads(direct.nip04Decrypt(b.key.secret, a.key.pubkey, net.sent[0]['content']))
-        rtc.RTCPeerConnection({})  # pc2: what an answer's sdp names
+        rtc.RTCPeerConnection({})  # pc2: what the good answer's sdp names
+        rtc.RTCPeerConnection({})  # pc3: what every bad answer's names, so one that is applied shows as pc3 and not as the good one
         other = net.newKey()
 
-        def answer(sender, sid, at=None, to=None, **kw):
-            return net.message(sender, a.key.pubkey, {'v': 1, 'type': 'answer', 'sid': sid, 'sdp': 'v=0 answer pc2'}, at=at, tags=[['p', to or a.key.pubkey]], **kw)
-        good = answer(b.key, o['sid'])
+        def answer(sender, sid, at=None, to=None, sdp='v=0 answer pc3', **kw):
+            return net.message(sender, a.key.pubkey, {'v': 1, 'type': 'answer', 'sid': sid, 'sdp': sdp}, at=at, tags=[['p', to or a.key.pubkey]], **kw)
+        good = answer(b.key, o['sid'], sdp='v=0 answer pc2')
         await a.onSignal(answer(other, o['sid']))  # a stranger knowing the session id
         await a.onSignal(answer(b.key, 'other-sid'))
         await a.onSignal(answer(b.key, o['sid'], at=clock() - 1000))  # stale
@@ -642,8 +706,9 @@ class TestSetup:
         await a.onSignal(answer(b.key, o['sid'], to=other.pubkey))  # addressed to another
         await a.onSignal({**good, 'content': 'garbage'})  # the id no longer holds
         await a.onSignal(net.message(b.key, a.key.pubkey, None, content='garbage'))  # signed, not an encryption
-        assert rtc.made[0].remote is None  # none was applied
-        assert len(rtc.made) == 2
+        await tick()  # onSignal never waits: let the dial go on with an answer that joined it, if one did
+        assert not dialing.done() and rtc.made[0].remote is None  # none was applied
+        assert len(rtc.made) == 3
         await a.onSignal(good)  # the right one still is
         assert (await dialing).readyState == 'open'
         assert rtc.made[0].remote.sdp == 'v=0 answer pc2'
