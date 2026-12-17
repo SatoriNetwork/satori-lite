@@ -1,0 +1,595 @@
+"""An agent's access to the neuron (docs/agent-mcp.md): a token the person makes in the unlocked browser, and the
+routes under /api/own/ that take only that token: the streams, a stream's history, a stream's predictions and how
+they have scored. Through the real routes, on a real NetworkDB.
+
+The wall: no rule outside /api/own/ treats the token as anything, and no /api/own/ rule answers without it, so a
+route added later is held to it by the test that walks the url_map.
+"""
+import hashlib
+import itertools
+import json
+import os
+import re
+import stat
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+
+from satorineuron import ingest
+from satorineuron.network_db import NetworkDB
+from satorineuron.relay_ids import relay_uuid
+
+ME = 'pub_me'
+INGEST = 'pub_ingest'
+OTHER = 'pub_other'
+OTHER2 = 'pub_other2'
+CENTRAL = 'pub_central'
+LOC = 'owntracks-ab-location'
+KM = 'owntracks-ab-km-per-day'
+RELAY = 'wss://r1'
+_seq = itertools.count(1)
+
+
+@pytest.fixture
+def neuron(tmp_path):
+    return SimpleNamespace(networkDB=NetworkDB(str(tmp_path / 'data' / 'network.db')),
+                           nostrPubkey=ME, aiengine=None, _networkPlan={'publisher': CENTRAL})
+
+
+@pytest.fixture
+def folder(tmp_path):
+    return str(tmp_path / 'config')
+
+
+@pytest.fixture
+def app(neuron, folder):
+    from web.app import create_app
+    import web.routes as routes
+    import web.own as own
+    with mock.patch.object(routes, 'get_startup', return_value=neuron), \
+            mock.patch.object(own, '_config_folder', return_value=folder), \
+            mock.patch.dict(routes._session_wallets, {'sid': mock.MagicMock()}):
+        yield create_app(testing=True)
+
+
+@pytest.fixture
+def browser(app):
+    """The person, in the unlocked browser."""
+    client = app.test_client()
+    with client.session_transaction() as sess:
+        sess['wallet_open'] = True
+        sess['session_id'] = 'sid'
+    return client
+
+
+@pytest.fixture
+def agent(app):
+    """The agent: no session, no cookie."""
+    return app.test_client()
+
+
+@pytest.fixture
+def token(browser):
+    return browser.post('/api/agent-token').get_json()['token']
+
+
+def bearer(token):
+    return {'Authorization': f'Bearer {token}'}
+
+
+def get(agent, token, path, **query):
+    return agent.get(path, query_string=query, headers=bearer(token))
+
+
+# ── The world the reads are made on ─────────────────────────────────
+
+def _obs(db, stream, provider, at, value, envelope=True):
+    """An observation as the neuron stores one: the whole observation JSON (a private stream, a relay's), or str(value)
+    (a public publication's own)."""
+    seq = next(_seq)
+    raw = (json.dumps({'stream_name': stream, 'timestamp': at, 'value': value, 'seq_num': seq})
+           if envelope else value)
+    assert db.save_observation(stream, provider, raw, None, seq, at)
+
+
+def _world(neuron):
+    db = neuron.networkDB
+    db.set_meta(ingest.META_PUBKEY, INGEST)
+    db.subscribe({'stream_name': LOC, 'nostr_pubkey': INGEST, 'privacy': 'private'}, RELAY)
+    db.add_derived(KM, 'km_moved', [{'stream_name': LOC, 'provider_pubkey': INGEST}], {}, 'default', ME)
+    db.add_publication('lunch', privacy='private')
+    db.add_publication('lunch_pred', source_stream_name='lunch', source_provider_pubkey=ME, privacy='private')
+    db.subscribe({'stream_name': 'gold', 'nostr_pubkey': OTHER}, RELAY)
+    db.subscribe({'stream_name': 'sat-1', 'nostr_pubkey': CENTRAL}, RELAY)
+    for at in (100, 200, 300):
+        _obs(db, LOC, INGEST, at, {'lat': 1.0, 'lon': 2.0, 'tst': at})
+    for at in (1000, 2000):
+        _obs(db, KM, ME, at, 4.5)
+
+
+# ── The token ───────────────────────────────────────────────────────
+
+def test_the_token_is_shown_once_and_only_its_hash_is_kept(browser, agent, folder, tmp_path):
+    from satorineuron import agent_token
+    made = browser.post('/api/agent-token')
+    assert made.status_code == 200
+    token = made.get_json()['token']
+    assert token.startswith(agent_token.PREFIX) and len(token) > 40
+    assert made.headers['Cache-Control'] == 'no-store'
+
+    path = os.path.join(folder, agent_token.FILE)
+    with open(path) as f:
+        assert f.read().strip() == hashlib.sha256(token.encode()).hexdigest()
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    # nowhere on disk, the database included
+    for here, _, names in os.walk(tmp_path):
+        for name in names:
+            with open(os.path.join(here, name), 'rb') as f:
+                assert token.encode() not in f.read(), os.path.join(here, name)
+    # and the panel is told only that there is one
+    state = browser.get('/api/agent-token')
+    assert state.get_json() == {'issued': True}
+    assert get(agent, token, '/api/own/streams').status_code == 200
+
+
+def test_a_token_is_made_only_in_the_unlocked_browser(agent, folder):
+    from satorineuron import agent_token
+    r = agent.post('/api/agent-token')
+    assert r.status_code == 302 and '/login' in r.headers['Location']
+    assert not os.path.exists(os.path.join(folder, agent_token.FILE))
+    assert agent.get('/api/agent-token').status_code == 302
+    assert agent.delete('/api/agent-token').status_code == 302
+
+
+def test_the_panel_sees_no_token_before_one_is_made(browser):
+    assert browser.get('/api/agent-token').get_json() == {'issued': False}
+
+
+def test_making_a_token_again_replaces_it(browser, agent, token):
+    again = browser.post('/api/agent-token').get_json()['token']
+    assert again != token
+    assert get(agent, token, '/api/own/streams').status_code == 401
+    assert get(agent, again, '/api/own/streams').status_code == 200
+
+
+def test_a_revoked_token_is_refused_and_the_file_is_gone(browser, agent, token, folder):
+    from satorineuron import agent_token
+    assert get(agent, token, '/api/own/streams').status_code == 200
+    assert browser.delete('/api/agent-token').get_json() == {'issued': False}
+    assert not os.path.exists(os.path.join(folder, agent_token.FILE))
+    assert get(agent, token, '/api/own/streams').status_code == 401
+    assert browser.delete('/api/agent-token').status_code == 200      # nothing to revoke is not an error
+
+
+@pytest.mark.parametrize('header', [None, '', 'Bearer', 'Bearer ', 'Bearer wrong', 'Basic abc', 'abc',
+                                    'bearer'])
+def test_no_token_or_a_wrong_one_is_a_401_that_names_the_need_and_redirects_nowhere(agent, token, header):
+    r = agent.get('/api/own/streams', headers={} if header is None else {'Authorization': header})
+    assert r.status_code == 401
+    assert 'token' in r.get_json()['error']
+    assert 'Location' not in r.headers
+
+
+def test_a_token_survives_a_restart_of_the_neuron(token):
+    from web.app import create_app
+    fresh = create_app(testing=True)               # another SECRET_KEY, as after a restart
+    assert get(fresh.test_client(), token, '/api/own/streams').status_code == 200
+
+
+def test_the_token_with_no_stream_to_read_is_a_503_not_a_crash(agent, token):
+    import web.routes as routes
+    with mock.patch.object(routes, 'get_startup', return_value=None):
+        assert get(agent, token, '/api/own/streams').status_code == 503
+        assert get(agent, token, '/api/own/history', stream='x').status_code == 503
+        assert get(agent, token, '/api/own/predictions', stream='x').status_code == 503
+
+
+# ── The wall ────────────────────────────────────────────────────────
+
+def _rules(app, inside):
+    for rule in sorted(app.url_map.iter_rules(), key=lambda r: r.rule):
+        if rule.rule.startswith('/api/own/') == inside:
+            for method in sorted(rule.methods - {'OPTIONS'}):
+                yield re.sub(r'<[^>]+>', 'x', rule.rule), method
+
+
+def _outcome(client, method, path, headers):
+    try:
+        r = client.open(path, method=method, headers=headers)
+        return r.status_code, r.headers.get('Location')
+    except Exception as e:
+        return 'raised', type(e).__name__
+
+
+def test_no_rule_outside_own_takes_the_token(app, agent, token):
+    """A token on any other rule changes nothing: what that rule answers with no session is what it answers with it."""
+    rules = list(_rules(app, inside=False))
+    assert len(rules) > 100
+    taken = [(m, p) for p, m in rules
+             if _outcome(agent, m, p, bearer(token)) != _outcome(agent, m, p, {})]
+    assert taken == []
+
+
+def test_no_rule_under_own_answers_without_the_token(app, agent, browser, token):
+    rules = list(_rules(app, inside=True))
+    assert {p for p, _ in rules} >= {'/api/own/streams', '/api/own/history', '/api/own/predictions'}
+    for path, method in rules:
+        for who, headers in ((agent, {}), (agent, bearer('wrong')), (browser, {}),   # the unlocked session is no token
+                             (browser, {'Authorization': 'Basic ' + token})):
+            assert _outcome(who, method, path, headers) == (401, None), (method, path, headers)
+        assert _outcome(agent, method, path, bearer(token))[0] != 401, (method, path)
+
+
+def test_the_reads_need_no_unlocked_wallet(neuron, app, agent, token):
+    """networkDB and the neuron's own key are loaded at start: no browser has opened the wallet."""
+    import web.routes as routes
+    _world(neuron)
+    with mock.patch.dict(routes._session_wallets, {}, clear=True), \
+            mock.patch.object(routes, '_startup_wallet_manager', None):
+        assert get(agent, token, '/api/own/streams').status_code == 200
+        assert get(agent, token, '/api/own/history', stream=KM).status_code == 200
+        assert get(agent, token, '/api/own/predictions', stream=KM).status_code == 200
+
+
+# ── The streams ─────────────────────────────────────────────────────
+
+def _streams(agent, token, **query):
+    r = get(agent, token, '/api/own/streams', **query)
+    assert r.status_code == 200
+    return {s['stream']: s for s in r.get_json()['streams']}
+
+
+def test_the_list_names_each_kind_and_leaves_the_satori_networks_streams_out(neuron, agent, token):
+    _world(neuron)
+    listed = _streams(agent, token)
+    assert {name: (s['kind'], s['provider'], s['private']) for name, s in listed.items()} == {
+        LOC: ('raw', INGEST, True),
+        KM: ('derived', ME, True),
+        KM + '_pred': ('prediction', ME, True),
+        'lunch': ('mine', ME, True),
+        'lunch_pred': ('prediction', ME, True),
+        'gold': ('subscribed', OTHER, False),
+    }
+    assert {name: s['predicting'] for name, s in listed.items()} == {
+        LOC: False, KM: True, KM + '_pred': False, 'lunch': True, 'lunch_pred': False, 'gold': False}
+    assert listed[KM]['derived_from'] == {'transform': 'km_moved', 'inputs': [{'stream': LOC, 'provider': INGEST}]}
+    assert all('derived_from' not in s for name, s in listed.items() if name != KM)
+
+
+def test_a_public_stream_of_mine_is_listed_as_not_private(neuron, agent, token):
+    neuron.networkDB.add_publication('rain', privacy='public')
+    assert _streams(agent, token)['rain']['private'] is False
+
+
+def test_how_many_values_a_stream_holds_and_when_the_last_was_observed(neuron, agent, token):
+    _world(neuron)
+    listed = _streams(agent, token)
+    assert (listed[LOC]['values'], listed[LOC]['last_observed_at']) == (3, 300)
+    assert (listed[KM]['values'], listed[KM]['last_observed_at']) == (2, 2000)
+    assert (listed['lunch']['values'], listed['lunch']['last_observed_at']) == (0, None)
+
+
+def test_kind_network_lists_the_satori_networks_streams_and_only_those(neuron, agent, token):
+    _world(neuron)
+    listed = _streams(agent, token, kind='network')
+    assert {name: s['kind'] for name, s in listed.items()} == {'sat-1': 'network'}
+    assert listed['sat-1']['provider'] == CENTRAL
+
+
+def test_a_kind_asked_for_is_the_only_one_listed(neuron, agent, token):
+    _world(neuron)
+    for kind, names in (('raw', {LOC}), ('derived', {KM}), ('mine', {'lunch'}),
+                        ('prediction', {KM + '_pred', 'lunch_pred'}), ('subscribed', {'gold'})):
+        assert set(_streams(agent, token, kind=kind)) == names
+
+
+def test_a_kind_that_is_none_is_refused_with_the_kinds(neuron, agent, token):
+    r = get(agent, token, '/api/own/streams', kind='wallet')
+    assert r.status_code == 400
+    assert all(k in r.get_json()['error'] for k in ('raw', 'derived', 'mine', 'prediction', 'subscribed', 'network'))
+
+
+def test_an_unsubscribed_or_removed_stream_is_not_listed(neuron, agent, token):
+    _world(neuron)
+    neuron.networkDB.unsubscribe('gold', OTHER)
+    neuron.networkDB.remove_publication('lunch')
+    listed = _streams(agent, token)
+    assert 'gold' not in listed and 'lunch' not in listed and KM in listed
+
+
+def test_a_neuron_with_no_streams_lists_none(agent, token):
+    assert get(agent, token, '/api/own/streams').get_json() == {'streams': []}
+
+
+# ── What a stored value is ──────────────────────────────────────────
+
+@pytest.mark.parametrize('raw, value', [
+    (json.dumps({'stream_name': 's', 'timestamp': 1, 'value': 12.5, 'seq_num': 1}), 12.5),
+    (json.dumps({'stream_name': 's', 'timestamp': 1, 'value': 'a burrito', 'seq_num': 1}), 'a burrito'),
+    (json.dumps({'stream_name': 's', 'timestamp': 1, 'value': {'lat': 1, 'tst': 5}, 'seq_num': 1}), {'lat': 1, 'tst': 5}),
+    (json.dumps({'stream_name': 's', 'timestamp': 1, 'value': None, 'seq_num': 1}), None),
+    ('7.25', 7.25),                          # a public publication's own: str(value)
+    ('3', 3),
+    ('hello', 'hello'),
+    ('true', 'true'),                        # a word, not a flag
+    ('{"a": 1}', {'a': 1}),                  # an object that is no observation
+    ('[1, 2]', [1, 2]),
+    (None, None),
+])
+def test_a_stored_value_is_read_one_way_whichever_way_it_was_kept(raw, value):
+    from satorineuron.network_db import stored_value
+    assert stored_value(raw) == value
+
+
+# ── History ─────────────────────────────────────────────────────────
+
+def _history(agent, token, **query):
+    r = get(agent, token, '/api/own/history', **query)
+    return r.status_code, r.get_json()
+
+
+def test_history_is_newest_first_with_each_value_unwrapped(neuron, agent, token):
+    db = neuron.networkDB
+    db.add_publication('lunch', privacy='private')
+    _obs(db, 'lunch', ME, 100, 'burrito')
+    _obs(db, 'lunch', ME, 300, 'pasta')
+    _obs(db, 'lunch', ME, 200, 'soup')
+    code, body = _history(agent, token, stream='lunch')
+    assert code == 200
+    assert (body['stream'], body['provider'], body['truncated']) == ('lunch', ME, False)
+    assert [(o['observed_at'], o['value']) for o in body['observations']] == [
+        (300, 'pasta'), (200, 'soup'), (100, 'burrito')]
+    assert set(body['observations'][0]) == {'observed_at', 'received_at', 'seq', 'value'}
+
+
+def test_history_gives_a_raw_point_as_the_object_it_was_and_a_point_with_no_value_as_none(neuron, agent, token):
+    _world(neuron)
+    neuron.networkDB.save_observation(LOC, INGEST, None, None, 99, 400)
+    _, body = _history(agent, token, stream=LOC, limit=2)
+    assert [o['observed_at'] for o in body['observations']] == [400, 300]
+    assert body['observations'][0]['value'] is None
+    assert body['observations'][1]['value'] == {'lat': 1.0, 'lon': 2.0, 'tst': 300}
+
+
+def test_a_point_with_no_observed_at_is_not_read(neuron, agent, token):
+    db = neuron.networkDB
+    db.add_publication('lunch', privacy='private')
+    _obs(db, 'lunch', ME, 100, 'burrito')
+    db.save_observation('lunch', ME, '"x"', None, 77, None)
+    assert [o['value'] for o in _history(agent, token, stream='lunch')[1]['observations']] == ['burrito']
+
+
+def test_history_pages_with_before_and_limit(neuron, agent, token):
+    db = neuron.networkDB
+    db.add_publication('lunch', privacy='private')
+    for at in (1, 2, 3, 4, 5):
+        _obs(db, 'lunch', ME, at, f'v{at}')
+    _, first = _history(agent, token, stream='lunch', limit=2)
+    assert [o['observed_at'] for o in first['observations']] == [5, 4] and first['truncated'] is True
+    _, second = _history(agent, token, stream='lunch', limit=2, before=4)
+    assert [o['observed_at'] for o in second['observations']] == [3, 2] and second['truncated'] is True
+    _, last = _history(agent, token, stream='lunch', limit=2, before=2)
+    assert [o['observed_at'] for o in last['observations']] == [1] and last['truncated'] is False
+    assert _history(agent, token, stream='lunch', before=1)[1] == {
+        'stream': 'lunch', 'provider': ME, 'observations': [], 'truncated': False}
+
+
+def test_paging_through_points_that_share_a_second_loses_and_repeats_none(neuron, agent, token):
+    db = neuron.networkDB
+    db.add_publication('lunch', privacy='private')
+    for at in (20, 10, 10, 10, 5, 5, 1):
+        _obs(db, 'lunch', ME, at, f'{at}-{next(_seq)}')
+    seen, before = [], None
+    for _ in range(10):
+        query = {'stream': 'lunch', 'limit': 3, **({'before': before} if before is not None else {})}
+        _, body = _history(agent, token, **query)
+        seen += [o['value'] for o in body['observations']]
+        if not body['truncated']:
+            break
+        before = body['observations'][-1]['observed_at']
+    assert len(seen) == 7 and len(set(seen)) == 7
+
+
+def test_history_is_capped_at_a_thousand_points_and_says_more_remain(neuron, agent, token):
+    db = neuron.networkDB
+    db.add_publication('lunch', privacy='private')
+    for at in range(1, 1003):
+        _obs(db, 'lunch', ME, at, at)
+    _, body = _history(agent, token, stream='lunch', limit=5000)
+    assert len(body['observations']) == 1000 and body['truncated'] is True
+    assert body['observations'][0]['observed_at'] == 1002
+    assert len(_history(agent, token, stream='lunch')[1]['observations']) == 100     # the default
+
+
+@pytest.mark.parametrize('query', [{'limit': 0}, {'limit': -1}, {'limit': 'many'}, {'before': 'now'},
+                                   {'before': '1.5'}])
+def test_a_limit_or_cursor_that_is_no_whole_number_is_refused(neuron, agent, token, query):
+    neuron.networkDB.add_publication('lunch', privacy='private')
+    code, body = _history(agent, token, stream='lunch', **query)
+    assert code == 400 and ('limit' in body['error'] or 'before' in body['error'])
+
+
+def test_history_of_a_stream_given_no_name_or_a_name_nobody_has_is_refused(agent, token):
+    assert _history(agent, token)[0] == 400
+    code, body = _history(agent, token, stream='nothing')
+    assert code == 404 and 'nothing' in body['error']
+
+
+def test_history_of_a_subscription_reads_its_provider(neuron, agent, token):
+    _world(neuron)
+    _obs(neuron.networkDB, 'gold', OTHER, 50, 1900.5, envelope=False)
+    code, body = _history(agent, token, stream='gold')
+    assert (code, body['provider'], body['observations'][0]['value']) == (200, OTHER, 1900.5)
+
+
+def test_two_providers_of_one_name_is_an_error_that_lists_them_and_provider_picks_one(neuron, agent, token):
+    _world(neuron)
+    neuron.networkDB.subscribe({'stream_name': 'gold', 'nostr_pubkey': OTHER2}, RELAY)
+    _obs(neuron.networkDB, 'gold', OTHER, 50, 1)
+    _obs(neuron.networkDB, 'gold', OTHER2, 60, 2)
+    code, body = _history(agent, token, stream='gold')
+    assert code == 400 and OTHER in body['error'] and OTHER2 in body['error']
+    code, body = _history(agent, token, stream='gold', provider=OTHER2)
+    assert (code, [o['value'] for o in body['observations']]) == (200, [2])
+    assert get(agent, token, '/api/own/predictions', stream='gold').status_code == 400
+
+
+def test_my_own_stream_and_a_subscription_of_one_name_are_two_providers(neuron, agent, token):
+    _world(neuron)
+    neuron.networkDB.add_publication('gold', privacy='private')
+    code, body = _history(agent, token, stream='gold')
+    assert code == 400 and ME in body['error'] and OTHER in body['error']
+
+
+# ── Predictions ─────────────────────────────────────────────────────
+
+def _series(db, stream, values, provider=ME, start=1000, step=100):
+    db.add_publication(stream, privacy='private')
+    times = [start + step * i for i in range(len(values))]
+    for at, value in zip(times, values):
+        _obs(db, stream, provider, at, value)
+    return times
+
+
+def _predict(db, stream, after, value, provider=ME):
+    """A forecast made just after the observation at `after`."""
+    pid = db.save_prediction(stream, provider, str(value), observation_seq=after, observed_at=after)
+    conn = db._get_conn()
+    conn.execute('UPDATE predictions SET created_at = ? WHERE id = ?', (after + 1, pid))
+    conn.commit()
+
+
+def _predictions(agent, token, **query):
+    r = get(agent, token, '/api/own/predictions', **query)
+    return r.status_code, r.get_json()
+
+
+def test_each_prediction_is_paired_with_the_next_observation_and_the_open_one_has_none(neuron, agent, token):
+    db = neuron.networkDB
+    t = _series(db, 'lunch', [10, 12, 11])
+    _predict(db, 'lunch', t[0], 13)         # actual 12
+    _predict(db, 'lunch', t[1], 12)         # actual 11
+    _predict(db, 'lunch', t[2], 9)          # not yet
+    code, body = _predictions(agent, token, stream='lunch')
+    assert code == 200 and (body['stream'], body['provider']) == ('lunch', ME)
+    assert body['predictions'] == [
+        {'made_after': t[2], 'value': 9, 'actual': None, 'error': None},
+        {'made_after': t[1], 'value': 12, 'actual': 11, 'error': 1},
+        {'made_after': t[0], 'value': 13, 'actual': 12, 'error': 1}]
+
+
+def test_the_value_at_the_same_time_is_not_the_one_a_prediction_is_paired_with(neuron, agent, token):
+    db = neuron.networkDB
+    t = _series(db, 'lunch', [10, 12])
+    _obs(db, 'lunch', ME, t[0], 99)         # a second value at the same second
+    _predict(db, 'lunch', t[0], 11)
+    assert _predictions(agent, token, stream='lunch')[1]['predictions'][0]['actual'] == 12
+
+
+@pytest.mark.parametrize('values, forecast, mae, last_mae, skill', [
+    # steps of 10: the last value is off by 10 every time; a forecast that is the next value is never off
+    ([0, 10, 0, 10, 0, 10, 0, 10], lambda i, v: v[i + 1], 0.0, 10.0, 1.0),
+    # a rise of 1 a step: the last value is off by 1; a forecast 2 below the last value is off by 3 (error -3)
+    ([0, 1, 2, 3, 4, 5, 6, 7], lambda i, v: v[i] - 2, 3.0, 1.0, -2.0),
+    # the same rise, a forecast half a step short of the next value: off by 0.5
+    ([0, 1, 2, 3, 4, 5, 6, 7], lambda i, v: v[i + 1] - 0.5, 0.5, 1.0, 0.5),
+])
+def test_skill_is_one_less_the_forecasts_error_over_the_last_values_error(
+        neuron, agent, token, values, forecast, mae, last_mae, skill):
+    db = neuron.networkDB
+    t = _series(db, 'lunch', values)
+    for i in range(len(values) - 1):
+        _predict(db, 'lunch', t[i], forecast(i, values))
+    _predict(db, 'lunch', t[-1], values[-1])          # the open one is not scored
+    record = _predictions(agent, token, stream='lunch')[1]['track_record']
+    assert record['scored'] == 7
+    assert record['mean_abs_error'] == pytest.approx(mae)
+    assert record['last_value_mean_abs_error'] == pytest.approx(last_mae)
+    assert record['skill'] == pytest.approx(skill)
+
+
+@pytest.mark.parametrize('pairs, skill_given', [(4, False), (5, True)])
+def test_skill_is_none_under_five_scored_pairs_and_the_rest_of_the_record_is_given(
+        neuron, agent, token, pairs, skill_given):
+    db = neuron.networkDB
+    values = [0, 10] * 4
+    t = _series(db, 'lunch', values[:pairs + 1])
+    for i in range(pairs):
+        _predict(db, 'lunch', t[i], values[i + 1])
+    record = _predictions(agent, token, stream='lunch')[1]['track_record']
+    assert (record['scored'], record['mean_abs_error'], record['last_value_mean_abs_error']) == (pairs, 0.0, 10.0)
+    assert (record['skill'] is not None) is skill_given
+
+
+def test_a_series_the_last_value_gets_exactly_right_gives_no_skill(neuron, agent, token):
+    db = neuron.networkDB
+    t = _series(db, 'lunch', [5] * 8)
+    for i in range(7):
+        _predict(db, 'lunch', t[i], 5)
+    record = _predictions(agent, token, stream='lunch')[1]['track_record']
+    assert (record['scored'], record['mean_abs_error'], record['last_value_mean_abs_error'], record['skill']) == (
+        7, 0.0, 0.0, None)
+
+
+def test_there_is_no_confidence_number_and_the_answer_says_why(neuron, agent, token):
+    _series(neuron.networkDB, 'lunch', [1, 2])
+    body = _predictions(agent, token, stream='lunch')[1]
+    assert body['confidence'] is None
+    assert isinstance(body['confidence_note'], str) and 'track_record' in body['confidence_note']
+
+
+def test_a_stream_with_no_predictions_has_an_empty_record(neuron, agent, token):
+    _series(neuron.networkDB, 'lunch', [1, 2])
+    body = _predictions(agent, token, stream='lunch')[1]
+    assert body['predictions'] == []
+    assert body['track_record'] == {'scored': 0, 'mean_abs_error': None, 'last_value_mean_abs_error': None,
+                                    'skill': None}
+
+
+def test_a_word_stream_has_its_forecasts_and_actuals_as_words_and_no_score(neuron, agent, token):
+    db = neuron.networkDB
+    t = _series(db, 'mood', ['good', 'ok'])
+    _predict(db, 'mood', t[0], 'good')
+    body = _predictions(agent, token, stream='mood')[1]
+    assert body['predictions'] == [{'made_after': t[0], 'value': 'good', 'actual': 'ok', 'error': None}]
+    assert body['track_record']['scored'] == 0
+
+
+def test_limit_keeps_the_newest_predictions_and_the_record_is_of_those(neuron, agent, token):
+    db = neuron.networkDB
+    values = list(range(0, 12))
+    t = _series(db, 'lunch', values)
+    for i in range(11):
+        _predict(db, 'lunch', t[i], values[i + 1] + (100 if i < 5 else 0))     # the first five are far off
+    body = _predictions(agent, token, stream='lunch', limit=6)[1]
+    assert [p['made_after'] for p in body['predictions']] == t[10:4:-1]
+    assert body['track_record']['mean_abs_error'] == 0.0
+    assert _predictions(agent, token, stream='lunch')[1]['track_record']['mean_abs_error'] > 0
+
+
+@pytest.mark.parametrize('limit', [0, -3, 'all', '2.5'])
+def test_a_limit_that_is_no_positive_whole_number_is_refused(neuron, agent, token, limit):
+    _series(neuron.networkDB, 'lunch', [1, 2])
+    assert _predictions(agent, token, stream='lunch', limit=limit)[0] == 400
+
+
+def test_predictions_of_a_stream_given_no_name_or_nobodys_are_refused(agent, token):
+    assert _predictions(agent, token)[0] == 400
+    assert _predictions(agent, token, stream='nothing')[0] == 404
+
+
+@pytest.mark.parametrize('engine, forecasts_with', [
+    (None, None),                                                                         # no engine yet
+    (SimpleNamespace(streamModels={}), None),                                             # no model of this stream
+    (SimpleNamespace(streamModels={relay_uuid('lunch', ME): SimpleNamespace(
+        forecastsWith=lambda: 'XgbAdapter')}), 'XgbAdapter'),
+    (SimpleNamespace(streamModels={relay_uuid('lunch', ME): SimpleNamespace(
+        forecastsWith=lambda: None)}), 'last value'),                                     # it did not beat it
+    (SimpleNamespace(streamModels={relay_uuid('lunch', ME): SimpleNamespace()}), None),
+])
+def test_what_the_stream_is_forecast_with_is_the_adapter_or_the_last_value_or_unknown(
+        neuron, agent, token, engine, forecasts_with):
+    _series(neuron.networkDB, 'lunch', [1, 2])
+    neuron.aiengine = engine
+    assert _predictions(agent, token, stream='lunch')[1]['forecasts_with'] == forecasts_with
