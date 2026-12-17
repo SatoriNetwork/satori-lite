@@ -14,6 +14,7 @@ from web.app import create_app
 class DummyStartup:
     uiPort = 24601
     nostrPubkey = 'f89e11d67850764c3d7a4a2c3c81e0ec4b06aef83e74bce70df5c277d0547c74'
+    ingestPubkey = None
 
     class RelayStub:
         @staticmethod
@@ -149,3 +150,78 @@ def test_saving_the_mode_that_runs_already_restarts_the_relay(tmp_path, monkeypa
     monkeypatch.setattr(manager, 'status', lambda: {'running': True})
     manager._ensure_state_locked()
     assert steps == [('stop', 'private'), ('stop', 'public'), ('write', 'public'), ('start', 'public')]
+
+
+# ── Ingest's key (central ingest/SPEC.md part 4, 6) ─────────────────
+
+INGEST_KEY = 'ab' * 32
+
+
+class IngestStartup(DummyStartup):
+    ingestPubkey = INGEST_KEY
+
+
+def _policy_of(tmp_path, monkeypatch, startup):
+    """The private relay's policy as the manager writes it for `startup`, and a way to run it as strfry does."""
+    monkeypatch.setattr(LocalRelayManager, '_mode_dir', lambda self, mode: tmp_path / mode)
+    LocalRelayManager(startup)._write_mode_assets('private')
+    plugin = str(tmp_path / 'private' / 'write-policy.py')
+
+    def answer_to(pubkey, kind=34601, source='IP4', tags=(('d', 'a-label'),)):
+        event = {'id': 'e1', 'pubkey': pubkey, 'kind': kind, 'tags': [list(t) for t in tags]}
+        ran = subprocess.run(
+            [plugin], input=json.dumps({'type': 'new', 'event': event, 'sourceType': source}) + '\n',
+            capture_output=True, text=True, timeout=30)
+        return json.loads(ran.stdout)['action']
+    return answer_to
+
+
+def test_the_private_relay_admits_ingests_observation_from_ingests_key(tmp_path, monkeypatch):
+    answer_to = _policy_of(tmp_path, monkeypatch, IngestStartup())
+    assert answer_to(INGEST_KEY, 34601) == 'accept'
+
+
+def test_and_nothing_else_of_ingests_key(tmp_path, monkeypatch):
+    answer_to = _policy_of(tmp_path, monkeypatch, IngestStartup())
+    for kind in (34600, 10002, 1, 0, 30078):
+        assert answer_to(INGEST_KEY, kind) == 'reject', kind
+    # a relay sync does not bring in what a client could not post
+    assert answer_to(INGEST_KEY, 1, source='Sync') == 'reject'
+
+
+def test_kind_34601_of_a_stranger_is_still_refused(tmp_path, monkeypatch):
+    answer_to = _policy_of(tmp_path, monkeypatch, IngestStartup())
+    assert answer_to('0' * 64, 34601) == 'reject'
+    assert answer_to('cd' * 32, 34601) == 'reject'
+
+
+def test_the_owner_and_the_rest_of_the_policy_are_as_they_were(tmp_path, monkeypatch):
+    answer_to = _policy_of(tmp_path, monkeypatch, IngestStartup())
+    assert answer_to(DummyStartup.nostrPubkey, 34600) == 'accept'
+    assert answer_to('0' * 64, 10002) == 'accept'                       # the relay list is allowed
+    assert answer_to('0' * 64, 1, source='Sync') == 'accept'            # relay-to-relay sync
+
+
+def test_with_no_key_of_ingests_known_kind_34601_is_refused_of_anyone(tmp_path, monkeypatch):
+    answer_to = _policy_of(tmp_path, monkeypatch, DummyStartup())
+    assert answer_to(INGEST_KEY, 34601) == 'reject'
+    assert answer_to(DummyStartup.nostrPubkey, 34601) == 'accept'
+
+
+def test_ingests_key_is_in_the_policy_as_the_manager_was_given_it():
+    manager = LocalRelayManager(DummyStartup())
+    policy = manager._render_private_policy(DummyStartup.nostrPubkey, INGEST_KEY.upper())
+    assert INGEST_KEY in policy
+    compile(manager._render_private_policy(DummyStartup.nostrPubkey), 'policy', 'exec')
+    compile(policy, 'policy', 'exec')
+
+
+def test_a_key_of_ingests_that_arrives_later_is_in_the_next_policy_written(tmp_path, monkeypatch):
+    startup = DummyStartup()
+    monkeypatch.setattr(LocalRelayManager, '_mode_dir', lambda self, mode: tmp_path / mode)
+    manager = LocalRelayManager(startup)
+    manager._write_mode_assets('private')
+    assert INGEST_KEY not in (tmp_path / 'private' / 'write-policy.py').read_text()
+    startup.ingestPubkey = INGEST_KEY
+    manager._write_mode_assets('private')
+    assert INGEST_KEY in (tmp_path / 'private' / 'write-policy.py').read_text()

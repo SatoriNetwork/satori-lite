@@ -63,6 +63,8 @@ def neuron(harness, keys):  # noqa: F811
     h._networkPlanLock = asyncio.Lock()
     h._marketListeners, h._accessRequestListeners = {}, {}
     h.market = None
+    h.localRelay = mock.MagicMock()
+    h.localRelay.desired_mode.return_value = 'off'
     return h
 
 
@@ -219,6 +221,56 @@ class TestAsk:
         monkeypatch.setattr(start, 'logging', log)
         assert run(neuron._networkIngestAsk(SatoriNostrConfig)) is False
         log.warning.assert_called_once()
+
+
+class TestRelayPolicy:
+    """strfry reads its write policy only at start: a key of Ingest's that is new reloads the private relay's."""
+
+    def test_the_manager_is_given_the_key_ingests_answer_kept(self, neuron, server):
+        assert neuron.ingestPubkey is None
+        code(neuron)
+        run(neuron._networkIngestAsk(SatoriNostrConfig))
+        assert neuron.ingestPubkey == server.public
+
+    def test_a_new_key_reloads_the_relay_when_private_mode_is_on(self, neuron, server):
+        neuron.localRelay.desired_mode.return_value = 'private'
+        code(neuron)
+        run(neuron._networkIngestAsk(SatoriNostrConfig))
+        neuron.localRelay.ensure_state_async.assert_called_once_with()
+
+    @pytest.mark.parametrize('mode', ['off', 'public'])
+    def test_it_does_not_when_the_relay_is_not_private(self, neuron, server, mode):
+        neuron.localRelay.desired_mode.return_value = mode
+        code(neuron)
+        run(neuron._networkIngestAsk(SatoriNostrConfig))
+        neuron.localRelay.ensure_state_async.assert_not_called()
+
+    def test_the_same_key_again_reloads_nothing(self, neuron, server):
+        neuron.localRelay.desired_mode.return_value = 'private'
+        code(neuron)
+        for _ in range(3):
+            run(neuron._networkIngestAsk(SatoriNostrConfig))
+        neuron.localRelay.ensure_state_async.assert_called_once_with()
+
+    def test_another_key_reloads_it_again(self, neuron, server):
+        neuron.localRelay.desired_mode.return_value = 'private'
+        code(neuron)
+        run(neuron._networkIngestAsk(SatoriNostrConfig))
+        server.public = Keys.generate().public_key().to_hex()
+        run(neuron._networkIngestAsk(SatoriNostrConfig))
+        assert neuron.localRelay.ensure_state_async.call_count == 2
+
+    def test_an_answer_that_is_not_valid_reloads_nothing(self, neuron, server):
+        neuron.localRelay.desired_mode.return_value = 'private'
+        code(neuron)
+        server.override = (200, {'ingest': 'x'})
+        run(neuron._networkIngestAsk(SatoriNostrConfig))
+        neuron.localRelay.ensure_state_async.assert_not_called()
+
+    def test_no_code_no_ask_no_reload(self, neuron, server):
+        neuron.localRelay.desired_mode.return_value = 'private'
+        run(neuron._networkIngestAsk(SatoriNostrConfig))
+        neuron.localRelay.ensure_state_async.assert_not_called()
 
 
 class TestHourly:

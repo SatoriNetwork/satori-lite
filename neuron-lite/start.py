@@ -973,6 +973,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         known."""
         db = self.networkDB
         url = config.get().get('ingest url') or self.INGEST_URL
+        before = await asyncio.to_thread(ingest.ingest_pubkey, db)
         changed = None
         try:
             changed = await asyncio.to_thread(
@@ -980,6 +981,11 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         except Exception as e:
             logging.warning(f'Ingest: the directory was not read: {e}')
         key = await asyncio.to_thread(ingest.ingest_pubkey, db)
+        if key != before and await asyncio.to_thread(
+                self.localRelay.desired_mode) == 'private':
+            # The private relay lets Ingest's events in by its key, and
+            # strfry reads its write policy only at start.
+            self.localRelay.ensure_state_async()
         rows = [s for s in await asyncio.to_thread(db.get_all)
                 if key and s['provider_pubkey'] == key]
         relays = sorted({s['relay_url'] for s in rows if s['active']})
@@ -1014,6 +1020,12 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             task.cancel()
         self._networkIngestTask = asyncio.ensure_future(
             self._networkIngestFast(ConfigClass))
+
+    @property
+    def ingestPubkey(self) -> str | None:
+        """Ingest's key as its last valid answer gave it: the private relay's
+        write policy (LocalRelayManager) lets its observations in."""
+        return ingest.ingest_pubkey(self.networkDB)
 
     def ingestMakeCode(self) -> tuple:
         """A new identity code for OwnTracks, (username, password), from the
