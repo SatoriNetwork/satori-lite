@@ -869,6 +869,11 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 key=Key(self._networkSecretHex, self.nostrPubkey),
                 central=lambda: _IceFromCentral(self.server),
                 publish=self._networkSignal,
+                # Asked when a link needs them, not read now: `localRelay` and
+                # `networkDB` are the neuron's, and the Direct only calls these
+                # (the relay's url while it runs; whether a stream is private now).
+                relay=lambda: self.localRelay.local_url(),
+                withheld=lambda stream: self.networkDB.is_private_publication(stream),
                 **seam())
             self._directOff = None
         except ImportError as e:

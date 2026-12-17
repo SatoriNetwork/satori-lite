@@ -17,6 +17,7 @@ observations (kinds 34600 and 34601) of a stream, none addressed to anyone, none
 """
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 from websockets.asyncio.server import serve
@@ -24,6 +25,8 @@ from websockets.asyncio.server import serve
 from satorineuron import direct
 from satorineuron.direct import KIND_DATASTREAM_ANNOUNCE, KIND_DATASTREAM_DATA, select
 from tests.fake_direct import FAKE_CRYPTO, until
+from tests.test_direct_links import keys, neuron  # noqa: F401  (the fixtures: the harness as a neuron with keys)
+from tests.test_network_pipeline import harness  # noqa: F401
 from tests.test_direct import T0, again, announced, clock, net, own, rtc, tick  # noqa: F401  (the fixtures: parties over fake peer connections)
 
 
@@ -776,3 +779,33 @@ class TestRelayStoppedOrDropping:
         app.send(['REQ', 'f', {'kinds': [34601]}])
         await until(lambda: app.kinds('EOSE'))
         assert app.ids() == [e['id']]
+
+
+# ── start.py: what _networkDirectInit hands the Direct ───────────────
+
+class TestNeuronInit:
+    """`relay` and `withheld` are the neuron's own, asked when a link needs them (lazy: the harness has no `localRelay`, and a bound
+    attribute read in init would have left no Direct)."""
+
+    async def test_the_direct_gets_the_relay_and_withheld_of_the_neuron_and_is_still_made(self, neuron):
+        neuron._networkDirectInit()
+        assert isinstance(neuron._direct, direct.Direct)  # not 'failed': init read no attribute the harness lacks
+        assert neuron._directOff is None
+        assert callable(neuron._direct.relay) and callable(neuron._direct.withheld)
+
+    async def test_relay_follows_the_local_relay_manager_when_asked_not_when_made(self, neuron):
+        neuron._networkDirectInit()
+        neuron.localRelay = SimpleNamespace(local_url=lambda: 'ws://127.0.0.1:7777')  # set after init
+        assert neuron._direct.relay() == 'ws://127.0.0.1:7777'
+        neuron.localRelay = SimpleNamespace(local_url=lambda: None)
+        assert neuron._direct.relay() is None
+
+    async def test_withheld_is_the_network_dbs_private_publication(self, neuron):
+        neuron._networkDirectInit()
+        neuron.networkDB.add_publication('open-stream', privacy='public')
+        neuron.networkDB.add_publication('closed-stream', privacy='private')
+        assert neuron._direct.withheld('closed-stream') is True
+        assert neuron._direct.withheld('open-stream') is False
+        assert neuron._direct.withheld('never-heard-of') is False
+        neuron.networkDB.add_publication('open-stream', privacy='private')  # turned private later
+        assert neuron._direct.withheld('open-stream') is True
