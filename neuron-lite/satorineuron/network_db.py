@@ -1,5 +1,6 @@
 """Local SQLite storage for network datastream subscriptions."""
 
+import json
 import os
 import random
 import sqlite3
@@ -17,6 +18,10 @@ SQLITE_READ_RETRY_DELAY_SECONDS = 0.2
 # published to a relay, announced, or sent to Central.
 PUBLIC = 'public'
 PRIVATE = 'private'
+
+# A derived stream's output is one value a day: its publication's cadence label
+# (the engine reads the real cadence from the values' own times).
+DERIVED_CADENCE_SECONDS = 86400
 
 # Per-neuron cap to prevent a single node from overloading itself or the network.
 # Active user publications + active subscriptions cannot exceed this combined cap.
@@ -267,6 +272,14 @@ class NetworkDB:
                 "ALTER TABLE observations ADD COLUMN seq_num INTEGER")
             conn.execute(
                 "ALTER TABLE observations ADD COLUMN observed_at INTEGER")
+        # A derived stream reads its inputs by a range of observed_at (a day's
+        # points, the newest before it, the first after it): without this a
+        # backfill of N days scans the stream N times. It comes after the
+        # migration above, which adds the column to an older database.
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_obs_observed
+            ON observations(stream_name, provider_pubkey, observed_at)
+        """)
         # Migration: add round to observations (existing DBs). Only bridge
         # streams populate it: one on-chain write is one round, and the round
         # is the protocol's clock, so it is the natural idempotency key. Event
@@ -340,6 +353,37 @@ class NetworkDB:
                 conn.execute(
                     f"ALTER TABLE {table} "
                     f"ADD COLUMN privacy TEXT NOT NULL DEFAULT '{PUBLIC}'")
+        # A stream computed from other streams (satorineuron/derived,
+        # docs/derived-streams.md). Its output is an ordinary publication; this
+        # is only how it is derived. Inputs are a child table so "which derived
+        # streams read this stream" is one query.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS derived_streams (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                stream_name     TEXT NOT NULL UNIQUE,
+                provider_pubkey TEXT NOT NULL,
+                transform       TEXT NOT NULL,
+                params          TEXT NOT NULL,
+                tz_from         TEXT NOT NULL,
+                "trigger"       TEXT NOT NULL,
+                cursor          INTEGER,
+                active          INTEGER NOT NULL DEFAULT 1,
+                created_at      INTEGER NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS derived_inputs (
+                derived_id      INTEGER NOT NULL REFERENCES derived_streams(id),
+                position        INTEGER NOT NULL,
+                stream_name     TEXT NOT NULL,
+                provider_pubkey TEXT NOT NULL,
+                PRIMARY KEY (derived_id, position)
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_derived_inputs_stream
+            ON derived_inputs(stream_name, provider_pubkey)
+        """)
         # Small JSON blobs by key (the paid-stream market's state: 'market').
         conn.execute("""
             CREATE TABLE IF NOT EXISTS meta (
@@ -761,16 +805,60 @@ class NetworkDB:
                 (stream_name,))
         conn.commit()
 
-    def cascade_privacy(self, source_stream_name: str,
-                        source_provider_pubkey: str, privacy: str):
-        """Give every publication that predicts this stream, soft-deleted
-        ones too, the stream's privacy."""
+    def _set_publications_privacy(self, where: str, params: tuple,
+                                  privacy: str, turned: list) -> None:
+        """Give the publications matching `where` (soft-deleted ones too) this
+        privacy; the names of those that were public and no longer are go to
+        `turned`."""
         conn = self._get_conn()
+        turned_now = [] if privacy == PUBLIC else [r[0] for r in conn.execute(
+            f"SELECT stream_name FROM publications WHERE ({where}) "
+            f"AND privacy = ?", (*params, PUBLIC))]
         conn.execute(
-            "UPDATE publications SET privacy = ? "
-            "WHERE source_stream_name = ? AND source_provider_pubkey = ?",
-            (privacy, source_stream_name, source_provider_pubkey))
+            f"UPDATE publications SET privacy = ? WHERE {where}",
+            (privacy, *params))
+        turned.extend(turned_now)
+
+    def cascade_privacy(self, source_stream_name: str,
+                        source_provider_pubkey: str, privacy: str) -> list[str]:
+        """Give every publication that predicts this stream, soft-deleted
+        ones too, the stream's privacy.
+
+        A stream turning private also makes private every derived stream that
+        reads it, its prediction stream, and what reads those in turn. That
+        goes one way only: a stream turning public changes no derived stream,
+        for only the user's own act on a person's derived stream makes it
+        public. A level this code does not know is private, as everywhere.
+
+        Returns the names of the publications that were public and are now
+        private, so a caller can bring down what they put on the relays."""
+        conn = self._get_conn()
+        turned: list[str] = []
+        self._set_publications_privacy(
+            "source_stream_name = ? AND source_provider_pubkey = ?",
+            (source_stream_name, source_provider_pubkey), privacy, turned)
+        if privacy != PUBLIC:
+            seen = {(source_stream_name, source_provider_pubkey)}
+            reading = [(source_stream_name, source_provider_pubkey)]
+            while reading:
+                name, provider = reading.pop()
+                for out_name, out_provider in conn.execute(
+                        "SELECT d.stream_name, d.provider_pubkey "
+                        "FROM derived_streams d JOIN derived_inputs i "
+                        "ON i.derived_id = d.id "
+                        "WHERE i.stream_name = ? AND i.provider_pubkey = ?",
+                        (name, provider)).fetchall():
+                    if (out_name, out_provider) in seen:
+                        continue
+                    seen.add((out_name, out_provider))
+                    reading.append((out_name, out_provider))
+                    self._set_publications_privacy(
+                        "stream_name = ?", (out_name,), PRIVATE, turned)
+                    self._set_publications_privacy(
+                        "source_stream_name = ? AND source_provider_pubkey = ?",
+                        (out_name, out_provider), PRIVATE, turned)
         conn.commit()
+        return turned
 
     def is_private_publication(self, stream_name: str) -> bool:
         """Whether the publication is private. Soft-deleted rows count: a
@@ -985,37 +1073,178 @@ class NetworkDB:
 
     # ── Derived streams ──────────────────────────────────────────
 
-    def add_derived(self, stream_name, transform, inputs, params, tz_from, pubkey,
-                    trigger='day', name='', description=''):
-        raise NotImplementedError
+    def add_derived(self, stream_name, transform, inputs, params, tz_from,
+                    pubkey, trigger='day', name='', description=''):
+        """Register a stream computed from other streams. Returns row id.
 
-    def get_derived(self, stream_name):
-        raise NotImplementedError
+        inputs: [{'stream_name', 'provider_pubkey'}, ...], in position order.
+        params: only what differs from the transform's defaults (the caller,
+        derived.create, validates). tz_from: 'set' when the zone in params (or
+        the transform's own) is the person's, 'default' when it never was
+        known. pubkey is this neuron's key, the provider of the output.
 
-    def get_active_derived(self):
-        raise NotImplementedError
+        The output is an ordinary publication, written first, then its `_pred`,
+        then the row: a crash between leaves only a publication nothing
+        derives, which is harmless. The output is private if any input is
+        private or unknown, and one that was private stays private whatever
+        its inputs are now: only the user's own act makes it public. The
+        `_pred` is always private. A name that was removed is reactivated with
+        its cursor, so its windows go on with no gap and no repeat."""
+        privacy = self.derived_privacy(inputs, pubkey)
+        if self.is_private_publication(stream_name):
+            privacy = PRIVATE
+        self.add_publication(
+            stream_name, name=name, description=description,
+            cadence_seconds=DERIVED_CADENCE_SECONDS, privacy=privacy)
+        self.add_publication(
+            stream_name + '_pred',
+            name=f"Predictions for {name or stream_name}",
+            cadence_seconds=DERIVED_CADENCE_SECONDS,
+            source_stream_name=stream_name, source_provider_pubkey=pubkey,
+            privacy=PRIVATE)
+        conn = self._get_conn()
+        conn.execute("""
+            INSERT INTO derived_streams
+                (stream_name, provider_pubkey, transform, params, tz_from,
+                 "trigger", active, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+            ON CONFLICT(stream_name) DO UPDATE SET
+                active = 1,
+                provider_pubkey = excluded.provider_pubkey,
+                transform = excluded.transform,
+                params = excluded.params,
+                tz_from = excluded.tz_from,
+                "trigger" = excluded."trigger"
+        """, (stream_name, pubkey, transform,
+              json.dumps(params, sort_keys=True), tz_from, trigger,
+              int(time.time())))
+        derived_id = conn.execute(
+            "SELECT id FROM derived_streams WHERE stream_name = ?",
+            (stream_name,)).fetchone()[0]
+        conn.execute(
+            "DELETE FROM derived_inputs WHERE derived_id = ?", (derived_id,))
+        conn.executemany(
+            "INSERT INTO derived_inputs "
+            "(derived_id, position, stream_name, provider_pubkey) "
+            "VALUES (?, ?, ?, ?)",
+            [(derived_id, position, i['stream_name'], i['provider_pubkey'])
+             for position, i in enumerate(inputs)])
+        conn.commit()
+        return derived_id
 
-    def get_all_derived(self):
-        raise NotImplementedError
+    def _derived_rows(self, where: str = '1', params: tuple = ()) -> list[dict]:
+        """Derived rows with their params parsed and their inputs in position
+        order, by id."""
+        conn = self._get_conn()
+        rows = []
+        for r in conn.execute(
+                f"SELECT * FROM derived_streams WHERE {where} ORDER BY id",
+                params).fetchall():
+            row = dict(r)
+            row['params'] = json.loads(row['params'])
+            row['inputs'] = [
+                dict(i) for i in conn.execute(
+                    "SELECT stream_name, provider_pubkey FROM derived_inputs "
+                    "WHERE derived_id = ? ORDER BY position", (row['id'],))]
+            rows.append(row)
+        return rows
 
-    def set_derived_cursor(self, stream_name, cursor):
-        raise NotImplementedError
+    def get_derived(self, stream_name: str) -> dict | None:
+        """A derived stream by its output's name, deleted ones too, or None."""
+        rows = self._derived_rows("stream_name = ?", (stream_name,))
+        return rows[0] if rows else None
 
-    def set_derived_params(self, stream_name, params, tz_from=None):
-        raise NotImplementedError
+    def get_active_derived(self) -> list[dict]:
+        return self._derived_rows("active = 1")
 
-    def remove_derived(self, stream_name):
-        raise NotImplementedError
+    def get_all_derived(self) -> list[dict]:
+        """Every derived stream, soft-deleted ones too."""
+        return self._derived_rows()
 
-    def derived_privacy(self, inputs, pubkey):
-        raise NotImplementedError
+    def set_derived_cursor(self, stream_name: str, cursor: int):
+        """The UTC end of the last window looked at."""
+        conn = self._get_conn()
+        conn.execute(
+            "UPDATE derived_streams SET cursor = ? WHERE stream_name = ?",
+            (cursor, stream_name))
+        conn.commit()
 
-    def has_round(self, stream_name, provider_pubkey, round_num):
-        raise NotImplementedError
+    def set_derived_params(self, stream_name: str, params: dict,
+                           tz_from: str = None):
+        """Replace the params (the cursor stays, so a new zone starts at the
+        next window); tz_from only when given."""
+        conn = self._get_conn()
+        conn.execute(
+            "UPDATE derived_streams SET params = ?, "
+            "tz_from = COALESCE(?, tz_from) WHERE stream_name = ?",
+            (json.dumps(params, sort_keys=True), tz_from, stream_name))
+        conn.commit()
 
-    def observed_range(self, stream_name, provider_pubkey, lo=None, hi=None,
-                       newest_first=False, limit=None):
-        raise NotImplementedError
+    def remove_derived(self, stream_name: str):
+        """Soft-delete a derived stream; its cursor stays."""
+        conn = self._get_conn()
+        conn.execute(
+            "UPDATE derived_streams SET active = 0 WHERE stream_name = ?",
+            (stream_name,))
+        conn.commit()
+
+    def derived_privacy(self, inputs: list[dict], pubkey: str) -> str:
+        """The privacy of a stream derived from `inputs`: private if any input
+        is private, if one is unknown, if there is none or if a level is not
+        one this code knows (fail closed). An input is known by a subscription
+        row (an unsubscribed one keeps its privacy) or, when its provider is
+        this neuron (`pubkey`), a publication row."""
+        if not inputs:
+            return PRIVATE
+        conn = self._get_conn()
+        for i in inputs:
+            levels = [r[0] for r in conn.execute(
+                "SELECT privacy FROM subscriptions "
+                "WHERE stream_name = ? AND provider_pubkey = ?",
+                (i['stream_name'], i['provider_pubkey']))]
+            if i['provider_pubkey'] == pubkey:
+                levels += [r[0] for r in conn.execute(
+                    "SELECT privacy FROM publications WHERE stream_name = ?",
+                    (i['stream_name'],))]
+            if not levels or any(level != PUBLIC for level in levels):
+                return PRIVATE
+        return PUBLIC
+
+    def has_round(self, stream_name: str, provider_pubkey: str,
+                  round_num: int) -> bool:
+        """Whether a value saved under this round is held."""
+        return self._get_conn().execute(
+            "SELECT 1 FROM observations WHERE stream_name = ? "
+            "AND provider_pubkey = ? AND round = ? LIMIT 1",
+            (stream_name, provider_pubkey, round_num)).fetchone() is not None
+
+    def observed_range(self, stream_name: str, provider_pubkey: str,
+                       lo: int = None, hi: int = None,
+                       newest_first: bool = False,
+                       limit: int = None) -> list[tuple]:
+        """(observed_at, value) of the stream's points with `lo` <= observed_at
+        < `hi` (either may be left out), oldest first or newest first, at most
+        `limit`. A point with no observed_at is not read. Two points in one
+        second come in the order they were stored. Goes through
+        idx_obs_observed: a read never scans the stream."""
+        sql = ("SELECT observed_at, value FROM observations "
+               "WHERE stream_name = ? AND provider_pubkey = ?")
+        args = [stream_name, provider_pubkey]
+        if lo is not None:
+            sql += " AND observed_at >= ?"
+            args.append(lo)
+        if hi is not None:
+            sql += " AND observed_at < ?"
+            args.append(hi)
+        if lo is None and hi is None:
+            sql += " AND observed_at IS NOT NULL"
+        sql += (" ORDER BY observed_at DESC, id DESC" if newest_first
+                else " ORDER BY observed_at, id")
+        if limit is not None:
+            sql += " LIMIT ?"
+            args.append(limit)
+        return [(r[0], r[1])
+                for r in self._get_conn().execute(sql, args).fetchall()]
 
     # ── Access Requests (producer side) ───────────────────────────
 

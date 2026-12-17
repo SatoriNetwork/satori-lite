@@ -552,11 +552,25 @@ class TestCascade:
         assert pub_privacy(db, KM) == 'private'
 
     def test_the_cascade_names_what_it_took_from_public_to_private(self, db):
-        """So a caller can bring down what a public output put on the relays."""
+        """So a caller can bring down what a public output put on the relays. The prediction stream is private from
+        the start, so a public output alone names only itself."""
         subscribe(db, privacy='public')
         derived.create(db, 'km_moved', [inp()], ME, KM)
-        assert sorted(db.cascade_privacy(LOC, INGEST, 'private')) == sorted([KM, KM + '_pred'])
+        assert db.cascade_privacy(LOC, INGEST, 'private') == [KM]
         assert db.cascade_privacy(LOC, INGEST, 'private') == [], 'nothing left to turn'
+
+    def test_a_prediction_stream_the_user_made_public_is_named_too(self, db):
+        subscribe(db, privacy='public')
+        derived.create(db, 'km_moved', [inp()], ME, KM)
+        db.cascade_privacy(KM, ME, 'public')  # the user's own act on the output: what predicts it follows
+        assert pub_privacy(db, KM + '_pred') == 'public'
+        assert sorted(db.cascade_privacy(LOC, INGEST, 'private')) == sorted([KM, KM + '_pred'])
+
+    def test_what_is_named_goes_through_a_derived_stream_of_a_derived_stream(self, db):
+        subscribe(db, privacy='public')
+        derived.create(db, 'km_moved', [inp()], ME, KM)
+        db.add_derived('total', 'km_moved', [inp(KM, ME)], {}, 'set', ME)
+        assert sorted(db.cascade_privacy(LOC, INGEST, 'private')) == sorted([KM, 'total'])
 
     def test_a_cascade_with_no_derived_stream_reading_it_changes_the_publications_it_always_did(self, db):
         db.add_publication('pred', source_stream_name=LOC, source_provider_pubkey=INGEST, privacy='public')
