@@ -59,7 +59,8 @@
 .ml-further { color: #dc3545; }
 [data-theme="dark"] .ml-closer, :root:not([data-theme="light"]) .ml-closer { color: #4ade80; }
 [data-theme="dark"] .ml-further, :root:not([data-theme="light"]) .ml-further { color: #ff6b7a; }
-.ml-name { overflow-wrap: anywhere; }
+.ml-name { font-weight: 600; overflow-wrap: anywhere; }
+.ml-way-title { font-weight: 600; }
 .ml-empty-ways { display: flex; flex-wrap: wrap; gap: 1.25rem; }
 .ml-empty-way { flex: 1 1 240px; }
 </style>
@@ -103,11 +104,11 @@
       </p>
       <div class="ml-empty-ways mb-3">
         <div class="ml-empty-way">
-          <div class="fw-600 mb-1">Show my code</div>
+          <div class="ml-way-title mb-1">Show my code</div>
           <div class="small">Send your phone's places and battery from OwnTracks, the app on your phone.</div>
         </div>
         <div class="ml-empty-way">
-          <div class="fw-600 mb-1">Connect my agent</div>
+          <div class="ml-way-title mb-1">Connect my agent</div>
           <div class="small">Your agent can read your streams and log a value to one of its own: ask it to log a value, like "lunch, a burrito".</div>
         </div>
       </div>
@@ -162,7 +163,7 @@ function renderStream(s) {
   const tone = a.state === 'closer' ? 'ml-closer' : a.state === 'further' ? 'ml-further' : '';
   const accuracy = column('Past accuracy', a.headline, a.detail, !scored, tone);
   return `<div class="card mb-3">
-    <div class="card-header"><span class="fw-600 ml-name">${esc(s.stream)}</span></div>
+    <div class="card-header"><span class="ml-name">${esc(s.stream)}</span></div>
     <div class="card-body"><div class="row g-3">${latest}${next}${accuracy}</div></div>
   </div>`;
 }
