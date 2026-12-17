@@ -33,7 +33,8 @@ CHECK_HISTORY = 5000
 # Under CHECK_MIN_ROWS answered values the check is made on a short stream's
 # own past: from SHORT_MIN_VALUES values (with a horizon, as many answered
 # ones as that many values give with none), over the newest CHECK_FORECASTS
-# forecasts, each from at least SHORT_MIN_PREFIX values (ETS fits from 5), and
+# forecasts, each from at least SHORT_MIN_PREFIX values (ETS fits from 5) and
+# made as a live turn makes it, by a fit on those values (_eachFitAnew), and
 # the forecast must be lower than the last value's in SHORT_MIN_WIN_SHARE of
 # them as well as CHECK_MAX_ERROR in all. What it gives on real daily series
 # (how often it passes, how the forecasts then compare with the last value) is
@@ -43,6 +44,20 @@ SHORT_MIN_PREFIX = 5
 SHORT_MIN_WIN_SHARE = 0.60
 
 
+def _eachFitAnew(model: "ModelAdapter", frames: list, horizonSeconds: Optional[int]) -> list:
+    """What a live turn makes from each of the frames, as numbers: the model
+    fitted on the frame, then its forecast. A turn fits anew on every new
+    value, and fit() trains from no earlier state (the same values give the
+    same model), so a forecast does not lean on the one before it, as one
+    that extends a cached state (ETS's, by up to 16 values) would. The model
+    is left as the last frame's fit made it: pass a copy."""
+    forecasts = []
+    for frame in frames:
+        model.fit(data=frame, horizonSeconds=horizonSeconds)
+        forecasts.append(float(model.predict(data=frame, horizonSeconds=horizonSeconds)['pred'].iloc[0]))
+    return forecasts
+
+
 def beatsLastValue(model: "ModelAdapter", data: pd.DataFrame, horizonSeconds: Optional[int]) -> bool:
     """
     The check for a model that does not check itself (ModelAdapter.checksItself).
@@ -50,7 +65,9 @@ def beatsLastValue(model: "ModelAdapter", data: pd.DataFrame, horizonSeconds: Op
     values up to its own (the last CHECK_HISTORY of them), spread over the
     newest half of the answered values. Under CHECK_MIN_ROWS answered values
     they are the newest ones, each from at least SHORT_MIN_PREFIX values, and
-    each is a part of its own (the check of a short stream); under
+    each is a part of its own (the check of a short stream), made as a live
+    turn makes it: a fit on those values, then the forecast (_eachFitAnew);
+    from CHECK_MIN_ROWS on, the model's own state forecasts them all. Under
     SHORT_MIN_VALUES - 1 answered values the answer is False.
     The answer is what a forecast is judged against: the next value or, with a
     horizon, the first value at or after the top of the clock hour plus the
@@ -65,11 +82,13 @@ def beatsLastValue(model: "ModelAdapter", data: pd.DataFrame, horizonSeconds: Op
             times.dt.floor('H') + pd.Timedelta(seconds=horizonSeconds)))
     answered = np.flatnonzero(answer < len(data))
     if len(answered) >= CHECK_MIN_ROWS:
+        fitAnew = False
         picked = answered[np.linspace(
             len(answered) // 2, len(answered) - 1, CHECK_FORECASTS).astype(int)]
         periods = np.array_split(picked, CHECK_PERIODS)
         winsNeeded = CHECK_MIN_WINS
     elif len(answered) >= SHORT_MIN_VALUES - 1:
+        fitAnew = True
         picked = answered[answered + 1 >= SHORT_MIN_PREFIX][-CHECK_FORECASTS:]
         periods = np.array_split(picked, len(picked))
         # whole numbers: 60 percent of 25 is 15 (0.6 * 25 may not be)
@@ -77,9 +96,11 @@ def beatsLastValue(model: "ModelAdapter", data: pd.DataFrame, horizonSeconds: Op
     else:
         return False
     # Every forecast is asked for first: a model that can make them in one
-    # call does (ModelAdapter.predictMany).
-    forecasts = iter(model.predictMany(
-        [data.iloc[max(0, row + 1 - CHECK_HISTORY):row + 1] for row in picked], horizonSeconds))
+    # call does (ModelAdapter.predictMany), but not one that fits anew on each.
+    frames = [data.iloc[max(0, row + 1 - CHECK_HISTORY):row + 1] for row in picked]
+    forecasts = iter(
+        _eachFitAnew(model, frames, horizonSeconds) if fitAnew
+        else model.predictMany(frames, horizonSeconds))
     error, lastValueError, wins = 0.0, 0.0, 0
     for period in periods:
         periodError, periodLast = 0.0, 0.0

@@ -782,6 +782,25 @@ class _Told(ModelAdapter):
         return pd.DataFrame({'pred': [answer + self.off * (last - answer)]})
 
 
+class _Cached(_Told):
+    """Forecasts the answer only from a fit on exactly the values it is asked about, as an ETS whose cached state
+    ends where its fit did; after any other fit (or none) it is 50 off, as a cache extended over the values that
+    came after it would be. Keeps its fits."""
+
+    def __init__(self, answers):
+        super().__init__(answers)
+        self.fitted, self.fits = None, []
+
+    def fit(self, data, horizonSeconds=None, **kwargs):
+        self.fitted = len(data)
+        self.fits.append((len(data), horizonSeconds))
+        return TrainingResult(1, self)
+
+    def predict(self, data, horizonSeconds=None, **kwargs):
+        out = super().predict(data, horizonSeconds)
+        return out if self.fitted == len(data) else out + 50
+
+
 class TestCheckAgainstTheLastValue:
     """interface.beatsLastValue: for an adapter that does not check itself (ETS, TimesFM)."""
 
@@ -827,6 +846,12 @@ class TestCheckAgainstTheLastValue:
         model = _Told(self._answers(data, DAY))
         assert beatsLastValue(model, data, DAY) is True and len(model.seen) == 40
         assert model.seen[0] == 201 and model.seen[-1] == 400       # over the newest half: 201 to 400
+
+    def test_from_400_answered_values_no_forecast_is_refitted(self):
+        data = _daily(_walk(6, 401))            # 400 have an answer: the long check keeps the model's own state
+        model = _Cached(self._answers(data, None))
+        assert beatsLastValue(model, data, None) is False       # (a forecast not from its own fit is 50 off)
+        assert model.fits == [] and len(model.seen) == 40
 
     def test_a_forecast_is_made_from_at_most_the_last_5000_values(self):
         data = _hourly(_walk(9, 12000))
@@ -892,6 +917,46 @@ class TestCheckOnAShortStream:
         model = _Told(self._answers(data))
         assert beatsLastValue(model, data, None) is True
         assert model.seen == list(range(values - forecasts, values))    # from 5 values up to the last but one's answer
+
+    @pytest.mark.parametrize('values, forecasts', [(30, 25), (100, 40), (399, 40)])
+    @pytest.mark.parametrize('fitted_first', [True, False])
+    def test_each_forecast_is_what_a_live_turn_makes_from_its_values_a_fit_on_them_and_then_its_forecast(
+            self, values, forecasts, fitted_first):
+        # Not the cache of an earlier forecast: ETS extends one by up to 16 values, so one origin's forecast would
+        # depend on the one before it, and a live turn fits anew on every new value.
+        data = _daily(_walk(4, values))
+        model = _Cached(self._answers(data))
+        if fitted_first:
+            model.fit(data)                     # the check is given a model fitted on all the values
+        assert beatsLastValue(model, data, None) is True
+        assert model.fits[fitted_first:] == [(n, None) for n in range(values - forecasts, values)]
+
+    def test_each_is_fitted_at_the_horizon_a_live_turn_fits_at(self):
+        data = _hourly(_walk(4, 124))           # 100 have an answer a day on; the newest 40 are checked
+        model = _Cached(TestCheckAgainstTheLastValue._answers(data, DAY))
+        assert beatsLastValue(model, data, DAY) is True
+        assert model.fits == [(n, DAY) for n in range(61, 101)]
+
+    @pytest.mark.parametrize('values', [30, 100])
+    @pytest.mark.parametrize('fitted_first', [True, False])
+    def test_the_real_ets_forecasts_each_origin_as_a_fresh_fit_on_its_values_would(self, values, fitted_first):
+        made = []
+
+        class Spy(ETSAdapter):
+            def predict(self, data, horizonSeconds=None, **kwargs):
+                out = super().predict(data, horizonSeconds, **kwargs)
+                made.append((len(data), float(out['pred'].iloc[0])))
+                return out
+        data = _daily(_level(3, values) + np.arange(values) % 7)
+        spy = Spy()
+        if fitted_first:
+            spy.fit(data=data)
+        beatsLastValue(spy, data, None)
+        assert [n for n, _ in made] == list(range(values - min(40, values - 5), values))
+        for n, forecast in made:
+            fresh = ETSAdapter()
+            fresh.fit(data=data.iloc[:n])
+            assert forecast == fresh.predict(data=data.iloc[:n])['pred'].iloc[0], n
 
     @pytest.mark.parametrize('values, wins, passes', [
         (30, 14, False), (30, 15, True), (30, 25, True), (45, 23, False), (45, 24, True), (100, 23, False), (100, 24, True),
