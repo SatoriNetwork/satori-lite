@@ -104,7 +104,8 @@ def _fingerprint() -> Optional[str]:
     hexed = raw.replace(":", "")
     if not re.fullmatch(r"[0-9a-fA-F]{64}", hexed):
         raise NeuronError("SATORI_NEURON_FINGERPRINT is not a SHA-256 fingerprint: it is 64 hex digits, with or "
-                          "without colons, as the neuron shows it on its /remote-access page. Nothing was sent.")
+                          "without colons: the neuron logs it at start, and its /remote-access page says how to read it. Nothing "
+                          "was sent.")
     return hexed.lower()
 
 
@@ -157,8 +158,9 @@ def _session(address: str, fingerprint: Optional[str]) -> requests.Session:
                           "Nothing was sent.")
     if parts.scheme == "https" and not fingerprint and not loopback:
         raise NeuronError(f"The neuron at {address} is not on this computer and its certificate is its own, so it "
-                          "cannot be checked without its fingerprint. Set SATORI_NEURON_FINGERPRINT to the "
-                          "SHA-256 the neuron shows on its /remote-access page. Nothing was sent.")
+                          "cannot be checked without its fingerprint. Set SATORI_NEURON_FINGERPRINT to its certificate's "
+                          "SHA-256: the neuron logs it at start, and its /remote-access page says how to read it. "
+                          "Nothing was sent.")
     session = requests.Session()
     session.trust_env = False        # no proxy and no .netrc: the token goes to the address and nowhere else
     if parts.scheme == "https":

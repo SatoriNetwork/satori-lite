@@ -49,7 +49,7 @@ claude mcp add satori -e SATORI_NEURON_URL=<address> -e SATORI_AGENT_TOKEN=<toke
 |---|---|
 | `SATORI_AGENT_TOKEN` | the token from "Connect my agent". Blank: no request is made. A new token cuts off the one before it |
 | `SATORI_NEURON_URL` | the neuron's address: `https://localhost:24601` when left out. Scheme, host and port, nothing else |
-| `SATORI_NEURON_FINGERPRINT` | the neuron's certificate SHA-256, 64 hex digits (colons and case do not matter): the one the neuron logs at start and shows on its `/remote-access` page |
+| `SATORI_NEURON_FINGERPRINT` | the neuron's certificate SHA-256, 64 hex digits (colons and case do not matter): the neuron logs it at start, and its `/remote-access` page says how to read it |
 | `SATORI_MCP_TIMEOUT` | seconds a read waits for the neuron (30 when left out). A log waits 130 s: the neuron may be training |
 
 Nothing else is read. Settings are read at each call, and the token is never printed.
