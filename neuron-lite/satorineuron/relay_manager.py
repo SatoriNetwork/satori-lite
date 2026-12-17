@@ -174,6 +174,15 @@ class LocalRelayManager:
         }
         return status
 
+    def local_url(self) -> str | None:
+        """The websocket URL, on this machine, of the relay that runs, or None: what a direct link pipes to. The private mode
+        first, as `status()` names it. Only whether the process is alive: `status()` also probes the relay over HTTP (seconds), and
+        a link asks this on the event loop for each REQ."""
+        for mode in ('private', 'public'):
+            if self._is_process_alive(self._read_pid(mode)):
+                return f'ws://127.0.0.1:{self._runtime_port(mode)}'
+        return None
+
     def _ensure_state_locked(self) -> dict[str, Any]:
         self._refresh_ports()
         mode = self.desired_mode()

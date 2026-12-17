@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import urllib.request
 from unittest.mock import patch
 
 from satorineuron.relay_manager import LocalRelayManager
@@ -225,3 +226,59 @@ def test_a_key_of_ingests_that_arrives_later_is_in_the_next_policy_written(tmp_p
     startup.ingestPubkey = INGEST_KEY
     manager._write_mode_assets('private')
     assert INGEST_KEY in (tmp_path / 'private' / 'write-policy.py').read_text()
+
+
+def _alive_pid(tmp_path, monkeypatch, *modes, dead=()):
+    """A manager whose given modes have a pid file: a real `sleep` child for each of `modes`, a finished process's for `dead`."""
+    import sys
+    monkeypatch.setattr(LocalRelayManager, '_mode_dir', lambda self, mode: tmp_path / mode)
+    manager = LocalRelayManager(DummyStartup())
+    children = []
+    for mode in (*modes, *dead):
+        manager._ensure_mode_dir(mode)
+        child = subprocess.Popen([sys.executable, '-c', 'pass' if mode in dead else 'import time; time.sleep(60)'])
+        children.append(child)
+        if mode in dead:
+            child.wait()
+        manager._write_pid(mode, child.pid)
+    return manager, children
+
+
+def test_local_url_is_the_ws_address_of_the_relay_that_runs(tmp_path, monkeypatch):
+    manager, children = _alive_pid(tmp_path, monkeypatch, 'public')
+    try:
+        assert manager.local_url() == f'ws://127.0.0.1:{manager.default_public_port}'
+    finally:
+        for child in children:
+            child.kill()
+            child.wait()
+
+
+def test_local_url_names_the_private_relay_when_both_run_as_status_does(tmp_path, monkeypatch):
+    manager, children = _alive_pid(tmp_path, monkeypatch, 'public', 'private')
+    try:
+        assert manager.local_url() == f'ws://127.0.0.1:{manager.default_private_port}'
+    finally:
+        for child in children:
+            child.kill()
+            child.wait()
+
+
+def test_local_url_is_none_with_no_relay_a_dead_pid_or_no_pid_file(tmp_path, monkeypatch):
+    manager, children = _alive_pid(tmp_path, monkeypatch)
+    assert manager.local_url() is None  # no pid files
+    manager, children = _alive_pid(tmp_path, monkeypatch, dead=('private', 'public'))
+    assert manager.local_url() is None  # a relay that exited
+
+
+def test_local_url_does_not_probe_the_relay(tmp_path, monkeypatch):
+    """It is asked on the event loop for each REQ: a pid check and nothing over the network."""
+    manager, children = _alive_pid(tmp_path, monkeypatch, 'private')
+    try:
+        monkeypatch.setattr(LocalRelayManager, '_service_status', lambda self, mode: (_ for _ in ()).throw(AssertionError('probed')))
+        monkeypatch.setattr(urllib.request, 'urlopen', lambda *a, **k: (_ for _ in ()).throw(AssertionError('probed')))
+        assert manager.local_url() is not None
+    finally:
+        for child in children:
+            child.kill()
+            child.wait()
