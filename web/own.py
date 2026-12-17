@@ -318,8 +318,8 @@ def _refused_stream(db, stream, pub):
     private, the person's own, and filled by no one else is: not a deleted one, a derived one, a public one, one that
     predicts another, nor one the neuron fetches from an address (a data source with none is a manual stream)."""
     if not pub['active']:
-        raise _Refused(f'{stream} was deleted: the person chose that, so it is not made again. Log to another name, '
-                       'or the person makes it again on the Pub/Sub page.')
+        raise _Refused(f'{stream} was deleted: the person chose that, so it is not made again. Pick another name, or '
+                       'the person makes it again on the Pub/Sub page.')
     derived = db.get_derived(stream)
     if derived and derived['active']:
         raise _Refused(f'{stream} is a derived stream: the neuron computes it from other streams. Log to a stream of '

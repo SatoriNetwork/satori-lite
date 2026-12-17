@@ -813,7 +813,7 @@
     }
 
     /* ── Data Source Form ───────────────────────────────── */
-    #dataSourceForm, #ingestPanel {
+    #dataSourceForm, #ingestPanel, #agentPanel {
         background: var(--bg-secondary);
         border: 1px solid var(--border-color) !important;
         border-radius: 10px;
@@ -826,6 +826,12 @@
     /* the code's values are long and typed by hand on a phone: each wraps inside its box (anywhere), whole */
     .ds-field.ingest-fields textarea.form-control { font-family: var(--bs-font-monospace, monospace); resize: none; overflow: hidden;
         white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all; }
+    /* Connect my agent: the token and the line to paste are long and wrap as the code's values do; the error is the panel's own */
+    .agent-field-row { display: flex; align-items: flex-start; gap: 0.5rem; margin-bottom: 0.75rem; }
+    .agent-field-row textarea { flex: 1 1 auto; min-width: 0; font-family: var(--bs-font-monospace, monospace); resize: none; overflow: hidden;
+        white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all; }
+    #agentError { display: block; margin-top: 0.5rem; font-size: 0.75rem; color: #dc3545; }
+    #agentError:empty { display: none; }
     .ingest-new { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; margin-top: 1rem; }
     .ds-form-header {
         display: flex;
@@ -2058,6 +2064,7 @@
                         <div class="d-flex flex-wrap gap-2">
                             <button class="btn btn-sm btn-outline-primary" onclick="resetDataSourceForm(); toggleDataSourceForm()">New Data Source</button>
                             <button class="btn btn-sm btn-outline-primary" onclick="toggleIngestPanel()">Show my code</button>
+                            <button class="btn btn-sm btn-outline-primary" onclick="toggleAgentPanel()">Connect my agent</button>
                             <button class="btn btn-sm btn-outline-success" onclick="downloadCsvTemplate()">CSV Template</button>
                             <label class="btn btn-sm btn-outline-success mb-0">
                                 Upload CSV
@@ -2105,6 +2112,51 @@
                             <span id="ingestError" class="ds-error"></span>
                         </div>
                     </div><!-- /ingestPanel -->
+
+                    <!-- Connect my agent: an agent on this computer reads the streams and logs a value to a private one -->
+                    <div id="agentPanel" style="display: none;" class="mb-3">
+                        <div class="ds-form-header">
+                            <span class="ds-form-title">
+                                <i class="material-icons">smart_toy</i>
+                                <span>Your agent</span>
+                            </span>
+                            <button class="ds-close-btn" onclick="toggleAgentPanel(false)" title="Close">
+                                <i class="material-icons">close</i>
+                            </button>
+                        </div>
+                        <div class="ds-form-body">
+                            <p class="small text-muted">
+                                Let an agent on this computer (Claude Code, say) read your streams and what was forecast of them,
+                                and log a value to a private stream of yours ("lunch, a burrito"). It reaches this neuron only,
+                                with a token you make here, and what it logs stays on this neuron.
+                            </p>
+                            <p class="small mb-2" id="agentState">Looking for a token...</p>
+                            <div class="ingest-new mt-0">
+                                <button id="agentMake" class="btn btn-sm btn-primary" onclick="makeAgentToken(this)">Make a token</button>
+                                <button id="agentRevoke" class="btn btn-sm btn-outline-danger" style="display: none;" onclick="revokeAgentToken(this)">Revoke the token</button>
+                                <small id="agentNote" class="text-muted" style="display: none;">A new token cuts off the agent holding the old one: set that agent up again.</small>
+                            </div>
+                            <div id="agentShown" style="display: none;" class="mt-3">
+                                <p class="small text-muted">
+                                    This token is shown once. Copy the line into a terminal on this computer (put the path of
+                                    the MCP server in it), or keep the token: it cannot be shown again, only replaced.
+                                </p>
+                                <div class="ds-field">
+                                    <label for="agentToken">Agent token</label>
+                                    <div class="agent-field-row">
+                                        <textarea id="agentToken" class="form-control" rows="1" readonly onclick="this.select()"></textarea>
+                                        <button class="btn btn-sm btn-outline-secondary" onclick="copyAgentField('agentToken', 'Token')">Copy</button>
+                                    </div>
+                                    <label for="agentLine">Add it to Claude Code</label>
+                                    <div class="agent-field-row">
+                                        <textarea id="agentLine" class="form-control" rows="2" readonly onclick="this.select()"></textarea>
+                                        <button class="btn btn-sm btn-outline-secondary" onclick="copyAgentField('agentLine', 'Line')">Copy</button>
+                                    </div>
+                                </div>
+                            </div>
+                            <span id="agentError"></span>
+                        </div>
+                    </div><!-- /agentPanel -->
 
                     <!-- New / Edit Data Source Form -->
                     <div id="dataSourceForm" style="display: none;" class="mb-3">
@@ -3991,21 +4043,113 @@
 
     function newIngestCode(btn) { return showIngestCode('/api/ingest/code/new', btn); }
 
+    // ── Connect my agent ──────────────────────────────────────
+    // The token is in the answer that makes it and nowhere else (the neuron keeps its hash): this page holds it
+    // only while the panel is open.
+    function toggleAgentPanel(forceShow) {
+        const panel = document.getElementById('agentPanel');
+        const show = forceShow === undefined ? panel.style.display === 'none' : forceShow;
+        panel.style.display = show ? 'block' : 'none';
+        if (show) { showAgentState(); return; }
+        // closed: the token leaves the page
+        document.getElementById('agentToken').value = '';
+        document.getElementById('agentLine').value = '';
+        document.getElementById('agentShown').style.display = 'none';
+        document.getElementById('agentError').textContent = '';
+    }
+
+    function setAgentIssued(issued) {
+        document.getElementById('agentState').textContent = issued
+            ? 'A token is made. An agent holding it reads your streams and logs to a private one.'
+            : 'No token yet: no agent can reach this neuron.';
+        document.getElementById('agentMake').textContent = issued ? 'Make a new token' : 'Make a token';
+        document.getElementById('agentRevoke').style.display = issued ? '' : 'none';
+        document.getElementById('agentNote').style.display = issued ? '' : 'none';
+    }
+
+    async function showAgentState() {
+        const error = document.getElementById('agentError');
+        error.textContent = '';
+        try {
+            const resp = await fetch('/api/agent-token');
+            const data = await resp.json();
+            if (!resp.ok) { error.textContent = data.error || 'The token\'s state could not be read.'; return; }
+            setAgentIssued(data.issued === true);
+        } catch (err) {
+            error.textContent = 'The token\'s state could not be read.';
+        }
+    }
+
+    // what to type in a terminal on this computer: the neuron's address (this page's) and the token it gave
+    function agentLineFor(token) {
+        return 'claude mcp add satori -e SATORI_NEURON_URL=' + location.origin + ' -e SATORI_AGENT_TOKEN=' + token +
+            ' -- python /path/to/satori_mcp_server.py';
+    }
+
+    async function makeAgentToken(btn) {
+        const error = document.getElementById('agentError');
+        error.textContent = '';
+        btn.disabled = true;
+        try {
+            const resp = await fetch('/api/agent-token', {method: 'POST'});
+            const data = await resp.json();
+            if (!resp.ok) { error.textContent = data.error || 'No token could be made.'; return; }
+            document.getElementById('agentToken').value = data.token;
+            document.getElementById('agentLine').value = agentLineFor(data.token);
+            document.getElementById('agentShown').style.display = 'block';
+            setAgentIssued(true);
+            fitAgentFields();
+        } catch (err) {
+            error.textContent = 'No token could be made.';
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    async function revokeAgentToken(btn) {
+        const error = document.getElementById('agentError');
+        error.textContent = '';
+        btn.disabled = true;
+        try {
+            const resp = await fetch('/api/agent-token', {method: 'DELETE'});
+            const data = await resp.json();
+            if (!resp.ok) { error.textContent = data.error || 'The token could not be revoked.'; return; }
+            document.getElementById('agentToken').value = '';
+            document.getElementById('agentLine').value = '';
+            document.getElementById('agentShown').style.display = 'none';
+            setAgentIssued(false);
+        } catch (err) {
+            error.textContent = 'The token could not be revoked.';
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    function copyAgentField(id, what) {
+        const value = document.getElementById(id).value;
+        if (!value) return;
+        satoriCopy(value).then((ok) => ok
+            ? showToast(what + ' copied to clipboard')
+            : showToast('Could not copy. Select the ' + what.toLowerCase() + ' and copy it by hand.', true));
+    }
+
     // the person's time zone, as their browser has it (an IANA name), or undefined where it gives none
     function browserZone() {
         try { return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined; } catch (e) { return undefined; }
     }
 
     // each value's box as tall as its wrapped text: one line where it fits, more at phone width
-    function fitIngestFields() {
-        ['ingestUsername', 'ingestPassword'].forEach(id => {
+    function fitBoxes(ids) {
+        ids.forEach(id => {
             const box = document.getElementById(id);
             if (!box.offsetParent) return;  // the panel is shut: nothing to measure
             box.style.height = 'auto';
             box.style.height = box.scrollHeight + 2 + 'px';  // + the border
         });
     }
-    window.addEventListener('resize', fitIngestFields);
+    function fitIngestFields() { fitBoxes(['ingestUsername', 'ingestPassword']); }
+    function fitAgentFields() { fitBoxes(['agentToken', 'agentLine']); }
+    window.addEventListener('resize', () => { fitIngestFields(); fitAgentFields(); });
 
     function toggleDataSourceForm(forceShow) {
         const form = document.getElementById('dataSourceForm');
