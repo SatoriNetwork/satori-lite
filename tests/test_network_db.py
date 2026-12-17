@@ -940,3 +940,56 @@ class TestPrivacy:
     def test_a_subscription_is_matched_on_its_provider(self, db, sample_stream):
         db.subscribe({**sample_stream, 'privacy': 'private'}, 'wss://r')
         assert not db.is_private_subscription('btc-price', 'another-provider')
+
+
+# ── The refusals three routes and the log route share ─────────────
+
+
+class TestSharedRefusals:
+    """`stream_cap_refusal` and `foreign_prediction_refusal`: the one place each sentence lives (the subscribe, predict,
+    data-source and derived routes and the agent's log route say them through these)."""
+
+    def test_the_cap_is_not_reached_below_the_total(self, db, sample_stream, monkeypatch):
+        db.add_publication('a')
+        db.subscribe(sample_stream, 'wss://r')
+        monkeypatch.setattr(_mod, 'getMaxTotalStreams', lambda: 3)
+        assert _mod.stream_cap_refusal(db) is None
+
+    def test_the_cap_says_the_limit_and_what_to_do_once_publications_and_subscriptions_reach_it(
+            self, db, sample_stream, monkeypatch):
+        db.add_publication('a')
+        db.subscribe(sample_stream, 'wss://r')
+        monkeypatch.setattr(_mod, 'getMaxTotalStreams', lambda: 2)
+        assert _mod.stream_cap_refusal(db) == (
+            'Combined publication+subscription limit reached (2). Remove an existing publication or subscription '
+            'before adding a new one.')
+
+    def test_a_prediction_stream_and_an_assigned_subscription_do_not_count(self, db, sample_stream, monkeypatch):
+        db.add_publication('a')
+        db.add_publication('a_pred', source_stream_name='a', source_provider_pubkey='me')
+        db.subscribe(sample_stream, 'wss://r', assigned=True)
+        monkeypatch.setattr(_mod, 'getMaxTotalStreams', lambda: 2)
+        assert _mod.stream_cap_refusal(db) is None
+
+    def test_the_cap_is_read_when_asked_not_when_the_module_loads(self, db, monkeypatch):
+        db.add_publication('a')
+        assert _mod.stream_cap_refusal(db) is None
+        monkeypatch.setattr(_mod, 'getMaxTotalStreams', lambda: 1)
+        assert '(1)' in _mod.stream_cap_refusal(db)
+
+    def test_no_prediction_stream_is_no_refusal(self, db):
+        assert _mod.foreign_prediction_refusal(db, 'btc', 'me') is None
+
+    def test_a_prediction_stream_of_ours_is_no_refusal(self, db):
+        db.add_publication('btc_pred', source_stream_name='btc', source_provider_pubkey='me')
+        assert _mod.foreign_prediction_refusal(db, 'btc', 'me') is None
+
+    def test_a_prediction_stream_of_another_providers_stream_is_refused_with_what_to_do(self, db):
+        db.add_publication('btc_pred', source_stream_name='btc', source_provider_pubkey='other')
+        assert _mod.foreign_prediction_refusal(db, 'btc', 'me') == (
+            'This neuron already predicts a stream named btc from another provider. Stop predicting that one first.')
+
+    def test_a_prediction_stream_that_was_stopped_is_no_refusal(self, db):
+        db.add_publication('btc_pred', source_stream_name='btc', source_provider_pubkey='other')
+        db.remove_publication('btc_pred')
+        assert _mod.foreign_prediction_refusal(db, 'btc', 'me') is None

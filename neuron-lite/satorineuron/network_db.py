@@ -49,6 +49,26 @@ def setMaxTotalStreams(value) -> None:
         pass
 
 
+def stream_cap_refusal(db: "NetworkDB") -> "str | None":
+    """The refusal of one more stream when the combined cap is reached, else None. The one place the sentence lives:
+    the routes that add a stream (subscribe, data source, derived) and the agent's log say it through this."""
+    cap = getMaxTotalStreams()
+    if db.count_active_user_publications() + db.count_active_subscriptions() >= cap:
+        return (f'Combined publication+subscription limit reached ({cap}). Remove an existing publication or '
+                f'subscription before adding a new one.')
+    return None
+
+
+def foreign_prediction_refusal(db: "NetworkDB", stream_name: str, provider_pubkey: str) -> "str | None":
+    """The refusal of predicting `stream_name` of `provider_pubkey` when the neuron's `<name>_pred` already predicts
+    a stream of another provider's, else None. One prediction stream per name: taking it over would silently end the
+    other's prediction."""
+    if db.prediction_source(stream_name + '_pred') not in (provider_pubkey, None):
+        return (f'This neuron already predicts a stream named {stream_name} from another provider. '
+                f'Stop predicting that one first.')
+    return None
+
+
 def is_private(row: dict) -> bool:
     """Whether a subscription or publication row is private. Fails closed:
     anything but 'public' is private, so a level added later is held back by
