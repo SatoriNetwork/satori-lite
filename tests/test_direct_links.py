@@ -11,11 +11,17 @@ D1, Lite answering (an app can follow Lite over a link):
 - the loop stops the Direct in its finally;
 - one setup message that two relay clients both dispatch makes one connection and one answer (design question 2), run with
   real relay clients on two in-process relays and a second Direct, real NIP-04, fake peer connections.
+
+D2, Lite dialing (Lite follows a publisher over a link): `_networkDirectPass` right after `_networkEnsurePublisherConnections`;
+`_networkLinks` {publisher: link} (never `_networkClients`), each link a Bridge and a SatoriNostr of its own that follows only that
+publisher's streams, read by `_networkListen(label, client)`; the follow refresh; the cap of 8; a link closed when its publisher is
+no longer followed; the backoff after a drop; every link closed in the loop's finally.
 """
 import asyncio
 import importlib.util
 import json
 import os
+import re
 import sys
 import time
 import unittest.mock as mock
@@ -23,11 +29,13 @@ from types import SimpleNamespace
 
 import pytest
 from nostr_sdk import Keys
+from websockets.asyncio.client import connect
 
 import satorilib
 from satorilib.satori_nostr import SatoriNostr, SatoriNostrConfig
 from satorineuron.direct import KIND_SIGNAL, Direct, Key
-from tests.fake_direct import fakeRTC, until
+from satorineuron.direct_bridge import Bridge
+from tests.fake_direct import Emitter, fakeRTC, until
 from tests.neuron_start import start
 from tests.test_network_pipeline import _RelayOf, harness, make_observation  # noqa: F401  (harness is a fixture)
 
@@ -58,6 +66,8 @@ def neuron(harness, keys):  # noqa: F811
     h.market = None
     h.server = mock.MagicMock()
     h.server.getIceServers.return_value = ICE
+    h._networkLinks = {}  # __init__'s and the loop's start
+    h._networkDirectBackoff = {}  # __init__'s
     return h
 
 
@@ -313,7 +323,7 @@ class TestListen:
 STUBBED = ('_networkRefreshPlan', '_networkFollowAssigned', '_networkReconcile', '_networkEnsureBaseStreams',
            '_networkRefreshFollowed', '_networkEnsurePublisherConnections', '_networkPrune', '_networkWatchLoop',
            '_networkExploreLoop', '_networkDerivedLoop', '_networkDataSourceManager', '_networkPublishRelayList',
-           '_networkIngestAsk')
+           '_networkIngestAsk', '_networkDirectPass')
 
 
 def loop_of(neuron, calls):
@@ -472,3 +482,694 @@ class TestOneAnswer:
         assert len(d._incoming) == 1
         await until(lambda: not any(c._signal_tasks for c in clients))  # the setup gave up, as nobody opened the channel
         d.stop()
+
+
+# ── D2: Lite dials ───────────────────────────────────────────────────
+
+def pub(n):
+    """A publisher's key, told apart by its first 8 characters (a link's label)."""
+    return f'{n:02x}' * 32
+
+
+def follow(neuron, provider, *names):
+    for name in names:
+        neuron.networkDB.subscribe(
+            {'stream_name': name, 'nostr_pubkey': provider, 'name': name, 'cadence_seconds': 3600}, 'ws://relay-a')
+
+
+def relay(*tagged, raises=None):
+    """A relay client of the neuron that says these providers' announcements carry the tag."""
+    c = mock.Mock()
+    c.find_direct_providers = mock.AsyncMock(return_value=set(tagged), side_effect=raises)
+    c.set_followed_streams = mock.AsyncMock()
+    return c
+
+
+def streams(provider, *names):
+    return [(provider, n) for n in names]
+
+
+async def knock(link, times=1):
+    """A socket on the link's bridge as nostr-sdk makes one, until the bridge has closed it (it dialed for it)."""
+    for _ in range(times):
+        async with connect(link.bridge.url) as ws:
+            await asyncio.wait_for(ws.wait_closed(), 3)
+
+
+async def refused(link):
+    """The link's loopback listener is gone."""
+    port = int(re.search(r':(\d+)/', link.bridge.url).group(1))
+    end = time.monotonic() + 3
+    while True:
+        try:
+            _, w = await asyncio.open_connection('127.0.0.1', port)
+            w.close()
+        except OSError:
+            return
+        assert time.monotonic() < end, 'the listener still takes connections'
+        await asyncio.sleep(0.01)
+
+
+@pytest.fixture
+async def dialer(neuron, rtc, monkeypatch):
+    """The neuron with a Direct whose ICE servers answer, and a fake in place of the SatoriNostr a link makes (what it was made
+    with, started, followed, stopped; `hears[provider]` is what it delivers). Links are closed after the test."""
+    neuron._direct = ours(neuron, rtc)
+    world = SimpleNamespace(made=[], hears={}, failing=set(), starting={})  # starting[provider]: awaited with the client while start() runs
+
+    class Client:
+        def __init__(self, config):
+            self.config = config
+            self.provider = config.relay_urls[0].rsplit('/', 1)[1]
+            self.started = self.stopped = False
+            self.follows = []
+            world.made.append(self)
+
+        async def start(self):
+            if self.provider in world.starting:
+                await world.starting[self.provider](self)
+            if self.provider in world.failing:
+                raise RuntimeError('cannot start')
+            self.started = True
+
+        async def stop(self):
+            self.stopped = True
+
+        async def set_followed_streams(self, streams):
+            self.follows.append(list(streams))
+
+        async def observations(self):
+            for obs in world.hears.get(self.provider, []):
+                yield obs
+            await asyncio.Event().wait()
+    monkeypatch.setattr(satorilib.satori_nostr, 'SatoriNostr', Client)
+    world.of = lambda provider: next(c for c in world.made if c.provider == provider)
+    yield world
+    for link in list(neuron._networkLinks.values()):
+        if link.task is not None:
+            link.task.cancel()
+        await link.bridge.close()
+
+
+async def dial_pass(neuron):
+    await neuron._networkDirectPass(SatoriNostrConfig)
+
+
+class TestOpen:
+
+    async def test_a_followed_provider_that_takes_links_gets_a_loopback_socket_a_client_of_its_own_and_a_listener(self, neuron, dialer):
+        follow(neuron, pub(1), 'a', 'b')
+        follow(neuron, pub(2), 'x')
+        neuron._networkClients = {'ws://a': relay(pub(1))}
+        await dial_pass(neuron)
+        assert list(neuron._networkLinks) == [pub(1)]
+        link = neuron._networkLinks[pub(1)]
+        assert re.fullmatch(f'ws://127.0.0.1:\\d+/webrtc/{pub(1)}', link.bridge.url)
+        client = link.client
+        assert client is dialer.of(pub(1)) and client.started
+        assert client.config.relay_urls == [link.bridge.url]
+        assert client.config.keys == neuron._networkSecretHex
+        assert client.config.follow_public is False and client.config.direct is False
+        assert link.label == f'webrtc:{pub(1)[:8]}'
+        assert link.task is not None and not link.task.done()
+
+    async def test_it_follows_only_its_publishers_streams(self, neuron, dialer):
+        follow(neuron, pub(1), 'a', 'b')
+        follow(neuron, pub(2), 'x')
+        follow(neuron, pub(3), 'm')
+        neuron._networkClients = {'ws://a': relay(pub(1), pub(2))}
+        await dial_pass(neuron)
+        assert set(neuron._networkLinks) == {pub(1), pub(2)}
+        assert dialer.of(pub(1)).follows == [streams(pub(1), 'a', 'b')]
+        assert dialer.of(pub(2)).follows == [streams(pub(2), 'x')]
+
+    async def test_the_listener_is_listen_given_the_label_and_the_client(self, neuron, dialer):
+        follow(neuron, pub(1), 'a')
+        neuron._networkClients = {'ws://a': relay(pub(1))}
+        listened = []
+
+        async def listen(label, client=None):
+            listened.append((label, client))
+            await asyncio.Event().wait()
+        neuron._networkListen = listen
+        await dial_pass(neuron)
+        await until(lambda: len(listened) == 1)
+        assert listened == [(f'webrtc:{pub(1)[:8]}', dialer.of(pub(1)))]
+
+    async def test_what_a_link_delivers_is_taken_as_what_a_relay_delivers(self, neuron, dialer):
+        follow(neuron, pub(1), 'a')
+        neuron._networkClients = {'ws://a': relay(pub(1))}
+        dialer.hears[pub(1)] = [make_observation(stream_name='a', pubkey=pub(1), seq_num=7)]
+        got = []
+
+        async def process(obs):
+            got.append((obs.stream_name, obs.nostr_pubkey, obs.observation.seq_num))
+        neuron._networkProcessObservation = process
+        await dial_pass(neuron)
+        await until(lambda: got == [('a', pub(1), 7)])
+
+    async def test_a_link_is_not_a_relay(self, neuron, dialer):
+        follow(neuron, pub(1), 'a')
+        neuron._networkClients = {'ws://a': relay(pub(1))}
+        await dial_pass(neuron)
+        assert neuron._networkLinks
+        assert list(neuron._networkClients) == ['ws://a']
+        assert not neuron._networkSubscribed and not neuron._networkListeners
+        assert not neuron._marketListeners and not neuron._accessRequestListeners
+        assert [r['relay_url'] for r in neuron.networkDB.get_relays()] == ['ws://relay-a']
+
+    async def test_a_provider_whose_announcement_has_no_tag_gets_none(self, neuron, dialer):
+        follow(neuron, pub(1), 'a')
+        follow(neuron, pub(2), 'x')
+        neuron._networkClients = {'ws://a': relay(pub(2))}
+        await dial_pass(neuron)
+        assert list(neuron._networkLinks) == [pub(2)]
+
+    async def test_a_tagged_provider_we_do_not_follow_gets_none(self, neuron, dialer):
+        follow(neuron, pub(1), 'a')
+        neuron._networkClients = {'ws://a': relay(pub(1), pub(9))}
+        await dial_pass(neuron)
+        assert list(neuron._networkLinks) == [pub(1)]
+
+    async def test_our_own_key_is_never_dialed_nor_asked_about(self, neuron, dialer):
+        follow(neuron, neuron.nostrPubkey, 'mine')
+        follow(neuron, pub(1), 'a')
+        asked = relay(neuron.nostrPubkey, pub(1))
+        neuron._networkClients = {'ws://a': asked}
+        await dial_pass(neuron)
+        assert list(neuron._networkLinks) == [pub(1)]
+        asked.find_direct_providers.assert_awaited_once_with(streams(pub(1), 'a'))
+
+    async def test_every_relay_is_asked_about_the_streams_followed_and_what_they_say_is_joined(self, neuron, dialer):
+        follow(neuron, pub(1), 'a', 'b')
+        follow(neuron, pub(2), 'x')
+        follow(neuron, pub(3), 'm')
+        first, second, nothing = relay(pub(1)), relay(pub(2)), relay()
+        neuron._networkClients = {'ws://a': first, 'ws://b': second, 'ws://c': nothing}
+        await dial_pass(neuron)
+        assert set(neuron._networkLinks) == {pub(1), pub(2)}
+        for c in (first, second, nothing):
+            c.find_direct_providers.assert_awaited_once_with(streams(pub(1), 'a', 'b') + streams(pub(2), 'x') + streams(pub(3), 'm'))
+
+    async def test_a_relay_that_fails_to_answer_does_not_stop_the_others(self, neuron, dialer):
+        follow(neuron, pub(1), 'a')
+        neuron._networkClients = {'ws://a': relay(raises=RuntimeError('Client not running')), 'ws://b': relay(pub(1))}
+        await dial_pass(neuron)
+        assert list(neuron._networkLinks) == [pub(1)]
+
+    async def test_no_relay_no_link_and_no_failure(self, neuron, dialer):
+        follow(neuron, pub(1), 'a')
+        await dial_pass(neuron)
+        assert neuron._networkLinks == {}
+
+    async def test_a_client_that_will_not_start_leaves_no_link_nor_listener_and_the_next_provider_is_still_tried(self, neuron, dialer, monkeypatch):
+        opened = []
+        real = Bridge.open.__func__
+
+        async def open_(cls, *a, **k):
+            opened.append(await real(cls, *a, **k))
+            return opened[-1]
+        monkeypatch.setattr(Bridge, 'open', classmethod(open_))
+        follow(neuron, pub(1), 'a')
+        follow(neuron, pub(2), 'x')
+        neuron._networkClients = {'ws://a': relay(pub(1), pub(2))}
+        dialer.failing.add(pub(1))
+        await dial_pass(neuron)
+        assert list(neuron._networkLinks) == [pub(2)]
+        assert len(opened) == 2
+        await refused(SimpleNamespace(bridge=opened[0]))  # the failed one's listener is closed again
+
+
+async def _no_ice():
+    raise RuntimeError('central does not answer')
+
+
+def no_ice(neuron):
+    neuron._direct.central = lambda: SimpleNamespace(ice=_no_ice)
+
+
+class TestIce:
+
+    async def test_with_no_direct_it_does_nothing(self, neuron, dialer):
+        neuron._direct = None
+        follow(neuron, pub(1), 'a')
+        asked = relay(pub(1))
+        neuron._networkClients = {'ws://a': asked}
+        await dial_pass(neuron)
+        assert neuron._networkLinks == {} and dialer.made == []
+        asked.find_direct_providers.assert_not_awaited()
+
+    async def test_with_no_ice_servers_nothing_is_opened_nor_asked(self, neuron, dialer):
+        no_ice(neuron)
+        follow(neuron, pub(1), 'a')
+        asked = relay(pub(1))
+        neuron._networkClients = {'ws://a': asked}
+        await dial_pass(neuron)
+        assert neuron._networkLinks == {} and dialer.made == []
+        asked.find_direct_providers.assert_not_awaited()
+
+    async def test_and_a_link_open_then_stays_as_it_is_whatever_else_changed(self, neuron, dialer):
+        follow(neuron, pub(1), 'a')
+        asked = relay(pub(1), pub(2))
+        neuron._networkClients = {'ws://a': asked}
+        await dial_pass(neuron)
+        link = neuron._networkLinks[pub(1)]
+        neuron.networkDB.unsubscribe('a', pub(1))   # it would be closed...
+        follow(neuron, pub(2), 'x')                  # ...and this one opened
+        no_ice(neuron)
+        neuron._direct.now = lambda: time.time() + 100_000   # the servers it had have run out
+        asked.find_direct_providers.reset_mock()
+        await dial_pass(neuron)
+        assert neuron._networkLinks == {pub(1): link} and not link.client.stopped
+        asked.find_direct_providers.assert_not_awaited()
+
+
+class TestCap:
+
+    @staticmethod
+    def ten(neuron):
+        for i in range(1, 11):
+            follow(neuron, pub(i), 'a')
+        follow(neuron, pub(3), 'b', 'c')   # 3 streams
+        follow(neuron, pub(7), 'b')        # 2 streams
+
+    async def test_at_most_8_links_the_ones_with_most_streams_first_then_by_key(self, neuron, dialer):
+        self.ten(neuron)
+        neuron._networkClients = {'ws://a': relay(*(pub(i) for i in range(1, 11)))}
+        await dial_pass(neuron)
+        assert len(neuron._networkLinks) == 8
+        assert set(neuron._networkLinks) == {pub(i) for i in (1, 2, 3, 4, 5, 6, 7, 8)}   # not 9 and 10 (0a)
+
+    async def test_with_more_streams_followed_a_provider_takes_a_place_before_one_with_a_lower_key(self, neuron, dialer):
+        self.ten(neuron)
+        follow(neuron, pub(10), 'b', 'c', 'd')   # 4 streams: the most
+        neuron._networkClients = {'ws://a': relay(*(pub(i) for i in range(1, 11)))}
+        await dial_pass(neuron)
+        assert pub(10) in neuron._networkLinks and pub(8) not in neuron._networkLinks
+
+    async def test_at_the_cap_nobody_is_asked_and_nothing_is_opened(self, neuron, dialer):
+        self.ten(neuron)
+        asked = relay(*(pub(i) for i in range(1, 11)))
+        neuron._networkClients = {'ws://a': asked}
+        await dial_pass(neuron)
+        made, links = len(dialer.made), dict(neuron._networkLinks)
+        asked.find_direct_providers.reset_mock()
+        await dial_pass(neuron)
+        assert len(dialer.made) == made == 8 and neuron._networkLinks == links
+        asked.find_direct_providers.assert_not_awaited()
+
+    async def test_a_link_closed_in_the_pass_makes_room_for_one_that_waits(self, neuron, dialer):
+        self.ten(neuron)
+        neuron._networkClients = {'ws://a': relay(*(pub(i) for i in range(1, 11)))}
+        await dial_pass(neuron)
+        neuron.networkDB.unsubscribe('a', pub(1))
+        await dial_pass(neuron)
+        assert set(neuron._networkLinks) == {pub(i) for i in (2, 3, 4, 5, 6, 7, 8, 9)}
+
+    async def test_a_provider_already_linked_is_not_asked_about_again(self, neuron, dialer):
+        follow(neuron, pub(1), 'a')
+        follow(neuron, pub(2), 'x')
+        asked = relay(pub(1))
+        neuron._networkClients = {'ws://a': asked}
+        await dial_pass(neuron)
+        asked.find_direct_providers.reset_mock()
+        await dial_pass(neuron)
+        asked.find_direct_providers.assert_awaited_once_with(streams(pub(2), 'x'))
+
+
+class TestClose:
+
+    async def test_a_link_whose_publisher_is_no_longer_followed_is_closed_whole(self, neuron, dialer):
+        follow(neuron, pub(1), 'a')
+        follow(neuron, pub(2), 'x')
+        neuron._networkClients = {'ws://a': relay(pub(1), pub(2))}
+        await dial_pass(neuron)
+        gone, kept = neuron._networkLinks[pub(1)], neuron._networkLinks[pub(2)]
+        neuron.networkDB.unsubscribe('a', pub(1))
+        await dial_pass(neuron)
+        assert list(neuron._networkLinks) == [pub(2)] and neuron._networkLinks[pub(2)] is kept
+        assert gone.client.stopped and not kept.client.stopped
+        await until(lambda: gone.task.done())
+        assert not kept.task.done()
+        await refused(gone)
+
+    async def test_a_publisher_that_lost_its_tag_keeps_its_link(self, neuron, dialer):
+        follow(neuron, pub(1), 'a')
+        asked = relay(pub(1))
+        neuron._networkClients = {'ws://a': asked}
+        await dial_pass(neuron)
+        link = neuron._networkLinks[pub(1)]
+        asked.find_direct_providers.return_value = set()
+        await dial_pass(neuron)
+        assert neuron._networkLinks == {pub(1): link} and not link.client.stopped
+
+    @pytest.mark.parametrize('says', ['nobody', 'only the other'])
+    async def test_a_link_stays_in_a_pass_that_asks_about_another_publisher_and_is_told_nothing_of_its_own(self, neuron, dialer, says):
+        """The pass that returns early (nobody waits) never reads an answer; this one does, and the relay names only the
+        other publisher or nobody: the link that has no tag in that answer is not closed on it."""
+        follow(neuron, pub(1), 'a')
+        asked = relay(pub(1))
+        neuron._networkClients = {'ws://a': asked}
+        await dial_pass(neuron)
+        link = neuron._networkLinks[pub(1)]
+        follow(neuron, pub(2), 'x')
+        asked.find_direct_providers.return_value = {pub(2)} if says == 'only the other' else set()
+        await dial_pass(neuron)
+        asked.find_direct_providers.assert_awaited_with(streams(pub(2), 'x'))
+        assert neuron._networkLinks.get(pub(1)) is link and not link.client.stopped and not link.task.done()
+        assert (pub(2) in neuron._networkLinks) == (says == 'only the other')
+
+    async def test_a_relay_that_cannot_answer_does_not_close_a_healthy_link(self, neuron, dialer):
+        follow(neuron, pub(1), 'a')
+        asked = relay(pub(1))
+        neuron._networkClients = {'ws://a': asked}
+        await dial_pass(neuron)
+        link = neuron._networkLinks[pub(1)]
+        neuron._networkClients = {}
+        await dial_pass(neuron)
+        neuron._networkClients = {'ws://a': relay(raises=RuntimeError('timeout'))}
+        await dial_pass(neuron)
+        assert neuron._networkLinks == {pub(1): link} and not link.client.stopped
+
+    async def test_nothing_followed_closes_every_link(self, neuron, dialer):
+        follow(neuron, pub(1), 'a')
+        follow(neuron, pub(2), 'x')
+        neuron._networkClients = {'ws://a': relay(pub(1), pub(2))}
+        await dial_pass(neuron)
+        links = list(neuron._networkLinks.values())
+        neuron.networkDB.unsubscribe('a', pub(1))
+        neuron.networkDB.unsubscribe('x', pub(2))
+        await dial_pass(neuron)
+        assert neuron._networkLinks == {} and all(l.client.stopped for l in links)
+
+
+class TestBackoff:
+
+    @staticmethod
+    def failing(neuron):
+        neuron._direct.dial = mock.AsyncMock(side_effect=RuntimeError('No answer came through the relays.'))
+
+    async def test_a_publisher_in_backoff_is_neither_dialed_nor_asked_about_until_its_time(self, neuron, dialer):
+        follow(neuron, pub(1), 'a')
+        follow(neuron, pub(2), 'x')
+        asked = relay(pub(1), pub(2))
+        neuron._networkClients = {'ws://a': asked}
+        neuron._networkDirectBackoff[pub(1)] = (1, time.monotonic() + 3600)
+        await dial_pass(neuron)
+        assert list(neuron._networkLinks) == [pub(2)]
+        asked.find_direct_providers.assert_awaited_once_with(streams(pub(2), 'x'))
+
+    async def test_when_its_time_has_come_it_is_dialed_again(self, neuron, dialer):
+        follow(neuron, pub(1), 'a')
+        neuron._networkClients = {'ws://a': relay(pub(1))}
+        neuron._networkDirectBackoff[pub(1)] = (1, time.monotonic() - 1)
+        await dial_pass(neuron)
+        assert list(neuron._networkLinks) == [pub(1)]
+
+    async def test_a_link_that_does_not_come_up_is_ended_and_its_publisher_waits_an_hour(self, neuron, dialer):
+        self.failing(neuron)
+        follow(neuron, pub(1), 'a')
+        neuron._networkClients = {'ws://a': relay(pub(1))}
+        await dial_pass(neuron)
+        link = neuron._networkLinks[pub(1)]
+        await knock(link, 3)
+        await until(lambda: neuron._networkLinks == {})
+        await until(lambda: link.client.stopped and link.task.done())
+        await refused(link)
+        drops, not_before = neuron._networkDirectBackoff[pub(1)]
+        assert drops == 1 and 3590 <= not_before - time.monotonic() <= 3600
+
+    async def test_a_bridge_that_gives_up_while_its_client_is_still_starting_ends_the_link_all_the_same(self, neuron, dialer):
+        """The link is in the table before its client starts (nostr-sdk dials the bridge from start(), and the bridge can give up
+        on it from then on): a drop then finds the link to end."""
+        self.failing(neuron)
+        follow(neuron, pub(1), 'a')
+        neuron._networkClients = {'ws://a': relay(pub(1))}
+
+        async def refused_three_times(client):
+            await knock(SimpleNamespace(bridge=SimpleNamespace(url=client.config.relay_urls[0])), 3)
+        dialer.starting[pub(1)] = refused_three_times
+        await dial_pass(neuron)
+        client = dialer.of(pub(1))
+        await until(lambda: neuron._networkLinks == {} and client.stopped)
+        assert neuron._networkDirectBackoff[pub(1)][0] == 1
+
+    async def test_two_failed_dials_do_not_end_it(self, neuron, dialer):
+        self.failing(neuron)
+        follow(neuron, pub(1), 'a')
+        neuron._networkClients = {'ws://a': relay(pub(1))}
+        await dial_pass(neuron)
+        link = neuron._networkLinks[pub(1)]
+        await knock(link, 2)
+        await asyncio.sleep(0.05)
+        assert neuron._networkLinks == {pub(1): link} and not link.client.stopped
+        assert pub(1) not in neuron._networkDirectBackoff
+
+    async def test_each_drop_doubles_the_wait_to_a_day_at_most(self, neuron, dialer):
+        self.failing(neuron)
+        follow(neuron, pub(1), 'a')
+        neuron._networkClients = {'ws://a': relay(pub(1))}
+        for before, waits in ((1, 7200), (5, 86400), (30, 86400)):
+            neuron._networkDirectBackoff[pub(1)] = (before, time.monotonic() - 1)
+            await dial_pass(neuron)
+            link = neuron._networkLinks[pub(1)]
+            await knock(link, 3)
+            await until(lambda: neuron._networkLinks == {})
+            drops, not_before = neuron._networkDirectBackoff[pub(1)]
+            assert drops == before + 1 and waits - 10 <= not_before - time.monotonic() <= waits, before
+
+    async def test_the_drop_of_one_link_leaves_the_others(self, neuron, dialer):
+        self.failing(neuron)
+        follow(neuron, pub(1), 'a')
+        follow(neuron, pub(2), 'x')
+        neuron._networkClients = {'ws://a': relay(pub(1), pub(2))}
+        await dial_pass(neuron)
+        first, second = neuron._networkLinks[pub(1)], neuron._networkLinks[pub(2)]
+        await knock(first, 3)
+        await until(lambda: list(neuron._networkLinks) == [pub(2)])
+        assert neuron._networkLinks[pub(2)] is second and not second.client.stopped and not second.task.done()
+        assert pub(2) not in neuron._networkDirectBackoff
+
+    async def test_a_link_that_opens_clears_the_count(self, neuron, dialer):
+        channel = Emitter()
+        channel.send, channel.close = mock.Mock(), mock.Mock()
+        neuron._direct.dial = mock.AsyncMock(return_value=channel)
+        follow(neuron, pub(1), 'a')
+        neuron._networkClients = {'ws://a': relay(pub(1))}
+        neuron._networkDirectBackoff[pub(1)] = (2, time.monotonic() - 1)
+        await dial_pass(neuron)
+        link = neuron._networkLinks[pub(1)]
+        assert neuron._networkDirectBackoff[pub(1)][0] == 2   # opening the bridge is not an open link
+        async with connect(link.bridge.url):
+            await until(lambda: pub(1) not in neuron._networkDirectBackoff)
+        neuron._direct.dial.assert_awaited_once_with(pub(1))
+        assert neuron._networkLinks == {pub(1): link}
+
+
+class TestFollowRefresh:
+
+    async def test_each_link_is_given_its_publishers_streams_and_the_relays_all(self, neuron, dialer):
+        follow(neuron, pub(1), 'a')
+        follow(neuron, pub(2), 'x')
+        asked = relay(pub(1), pub(2))
+        neuron._networkClients = {'ws://a': asked}
+        await dial_pass(neuron)
+        follow(neuron, pub(1), 'b')
+        follow(neuron, pub(3), 'm')
+        await neuron._networkRefreshFollowed()
+        assert dialer.of(pub(1)).follows[-1] == streams(pub(1), 'a', 'b')
+        assert dialer.of(pub(2)).follows[-1] == streams(pub(2), 'x')
+        asked.set_followed_streams.assert_awaited_once_with(
+            streams(pub(1), 'a', 'b') + streams(pub(2), 'x') + streams(pub(3), 'm'))
+
+    async def test_a_publisher_no_longer_followed_gets_nothing_to_follow(self, neuron, dialer):
+        follow(neuron, pub(1), 'a')
+        neuron._networkClients = {'ws://a': relay(pub(1))}
+        await dial_pass(neuron)
+        neuron.networkDB.unsubscribe('a', pub(1))
+        await neuron._networkRefreshFollowed()
+        assert dialer.of(pub(1)).follows[-1] == []
+
+    async def test_a_link_that_cannot_be_updated_does_not_stop_the_rest(self, neuron, dialer):
+        follow(neuron, pub(1), 'a')
+        follow(neuron, pub(2), 'x')
+        asked = relay(pub(1), pub(2))
+        neuron._networkClients = {'ws://a': asked}
+        await dial_pass(neuron)
+        dialer.of(pub(1)).set_followed_streams = mock.AsyncMock(side_effect=RuntimeError('Client not running'))
+        follow(neuron, pub(2), 'y')
+        await neuron._networkRefreshFollowed()
+        assert dialer.of(pub(2)).follows[-1] == streams(pub(2), 'x', 'y')
+        asked.set_followed_streams.assert_awaited_once()
+
+    async def test_a_refresh_with_no_link_is_what_it_was(self, neuron):
+        follow(neuron, pub(1), 'a')
+        asked = relay()
+        neuron._networkClients = {'ws://a': asked}
+        await neuron._networkRefreshFollowed()
+        asked.set_followed_streams.assert_awaited_once_with(streams(pub(1), 'a'))
+
+
+class TestNotARelay:
+
+    async def test_sending_the_relay_list_the_connected_list_and_the_prune_never_touch_a_link(self, neuron):
+        client = mock.Mock()   # any call on it is noted
+        neuron._networkLinks = {pub(1): SimpleNamespace(client=client, bridge=mock.Mock(), task=None, label='webrtc:01010101')}
+        kept, other = relay(), relay()
+        for c in (kept, other):
+            c.is_connected = mock.AsyncMock(return_value=True)
+            c.publish_observation = mock.AsyncMock(return_value=True)
+            c.publish_relay_list = mock.AsyncMock()
+            c.stop = mock.AsyncMock()
+        neuron._networkClients = {'ws://kept': kept, 'ws://other': other}
+        neuron._networkSubscribed = {'ws://kept': set(), 'ws://other': set()}
+        neuron._networkPlan = {'relays': ['ws://kept', 'ws://other']}
+        neuron._networkHeld = ['ws://kept']
+        obs = SimpleNamespace(stream_name='s', seq_num=1, value=1)
+        assert await neuron._networkSend(obs, mock.Mock()) == 2
+        assert await neuron._networkConnectedRelays() == ['ws://kept', 'ws://other']
+        await neuron._networkPublishRelayList(['ws://kept'])
+        await neuron._networkPrune()
+        assert list(neuron._networkClients) == ['ws://kept']   # the prune let the other go: it does act
+        assert client.mock_calls == []
+        assert list(neuron._networkLinks) == [pub(1)]
+
+
+class TestTheLoop:
+
+    async def test_the_pass_comes_right_after_the_publisher_connections_with_the_config_class(self, neuron):
+        calls, given = [], []
+        loop_of(neuron, calls)
+
+        async def dial_pass_(ConfigClass):
+            calls.append('_networkDirectPass')
+            given.append(ConfigClass)
+        neuron._networkDirectPass = dial_pass_
+        task = await one_pass(neuron, calls)
+        i = calls.index('_networkEnsurePublisherConnections')
+        assert calls[i + 1:i + 3] == ['_networkDirectPass', '_networkPrune']
+        assert given == [SatoriNostrConfig]
+        await end(task)
+
+    async def test_a_pass_that_fails_does_not_stop_the_loop(self, neuron):
+        calls = []
+        loop_of(neuron, calls)
+
+        async def broken(ConfigClass):
+            calls.append('_networkDirectPass')
+            raise RuntimeError('unforeseen')
+        neuron._networkDirectPass = broken
+        task = await one_pass(neuron, calls)   # reaches the end of the pass
+        assert '_networkPrune' in calls and '_networkDirectPass' in calls
+        await end(task)
+
+    async def test_the_loop_starts_with_no_links_and_ends_closing_every_one_and_stopping_the_direct(self, neuron):
+        calls = []
+        loop_of(neuron, calls)
+        stale = SimpleNamespace(client=mock.Mock(), bridge=mock.Mock(), task=None, label='webrtc:stale000')
+        neuron._networkLinks = {pub(9): stale}
+
+        def link():
+            task = asyncio.ensure_future(asyncio.Event().wait())
+            c = SimpleNamespace(client=mock.Mock(stop=mock.AsyncMock()), bridge=mock.Mock(close=mock.AsyncMock()), task=task,
+                                label='webrtc:x')
+            return c
+        made = [link(), link()]
+
+        async def dial_pass_(ConfigClass):
+            assert neuron._networkLinks == {}   # not the last loop's
+            neuron._networkLinks = {pub(1): made[0], pub(2): made[1]}
+            calls.append('_networkDirectPass')
+        neuron._networkDirectPass = dial_pass_
+        task = await one_pass(neuron, calls)
+        d = neuron._direct
+        d.stop = mock.Mock()
+        await end(task)
+        for l in made:
+            l.client.stop.assert_awaited_once_with()
+            l.bridge.close.assert_awaited_once_with()
+            assert l.task.cancelled() or l.task.done()
+        assert neuron._networkLinks == {}
+        d.stop.assert_called_once_with()
+        stale.client.stop.assert_not_called()   # the loop before's, bound to its dead loop: dropped, not touched
+
+    async def test_a_link_that_will_not_close_does_not_keep_the_direct_running(self, neuron):
+        calls = []
+        loop_of(neuron, calls)
+
+        async def dial_pass_(ConfigClass):
+            neuron._networkLinks = {pub(1): SimpleNamespace(
+                client=mock.Mock(stop=mock.AsyncMock(side_effect=RuntimeError('Client is not running'))),
+                bridge=mock.Mock(close=mock.AsyncMock(side_effect=OSError('gone'))), task=None, label='webrtc:x')}
+            calls.append('_networkDirectPass')
+        neuron._networkDirectPass = dial_pass_
+        task = await one_pass(neuron, calls)
+        neuron._direct.stop = mock.Mock()
+        d = neuron._direct
+        await end(task)
+        d.stop.assert_called_once_with()
+
+
+# ── D2 end to end: a value over a link ───────────────────────────────
+
+class Publisher(Peer):
+    """A second neuron's side: its Direct hooked both ways (as _networkConnect hooks ours) to a relay client of its own on the
+    one relay, which announces a stream (with the tag, the client's `direct` flag) and publishes its values."""
+
+    async def start(self):
+        for c in self.clients:
+            c.set_direct_hooks(on_signal=self.direct.onSignal, record=self.direct.record)
+            await c.start()
+
+    def meta(self, name):
+        from satorilib.satori_nostr.models import DatastreamMetadata
+        return DatastreamMetadata(stream_name=name, nostr_pubkey=self.key.pubkey, name=name, description='', encrypted=False,
+                                  price_per_obs=0, created_at=int(time.time()), cadence_seconds=60, tags=[])
+
+    async def announce(self, name):
+        return await self.clients[0].announce_datastream(self.meta(name))
+
+    async def say(self, name, seq, value):
+        from satorilib.satori_nostr.models import DatastreamObservation
+        return await self.clients[0].publish_observation(
+            DatastreamObservation(stream_name=name, timestamp=int(time.time()), value=value, seq_num=seq), self.meta(name))
+
+
+class TestEndToEnd:
+
+    async def test_a_value_the_publisher_made_arrives_over_the_link_a_real_client_dialed_over_a_real_bridge(self, neuron, relays, rtc):
+        """The whole of D2 with nothing of ours faked but the peer connections: the neuron finds the tag on the publisher's
+        announcement through its relay client, dials through the Direct (its offer and the answer on the relay), the link's
+        SatoriNostr follows the stream over the bridge and the channel, and the publisher's Direct serves what it kept and pushes
+        what comes after. The neuron's own relay client follows nothing, so the relay is not the way a value comes."""
+        relay = relays[0]
+        neuron._direct = ours(neuron, rtc)
+        pub = Publisher([relay], rtc)
+        got = []
+
+        async def process(obs):
+            got.append((obs.stream_name, obs.nostr_pubkey, obs.observation.seq_num, obs.observation.value))
+        neuron._networkProcessObservation = process
+        try:
+            await pub.start()
+            assert await pub.announce('gold')
+            assert await pub.say('gold', 1, 42.5)
+            await neuron._networkConnect(relay.url, SatoriNostrConfig)  # before the follow: the relay client asks for no stream
+            follow(neuron, pub.key.pubkey, 'gold')
+            await neuron._networkDirectPass(SatoriNostrConfig)
+            link = neuron._networkLinks[pub.key.pubkey]
+            assert link.client is not neuron._networkClients[relay.url] and list(neuron._networkClients) == [relay.url]
+            await until(lambda: got == [('gold', pub.key.pubkey, 1, 42.5)], seconds=10)  # the one kept, served on the link's REQ
+            await pub.say('gold', 2, 43.5)
+            await until(lambda: len(got) == 2, seconds=10)  # and one made after the link was up, pushed
+            assert got[1] == ('gold', pub.key.pubkey, 2, 43.5)
+            # it came over the channel: the publisher's Direct holds one link, with the neuron's stream asked of it
+            (served,) = pub.direct._incoming.values()
+            assert served.subs
+            assert sum(json.loads(f)[0] == 'EVENT' for f in served.channel.sent) == 2
+            assert len(rtc.made) == 2  # one connection each side, one link
+        finally:
+            for link in list(neuron._networkLinks.values()):
+                await neuron._networkLinkEnd(link.provider)
+            await pub.stop()
+            await cleanup(neuron)

@@ -9,6 +9,7 @@ import asyncio
 import threading
 import hashlib
 import yaml
+from types import SimpleNamespace
 from satorilib.concepts.structs import StreamId, Stream
 from satorilib.wallet import EvrmoreWallet
 from satorilib.server import SatoriServerClient
@@ -171,6 +172,9 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self._networkWatch = RelayWatch()  # what each held relay delivered, and which to leave
         self._networkUnsent: dict = {}  # stream_name -> (observation, metadata) no relay took yet
         self._networkListeners: dict = {}  # relay_url -> asyncio.Task
+        # Direct links this neuron dials (_networkDirectPass), not relays: never in _networkClients.
+        self._networkLinks: dict = {}  # publisher pubkey -> its link (client, bridge, task, label)
+        self._networkDirectBackoff: dict = {}  # publisher pubkey -> (drops, monotonic time before which it is not dialed)
         self._baseNoGame: dict = {}  # base stream_id -> last time it had no game
         self._basePredictThread = None
         self._accessRequestListeners: dict = {}  # relay_url -> asyncio.Task
@@ -311,6 +315,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self._networkProcessLocks = {}  # a lock a value waited on was bound to the previous loop
         self._derivedWake = None  # the derived loop's (below) was bound to the previous loop
         self._networkListeners.clear()
+        self._networkLinks = {}  # the earlier loop's closed its own; these were bound to it
         self._accessRequestListeners.clear()
         self._marketListeners.clear()
         self._networkSubscribed.clear()
@@ -363,6 +368,10 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 except Exception as e:
                     logging.error(f'Network publisher connect error: {e}')
                 try:
+                    await self._networkDirectPass(SatoriNostrConfig)
+                except Exception as e:
+                    logging.error(f'Network direct links error: {e}')
+                try:
                     async with self._networkPlanLock:
                         await self._networkPrune()
                 except Exception as e:
@@ -407,6 +416,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             for _sn, (task, _cad) in list(self._dataSourceTasks.items()):
                 task.cancel()
             self._dataSourceTasks.clear()
+            for provider in list(self._networkLinks):
+                await self._networkLinkEnd(provider)
             if self._direct is not None:
                 self._direct.stop()
 
@@ -874,6 +885,105 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             send(relay_url, client)
             for relay_url, client in list(self._networkClients.items()))))
 
+    # Links this neuron dials. A publisher that takes direct links (its announcement
+    # carries the tag) and whose streams we follow is read over one: a Bridge (a
+    # loopback websocket for the link) and a SatoriNostr of its own on it, following
+    # only that publisher's streams. Its observations go the way a relay's do
+    # (_networkListen), the same value from a relay too being dropped there.
+    # A link is not a relay: it is in _networkLinks and never in _networkClients,
+    # which sending, the relay list, hold, prune and the market read as relays.
+
+    DIRECT_MAX_OUT = 8  # links dialed at a time (the app's MAX_OUT)
+    DIRECT_BACKOFF = 3600  # the wait after a first drop, doubled at each next, a day at most (the loop's hour is the unit)
+
+    async def _networkDirectPass(self, ConfigClass):
+        """Close the links whose publisher is no longer followed and open the ones
+        that wait (the app's syncLinks), at most DIRECT_MAX_OUT in all: first the
+        publisher with most streams followed, then by key. With no Direct, or no
+        ICE servers from Central yet, nothing is opened and nothing closed."""
+        if self._direct is None or not await self._direct.iceServers():
+            return
+        pairs = [p for p in await self._networkFollowed() if p[0] != self.nostrPubkey]
+        counts: dict = {}
+        for provider, _ in pairs:
+            counts[provider] = counts.get(provider, 0) + 1
+        # A link goes when its publisher is no longer followed: not when a relay
+        # says nothing of its tag (one that does not answer must not close a healthy link).
+        for provider in list(self._networkLinks):
+            if provider not in counts:
+                await self._networkLinkEnd(provider)
+        now = time.monotonic()
+        waiting = {provider for provider in counts
+                   if provider not in self._networkLinks
+                   and self._networkDirectBackoff.get(provider, (0, 0))[1] <= now}
+        room = self.DIRECT_MAX_OUT - len(self._networkLinks)
+        if not waiting or room <= 0:
+            return
+        asked = [p for p in pairs if p[0] in waiting]
+
+        async def tagged(client) -> set:
+            try:
+                return await client.find_direct_providers(asked)
+            except Exception as e:
+                logging.warning(f'Network: direct links: a relay did not answer: {e}')
+                return set()
+        takers = set().union(*await asyncio.gather(*(
+            tagged(client) for client in list(self._networkClients.values()))))
+        for provider in sorted(takers & waiting, key=lambda p: (-counts[p], p))[:room]:
+            await self._networkLinkOpen(provider, ConfigClass, [p for p in pairs if p[0] == provider])
+
+    async def _networkLinkOpen(self, provider: str, ConfigClass, followed: list):
+        """A link to a publisher: its loopback socket, a client on it following
+        these streams, and the listener that takes what it delivers."""
+        from satorilib.satori_nostr import SatoriNostr
+        from satorineuron.direct_bridge import Bridge
+        link = SimpleNamespace(
+            provider=provider, label=f'webrtc:{provider[:8]}', bridge=None, client=None, task=None)
+        try:
+            # In the table before the client starts: its drop may come from then on.
+            link.bridge = await Bridge.open(
+                provider, self._direct.dial,
+                onDrop=lambda: self._networkLinkDropped(provider),
+                onOpen=lambda: self._networkDirectBackoff.pop(provider, None))
+            self._networkLinks[provider] = link
+            link.client = SatoriNostr(ConfigClass(
+                keys=self._networkSecretHex,
+                relay_urls=[link.bridge.url],
+                follow_public=False))
+            await link.client.start()
+            await link.client.set_followed_streams(followed)
+            link.task = asyncio.ensure_future(
+                self._networkListen(link.label, link.client))
+            logging.info(f'Network: direct link to {link.label}', color='cyan')
+        except Exception as e:
+            logging.warning(f'Network: no direct link to {link.label}: {e}')
+            await self._networkLinkEnd(provider, link)
+
+    def _networkLinkDropped(self, provider: str) -> None:
+        """The bridge's: the link does not come up. End it, and not dial this
+        publisher again before an hour, then two, four... (a day at most)."""
+        drops = self._networkDirectBackoff.get(provider, (0, 0))[0] + 1
+        self._networkDirectBackoff[provider] = (
+            drops, time.monotonic() + min(self.DIRECT_BACKOFF * 2 ** (drops - 1), 86400))
+        logging.info(f'Network: direct link to {provider[:8]} dropped', color='yellow')
+        asyncio.ensure_future(self._networkLinkEnd(provider))
+
+    async def _networkLinkEnd(self, provider: str, link=None) -> None:
+        """Close a link: its listener, its client (nostr-sdk never gives up on a
+        socket), its loopback listener. Each is closed even if another fails."""
+        link = self._networkLinks.pop(provider, None) or link
+        if link is None:
+            return
+        if link.task is not None:
+            link.task.cancel()
+        for close in (link.client and link.client.stop, link.bridge and link.bridge.close):
+            if close is None:
+                continue
+            try:
+                await close()
+            except Exception:
+                pass
+
     async def _networkConnect(self, relay_url: str, ConfigClass):
         """Connect to a relay if not already connected. Returns client or None."""
         from satorilib.satori_nostr import SatoriNostr
@@ -955,6 +1065,16 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             except Exception as e:
                 logging.warning(
                     f'Network: follow update failed on {relay_url}: {e}')
+        # A link follows its own publisher's streams only.
+        for provider, link in list(self._networkLinks.items()):
+            if link.client is None:
+                continue
+            try:
+                await link.client.set_followed_streams(
+                    [p for p in followed if p[0] == provider])
+            except Exception as e:
+                logging.warning(
+                    f'Network: follow update failed on {link.label}: {e}')
 
     # Base streams are looked up as satori-<chainId>-1..BASE_STREAM_SCAN.
     BASE_STREAM_SCAN = 32

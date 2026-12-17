@@ -47,6 +47,8 @@ def harness(monkeypatch):
         h.networkDB = NetworkDB(os.path.join(tmpdir, 'test.db'))
         h.nostrPubkey = 'a' * 64
         h._networkClients = {}
+        h._networkLinks = {}
+        h._networkDirectBackoff = {}
         h._networkSubscribed = {}
         h._networkListeners = {}
         h._networkRecentSeqs = {}
