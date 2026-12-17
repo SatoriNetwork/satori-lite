@@ -11,6 +11,7 @@ import pytest
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
+from satorineuron.direct import link_label
 from satorineuron.direct_bridge import Bridge
 from tests.fake_direct import Emitter, until
 
@@ -220,6 +221,16 @@ async def test_a_dial_that_fails_closes_the_socket(made, dial):
     ws = await connect((await made()).url)
     with pytest.raises(ConnectionClosed):
         await asyncio.wait_for(ws.recv(), 5)
+
+
+async def test_its_log_names_the_peer_as_the_log_and_the_settings_page_do(made, dial, caplog):
+    dial.fail = RuntimeError('No answer came through the relays.')
+    with caplog.at_level('INFO', logger='satorineuron.direct_bridge'):
+        ws = await connect((await made()).url)
+        with pytest.raises(ConnectionClosed):
+            await asyncio.wait_for(ws.recv(), 5)
+    [line] = [r.getMessage() for r in caplog.records if r.name == 'satorineuron.direct_bridge']
+    assert link_label(PEER) in line and PEER[:8] not in line
 
 
 async def fails(bridge, dial, n):

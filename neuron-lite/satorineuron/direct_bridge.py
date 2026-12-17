@@ -19,6 +19,8 @@ import logging
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
+from satorineuron.direct import link_label
+
 log = logging.getLogger(__name__)
 
 PREFIX = '/webrtc/'
@@ -73,7 +75,7 @@ class Bridge:
             try:
                 channel = await self._dial(self.peer)
             except Exception as err:
-                log.info('direct link %s: no link: %s', self.peer[:8], err)
+                log.info('direct link %s: no link: %s', link_label(self.peer), err)
                 self._fails += 1
                 if self._fails == self._maxFails:
                     self._tell(self._onDrop)
@@ -92,7 +94,7 @@ class Bridge:
                 try:
                     channel.close()
                 except Exception as err:
-                    log.info('direct link %s: closing the channel failed: %s', self.peer[:8], err)
+                    log.info('direct link %s: closing the channel failed: %s', link_label(self.peer), err)
             await ws.close()  # a handler that was cancelled leaves its socket open on websockets 16 (the image's), closes it on 17
 
     async def _pipe(self, ws, channel):
@@ -117,7 +119,7 @@ class Bridge:
             except ConnectionClosed:
                 pass
             except Exception as err:  # the channel cannot send: the link is over
-                log.info('direct link %s: sending over the link failed: %s', self.peer[:8], err)
+                log.info('direct link %s: sending over the link failed: %s', link_label(self.peer), err)
 
         tasks = [asyncio.ensure_future(toSocket()), asyncio.ensure_future(toChannel())]
         try:
@@ -133,4 +135,4 @@ class Bridge:
         try:
             callback()
         except Exception as err:
-            log.warning('direct link %s: its owner\'s callback failed: %s', self.peer[:8], err)
+            log.warning('direct link %s: its owner\'s callback failed: %s', link_label(self.peer), err)

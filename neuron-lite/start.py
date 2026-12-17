@@ -944,7 +944,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         (`_directOff`) and None when there is one; `links` a row for each link, {peer, label, direction, state}: the ones this
         neuron dialed (`_networkLinks`, the state of each one's bridge) first, then the ones peers made to it (the Direct's
         `incoming()`), each by key. Read from the web thread: over copies, and never from `_networkClients` (a link is not a relay)."""
-        from satorineuron.direct import npub
+        from satorineuron.direct import link_label
         rows = [(peer, 'out', link.bridge.state if link.bridge is not None else 'connecting')
                 for peer, link in list(self._networkLinks.items())]
         if self._direct is not None:
@@ -952,16 +952,17 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         return {
             'on': self._direct is not None,
             'off': None if self._direct is not None else self._directOff,
-            'links': [{'peer': peer, 'label': f'webrtc:{npub(peer)[:12]}', 'direction': direction, 'state': state}
+            'links': [{'peer': peer, 'label': link_label(peer), 'direction': direction, 'state': state}
                       for peer, direction, state in sorted(rows, key=lambda r: (r[1] != 'out', r[0]))]}
 
     async def _networkLinkOpen(self, provider: str, ConfigClass, followed: list):
         """A link to a publisher: its loopback socket, a client on it following
         these streams, and the listener that takes what it delivers."""
         from satorilib.satori_nostr import SatoriNostr
+        from satorineuron.direct import link_label
         from satorineuron.direct_bridge import Bridge
         link = SimpleNamespace(
-            provider=provider, label=f'webrtc:{provider[:8]}', bridge=None, client=None, task=None)
+            provider=provider, label=link_label(provider), bridge=None, client=None, task=None)
         try:
             # In the table before the client starts: its drop may come from then on.
             link.bridge = await Bridge.open(
@@ -996,7 +997,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         drops = self._networkDirectBackoff.get(provider, (0, 0))[0] + 1
         self._networkDirectBackoff[provider] = (
             drops, time.monotonic() + min(self.DIRECT_BACKOFF * 2 ** (drops - 1), 86400))
-        logging.info(f'Network: direct link to {provider[:8]} dropped', color='yellow')
+        from satorineuron.direct import link_label
+        logging.info(f'Network: direct link to {link_label(provider)} dropped', color='yellow')
         asyncio.ensure_future(self._networkLinkEnd(provider))
 
     async def _networkLinkEnd(self, provider: str, link=None) -> None:

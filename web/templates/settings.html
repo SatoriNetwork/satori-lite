@@ -203,6 +203,35 @@
         font-size: 0.8rem;
     }
 
+    /* Direct links, under the relays: a calm line and, with links, a row for each (not a table: the phone width hides a table's last column) */
+    .set-direct {
+        border-top: 1px solid var(--border-color);
+        padding: 0.8rem 0.95rem;
+    }
+    .set-direct-line {
+        font-size: 0.8rem;
+        line-height: 1.4;
+        color: var(--text-muted);
+    }
+    .set-direct-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 0.15rem 1rem;
+        padding: 0.45rem 0;
+        font-size: 0.8rem;
+        color: var(--text-secondary);
+        border-bottom: 1px solid rgba(255,255,255,0.04);
+    }
+    [data-theme="light"] .set-direct-row { border-bottom: 1px solid rgba(0,0,0,0.04); }
+    .set-direct-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .set-direct-row .mono {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        color: var(--text-primary);
+        overflow-wrap: anywhere;
+    }
+    .set-direct-line + .set-direct-row { margin-top: 0.4rem; }
+
     /* Source badge */
     .set-source {
         display: inline-flex; align-items: center;
@@ -779,6 +808,7 @@
                     </div>
                     <div id="relaysPagination" class="px-3 py-2"></div>
                 </div>
+                <div id="directLinks" class="set-direct" style="display: none;"></div>
             </div>
         </div>
 
@@ -1512,6 +1542,45 @@
 
     function goToRelaysPage(p) { renderRelaysPage(p); }
 
+    // Direct links, from the relays route's `direct` ({on, off}) and `links` alone. Calm: the relays carry everything with or
+    // without them. A link is said to be up only when it is open: the line counts the open ones, and rows that are not open
+    // say Connecting (whatever else their state says).
+    function directLinksLine(direct, links) {
+        if (!direct) return '';
+        if (!direct.on) {
+            return {
+                'config': "Direct links are off in this neuron's config ('direct links').",
+                'no-webrtc': 'This image has no WebRTC (aiortc), so direct links are off. The relays carry everything.',
+                'failed': 'Direct links could not start (the log says why).',
+                'starting': 'Direct links start with the network connection.',
+            }[direct.off] || 'Direct links are off.';
+        }
+        const peers = (n) => n + (n === 1 ? ' app or Lite' : ' apps or Lites');
+        links = links || [];
+        const open = links.filter(l => l.state === 'open').length;
+        if (open) return 'Linked directly with ' + peers(open) + '.';
+        if (links.length) return 'Linking directly with ' + peers(links.length) + '\u2026';
+        return 'No direct links yet. They come up with publishers that take them; the relays carry everything meanwhile.';
+    }
+
+    function directLinksHtml(direct, links) {
+        const line = directLinksLine(direct, links);
+        if (!line) return '';
+        const rows = direct.on ? (links || []).map(l =>
+            '<div class="set-direct-row"><span class="mono">' + esc(l.label) + '</span>' +
+            '<span>' + (l.state === 'open' ? 'Open' : 'Connecting') + '</span>' +
+            (l.direction === 'in' || l.direction === 'out' ? '<span>' + (l.direction === 'in' ? 'Incoming' : 'Outgoing') + '</span>' : '') +
+            '</div>').join('') : '';
+        return '<div class="set-direct-line">' + esc(line) + '</div>' + rows;
+    }
+
+    function renderDirectLinks(data) {
+        const box = document.getElementById('directLinks');
+        const html = directLinksHtml(data.direct, data.links);
+        box.innerHTML = html;
+        box.style.display = html ? 'block' : 'none';
+    }
+
     async function loadRelays() {
         try {
             const resp = await fetch('/api/network/relays');
@@ -1526,6 +1595,7 @@
             status.textContent = relays.length + ' relay' + (relays.length === 1 ? '' : 's');
             const heroCount = document.getElementById('setHeroRelaysCount');
             if (heroCount) heroCount.textContent = relays.length;
+            renderDirectLinks(data);
 
             if (relays.length === 0) {
                 empty.style.display = 'block';
@@ -1538,6 +1608,7 @@
             renderRelaysPage(relaysCurrentPage);
         } catch (err) {
             document.getElementById('relaysLoading').textContent = 'Error loading relays';
+            renderDirectLinks({});
             const status = document.getElementById('networkStatus');
             status.className = 'set-net-chip';
             status.style.color = '#ef4444';

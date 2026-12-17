@@ -96,6 +96,11 @@ def npub(pubkey):
         return pubkey
 
 
+def link_label(peer):
+    """What the log and the settings page call a link: 'webrtc:' and the first 12 characters of the peer's npub (the app's name for it)."""
+    return f'webrtc:{npub(peer)[:12]}'
+
+
 # --- JavaScript's numbers and lists, as filter.js and direct.js read them --------------------------------------------------
 
 def _isNumber(x):

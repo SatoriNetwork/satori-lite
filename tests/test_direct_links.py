@@ -33,7 +33,7 @@ from websockets.asyncio.client import connect
 
 import satorilib
 from satorilib.satori_nostr import SatoriNostr, SatoriNostrConfig
-from satorineuron.direct import KIND_SIGNAL, Direct, Key
+from satorineuron.direct import KIND_SIGNAL, Direct, Key, link_label
 from satorineuron.direct_bridge import Bridge
 from tests.fake_direct import Emitter, fakeRTC, until
 from tests.neuron_start import start
@@ -288,8 +288,9 @@ class TestListen:
         async def process(obs):
             processed.append(obs.observation.seq_num)
         neuron._networkProcessObservation = process
-        assert 'webrtc:abcd1234' not in neuron._networkClients
-        await neuron._networkListen('webrtc:abcd1234', _RelayOf([make_observation(stream_name='gold', seq_num=4)]))
+        label = link_label(pub(5))
+        assert label not in neuron._networkClients
+        await neuron._networkListen(label, _RelayOf([make_observation(stream_name='gold', seq_num=4)]))
         assert processed == [4]
 
     async def test_a_client_given_wins_over_the_one_the_url_names(self, neuron):
@@ -487,7 +488,7 @@ class TestOneAnswer:
 # ── D2: Lite dials ───────────────────────────────────────────────────
 
 def pub(n):
-    """A publisher's key, told apart by its first 8 characters (a link's label)."""
+    """A publisher's key, told apart by the start of its npub (a link's label)."""
     return f'{n:02x}' * 32
 
 
@@ -602,7 +603,7 @@ class TestOpen:
         assert client.config.relay_urls == [link.bridge.url]
         assert client.config.keys == neuron._networkSecretHex
         assert client.config.follow_public is False and client.config.direct is False
-        assert link.label == f'webrtc:{pub(1)[:8]}'
+        assert link.label == link_label(pub(1)) and link.label.startswith('webrtc:npub1')
         assert link.task is not None and not link.task.done()
 
     async def test_it_follows_only_its_publishers_streams(self, neuron, dialer):
@@ -626,7 +627,7 @@ class TestOpen:
         neuron._networkListen = listen
         await dial_pass(neuron)
         await until(lambda: len(listened) == 1)
-        assert listened == [(f'webrtc:{pub(1)[:8]}', dialer.of(pub(1)))]
+        assert listened == [(link_label(pub(1)), dialer.of(pub(1)))]
 
     async def test_what_a_link_delivers_is_taken_as_what_a_relay_delivers(self, neuron, dialer):
         follow(neuron, pub(1), 'a')
@@ -1035,7 +1036,7 @@ class TestNotARelay:
 
     async def test_sending_the_relay_list_the_connected_list_and_the_prune_never_touch_a_link(self, neuron):
         client = mock.Mock()   # any call on it is noted
-        neuron._networkLinks = {pub(1): SimpleNamespace(client=client, bridge=mock.Mock(), task=None, label='webrtc:01010101')}
+        neuron._networkLinks = {pub(1): SimpleNamespace(client=client, bridge=mock.Mock(), task=None, label=link_label(pub(1)))}
         kept, other = relay(), relay()
         for c in (kept, other):
             c.is_connected = mock.AsyncMock(return_value=True)
@@ -1087,13 +1088,13 @@ class TestTheLoop:
     async def test_the_loop_starts_with_no_links_and_ends_closing_every_one_and_stopping_the_direct(self, neuron):
         calls = []
         loop_of(neuron, calls)
-        stale = SimpleNamespace(client=mock.Mock(), bridge=mock.Mock(), task=None, label='webrtc:stale000')
+        stale = SimpleNamespace(client=mock.Mock(), bridge=mock.Mock(), task=None, label=link_label(pub(9)))
         neuron._networkLinks = {pub(9): stale}
 
         def link():
             task = asyncio.ensure_future(asyncio.Event().wait())
             c = SimpleNamespace(client=mock.Mock(stop=mock.AsyncMock()), bridge=mock.Mock(close=mock.AsyncMock()), task=task,
-                                label='webrtc:x')
+                                label=link_label(pub(1)))
             return c
         made = [link(), link()]
 
@@ -1121,7 +1122,7 @@ class TestTheLoop:
         async def dial_pass_(ConfigClass):
             neuron._networkLinks = {pub(1): SimpleNamespace(
                 client=mock.Mock(stop=mock.AsyncMock(side_effect=RuntimeError('Client is not running'))),
-                bridge=mock.Mock(close=mock.AsyncMock(side_effect=OSError('gone'))), task=None, label='webrtc:x')}
+                bridge=mock.Mock(close=mock.AsyncMock(side_effect=OSError('gone'))), task=None, label=link_label(pub(1)))}
             calls.append('_networkDirectPass')
         neuron._networkDirectPass = dial_pass_
         task = await one_pass(neuron, calls)
