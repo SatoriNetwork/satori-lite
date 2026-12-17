@@ -35,6 +35,11 @@
                 <i class="material-icons">timeline</i>
                 <span>Predictions</span>
             </a>
+            <a href="{{ url_for('my_life.page') }}"
+               class="snp-item {{ 'snp-active' if request.endpoint == 'my_life.page' else '' }}">
+                <i class="material-icons">person</i>
+                <span>My life</span>
+            </a>
             <a href="{{ url_for('stake_management') }}"
                class="snp-item {{ 'snp-active' if request.endpoint == 'stake_management' else '' }}">
                 <i class="material-icons">handshake</i>

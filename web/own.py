@@ -175,14 +175,9 @@ def _provider(startup, stream, given):
 
 # ── The streams ─────────────────────────────────────────────────────
 
-@own.route('/api/own/streams', methods=['GET'])
-@agent_token_required
-def own_streams(startup):
-    """Every stream this neuron publishes or is subscribed to, with what it holds. The Satori Network's own streams
-    (many, and not the person's) only when kind=network."""
-    kind = request.args.get('kind')
-    if kind is not None and kind not in KINDS:
-        raise _Refused(f'kind must be one of: {", ".join(KINDS)}')
+def stream_entries(startup, kind=None):
+    """Every stream this neuron publishes or is subscribed to, with what it holds, of `kind` (the Satori Network's own
+    streams, many and not the person's, only when kind is 'network'). The streams route and the My life page read it."""
     db = startup.networkDB
     me = startup.nostrPubkey
     derived = {d['stream_name']: d for d in db.get_active_derived()}
@@ -210,7 +205,18 @@ def own_streams(startup):
                                       'inputs': [{'stream': i['stream_name'], 'provider': i['provider_pubkey']}
                                                  for i in d['inputs']]}
         streams.append(stream)
-    return jsonify({'streams': streams})
+    return streams
+
+
+@own.route('/api/own/streams', methods=['GET'])
+@agent_token_required
+def own_streams(startup):
+    """Every stream this neuron publishes or is subscribed to, with what it holds. The Satori Network's own streams
+    (many, and not the person's) only when kind=network."""
+    kind = request.args.get('kind')
+    if kind is not None and kind not in KINDS:
+        raise _Refused(f'kind must be one of: {", ".join(KINDS)}')
+    return jsonify({'streams': stream_entries(startup, kind)})
 
 
 # ── A stream's history ──────────────────────────────────────────────
@@ -240,7 +246,7 @@ def own_history(startup):
 
 # ── A stream's predictions, and how sure ────────────────────────────
 
-def _number(x):
+def is_number(x):
     if not isinstance(x, (int, float)) or isinstance(x, bool):
         return False
     try:
@@ -268,16 +274,11 @@ def _track_record(scored):
     return {'scored': n, 'mean_abs_error': mae, 'last_value_mean_abs_error': last_mae, 'skill': skill}
 
 
-@own.route('/api/own/predictions', methods=['GET'])
-@agent_token_required
-def own_predictions(startup):
-    """The newest `limit` predictions (50, at most 1000), each with the next observation after the one it followed
-    (null for the open one), and the track record: over every scored pair stored for the stream, whatever the limit, so
-    "how sure" does not change with how many were asked to see."""
-    limit = _whole('limit', PREDICTIONS_DEFAULT, PREDICTIONS_MAX)
-    stream = request.args.get('stream')
-    provider = _provider(startup, stream, request.args.get('provider'))
-    db = startup.networkDB
+def prediction_record(db, stream, provider):
+    """Each prediction stored for the stream, newest made first, paired with the first value after the one it followed
+    (None for the open one), and the track record over every scored pair. The one pairing: the predictions route and the
+    My life page both give what it gives. A pair is made_after (the observed_at it followed), value, actual, error, and
+    made_at (when the neuron made it)."""
     stored = db.get_predictions(stream, provider, limit=-1)           # newest created_at first; -1 is no limit
     made = [r['observed_at'] for r in stored if r['observed_at'] is not None]
     points = db.observed_range(stream, provider, lo=min(made)) if made else []
@@ -291,14 +292,29 @@ def own_predictions(startup):
             after = bisect_right(times, at)           # the first point strictly later: one at `at` is the value followed
             actual = values[after] if after < len(times) else None
             last = values[after - 1] if after and times[after - 1] == at else None
-        error = value - actual if _number(value) and _number(actual) else None
-        if error is not None and _number(last):
+        error = value - actual if is_number(value) and is_number(actual) else None
+        if error is not None and is_number(last):
             scored.append((value, actual, last))
-        pairs.append({'made_after': at, 'value': value, 'actual': actual, 'error': error})
-    shown = sorted(pairs[:limit], key=lambda p: (p['made_after'] is not None, p['made_after'] or 0), reverse=True)
+        pairs.append({'made_after': at, 'value': value, 'actual': actual, 'error': error,
+                      'made_at': row['created_at']})
+    return pairs, _track_record(scored)
+
+
+@own.route('/api/own/predictions', methods=['GET'])
+@agent_token_required
+def own_predictions(startup):
+    """The newest `limit` predictions (50, at most 1000), each with the next observation after the one it followed
+    (null for the open one), and the track record: over every scored pair stored for the stream, whatever the limit, so
+    "how sure" does not change with how many were asked to see."""
+    limit = _whole('limit', PREDICTIONS_DEFAULT, PREDICTIONS_MAX)
+    stream = request.args.get('stream')
+    provider = _provider(startup, stream, request.args.get('provider'))
+    pairs, track_record = prediction_record(startup.networkDB, stream, provider)
+    shown = sorted(({k: p[k] for k in ('made_after', 'value', 'actual', 'error')} for p in pairs[:limit]),
+                   key=lambda p: (p['made_after'] is not None, p['made_after'] or 0), reverse=True)
     return jsonify({'stream': stream, 'provider': provider, 'confidence': None, 'confidence_note': CONFIDENCE_NOTE,
                     'forecasts_with': _forecasts_with(startup, stream, provider),
-                    'track_record': _track_record(scored), 'predictions': shown})
+                    'track_record': track_record, 'predictions': shown})
 
 
 # ── A value logged ──────────────────────────────────────────────────
@@ -313,7 +329,7 @@ def _now() -> float:
 def _logged_value(body):
     """The `value` of a log: a finite number, or text with something in it. Anything else is no value to keep."""
     value = body.get('value')
-    if _number(value) or (isinstance(value, str) and value.strip()):
+    if is_number(value) or (isinstance(value, str) and value.strip()):
         return value
     raise _Refused('value is needed: a number, or some text (not a list, an object, true/false, NaN or an empty text)')
 
@@ -324,7 +340,7 @@ def _logged_at(body):
     now = _now()
     if at is None:
         return int(now)
-    if not _number(at) or at < 0:
+    if not is_number(at) or at < 0:
         raise _Refused('at must be a number of seconds since 1970 (as time.time() gives), or left out for now')
     if at > now + LOG_AHEAD:
         raise _Refused(f'at is in the future (more than {LOG_AHEAD} seconds ahead of the neuron\'s clock): '

@@ -1,0 +1,173 @@
+"""The My life page: each private stream of the person's, its latest value and when, the next prediction, and how its
+past predictions have scored. Behind the usual login (the agent's token is no login for it).
+
+The numbers are not computed here. The pairing of a prediction with the value after the one it followed, and the track
+record over the pairs (skill against repeating the last value), are web/own.py's: `own.prediction_record`, the code
+/api/own/predictions answers from. This file only puts them in words (`accuracy_words`) and a value in the way a person
+reads it (`readable`); the template places them.
+"""
+import logging
+import math
+
+from flask import Blueprint, jsonify, render_template
+
+from satorineuron.network_db import stored_value
+from web import own, routes
+
+my_life = Blueprint('my_life', __name__)
+logger = logging.getLogger(__name__)
+
+CUT = 200                      # a value is shown to this many characters, ending '…' when cut
+BATTERY = {2: 'charging', 3: 'full'}                  # OwnTracks' `bs`: 1 is unplugged, nothing to say of it
+CONNECTION = {'w': 'wifi', 'm': 'mobile data', 'o': 'offline'}
+
+
+# ── A value, as a person reads it ───────────────────────────────────
+
+def figure(x, digits):
+    """A number as it reads: `digits` significant digits (never fewer whole digits than it has), thousands separators,
+    no trailing zeros. 6.667241379 is '6.66724' at 6 and '6.67' at 3; 1234.5678 is '1,234.57'."""
+    if x == 0:
+        return '0'
+    if abs(x) >= 1e15 or abs(x) < 1e-9:
+        return f'{x:.{digits}g}'
+    decimals = max(0, digits - 1 - math.floor(math.log10(abs(x))))
+    text = f'{round(x, decimals):,.{decimals}f}'
+    return text.rstrip('0').rstrip('.') if '.' in text else text
+
+
+def cut(text):
+    text = text.strip()
+    return text if len(text) <= CUT else text[:CUT - 1].rstrip() + '…'
+
+
+def _piece(value):
+    """One value inside a longer text: a number as a figure, a flag as yes or no, text as it is. None for a value that
+    has no place in a line of words (nothing, or something that holds more)."""
+    if isinstance(value, bool):
+        return 'yes' if value else 'no'
+    if own.is_number(value):
+        return figure(value, 6)
+    if isinstance(value, str):
+        return value.strip() or None
+    return None
+
+
+def _place(point):
+    """A location as words: '51.5000 N, 0.1000 W · battery 81%, charging · wifi', or None when it has no place."""
+    lat, lon = point.get('lat'), point.get('lon')
+    if not (own.is_number(lat) and own.is_number(lon)):
+        return None
+    parts = [f'{abs(lat):.4f} {"N" if lat >= 0 else "S"}, {abs(lon):.4f} {"E" if lon >= 0 else "W"}']
+    battery = []
+    if own.is_number(point.get('batt')):
+        battery.append(f'battery {figure(point["batt"], 3)}%')
+    if BATTERY.get(point.get('bs')):
+        battery.append(BATTERY[point['bs']])
+    if battery:
+        parts.append(', '.join(battery))
+    if CONNECTION.get(point.get('conn')):
+        parts.append(CONNECTION[point['conn']])
+    return ' · '.join(parts)
+
+
+def _transition(point):
+    """OwnTracks' entering or leaving a place, as words; None for any other event."""
+    verb = {'enter': 'Entered', 'leave': 'Left'}.get(point.get('event'))
+    if not verb:
+        return None
+    desc = point.get('desc')
+    return f'{verb} {desc.strip() if isinstance(desc, str) and desc.strip() else "a place"}'
+
+
+def _pieces(point):
+    """Any other object as 'key: value, key: value': without the keys that start with _, a nested value or a nothing."""
+    shown = []
+    for key, value in point.items():
+        text = None if str(key).startswith('_') else _piece(value)
+        if text is not None:
+            shown.append(f'{key}: {text}')
+    return ', '.join(shown) or 'nothing to show'
+
+
+def readable(value):
+    """A stored value as a person reads it: a figure, some words, a place, a list's items or an object's pieces; never
+    its JSON."""
+    if isinstance(value, dict):
+        kind = value.get('_type')
+        text = (kind == 'location' and _place(value)) or (kind == 'transition' and _transition(value))
+        return cut(text or _pieces(value))
+    if isinstance(value, list):
+        return cut(', '.join(filter(None, map(_piece, value))) or 'nothing to show')
+    return cut(_piece(value) or str(value if value is not None else ''))
+
+
+# ── How the past predictions scored, in words ───────────────────────
+
+def accuracy_words(record, predicting, numeric):
+    """The track record (own.prediction_record's), said plainly. `numeric` is whether the stream holds numbers (only
+    those are scored). A state the page can place, a headline and a detail."""
+    if not predicting:
+        return {'state': 'not_predicted', 'headline': 'Not scored',
+                'detail': 'The neuron does not predict this stream.', 'track_record': None}
+    if not numeric:
+        return {'state': 'only_numbers', 'headline': 'Not scored',
+                'detail': 'Only streams of numbers are scored.', 'track_record': record}
+    n = record['scored']
+    if n < own.SKILL_MIN_SCORED:
+        return {'state': 'too_few', 'headline': 'Too few predictions are scored yet',
+                'detail': f'{n} of {own.SKILL_MIN_SCORED} scored so far', 'track_record': record}
+    headline = f'Off by {figure(record["mean_abs_error"], 3)} on average'
+    skill = record['skill']
+    if skill is None:
+        state, detail = 'unchanging', 'The value never changed, so repeating the last value was never off'
+    else:
+        percent = int(abs(skill) * 100 + 0.5)
+        if percent == 0:
+            state, detail = 'as_close', 'As close as repeating the last value'
+        elif skill > 0:
+            state, detail = 'closer', f'{percent}% closer than repeating the last value'
+        else:
+            state, detail = 'further', f'{percent}% further off than repeating the last value'
+    return {'state': state, 'headline': headline, 'detail': f'{detail} ({n} predictions)', 'track_record': record}
+
+
+# ── The streams ─────────────────────────────────────────────────────
+
+def _entry(db, stream):
+    name, provider, predicted = stream['stream'], stream['provider'], stream['predicting']
+    newest = db.observed_page(name, provider, None, 1)
+    raw = stored_value(newest[0][3]) if newest else None
+    latest = {'text': readable(raw), 'at': newest[0][0]} if newest and raw is not None else None
+    pairs, record = own.prediction_record(db, name, provider) if predicted else ([], None)
+    open_one = pairs[0] if pairs and pairs[0]['actual'] is None else None
+    return {'stream': name, 'provider': provider, 'predicted': predicted, 'latest': latest,
+            'next': {'text': readable(open_one['value']), 'made_at': open_one['made_at']} if open_one else None,
+            'accuracy': accuracy_words(record, predicted, raw is None or own.is_number(raw))}
+
+
+def private_streams(startup):
+    """Each private stream of the person's, by name: not a stream's own predictions, nor a public stream, nor the Satori
+    Network's."""
+    mine = [s for s in own.stream_entries(startup) if s['private'] and s['kind'] != 'prediction']
+    return [_entry(startup.networkDB, s) for s in sorted(mine, key=lambda s: s['stream'].lower())]
+
+
+@my_life.route('/my-life')
+@routes.login_required
+def page():
+    from satorineuron import VERSION
+    return render_template('my_life.html', version=VERSION)
+
+
+@my_life.route('/api/my-life')
+@routes.login_required
+def data():
+    startup = routes.get_startup()
+    if startup is None:
+        return jsonify({'error': 'The neuron has not started yet; try again in a minute.'}), 503
+    try:
+        return jsonify({'streams': private_streams(startup)})
+    except Exception:
+        logger.exception('My life could not read the streams')
+        return jsonify({'error': "Your streams could not be read. The neuron's log says why."}), 500

@@ -3824,3 +3824,7 @@ def register_routes(app):
     # An agent's access: its token's panel routes and the reads it makes (web/own.py).
     from web.own import own
     app.register_blueprint(own)
+
+    # The My life page: each private stream's latest value, next prediction and past accuracy (web/my_life.py).
+    from web.my_life import my_life
+    app.register_blueprint(my_life)
