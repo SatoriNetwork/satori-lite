@@ -246,11 +246,16 @@ class TestShowCode:
 
 
 def _inline(link):
-    """The JSON a link's `inline` carries, read as OwnTracks' Android does: the raw query, split on & and =, each
-    value percent-decoded (a + is a space there), then base64."""
+    """The JSON a link's `inline` carries, read as each OwnTracks app reads it, then base64 (both standard alphabet):
+    Android takes the raw query, splits on & and =, and runs java.net.URLDecoder on each value (a + is a space there:
+    LoadViewModel.kt); iOS takes NSURLComponents' queryItems, whose values are percent-decoded and whose + stays a +
+    (OwnTracksAppDelegate.m processURIConfig). The two must give the one JSON."""
     assert link.startswith("owntracks:///config?inline=")
-    value = urllib.parse.unquote_plus(link.split("?inline=", 1)[1])
-    return json.loads(base64.b64decode(value, validate=True))
+    value = link.split("?inline=", 1)[1]
+    android, ios = (json.loads(base64.b64decode(decode(value), validate=True))
+                    for decode in (urllib.parse.unquote_plus, urllib.parse.unquote))
+    assert android == ios
+    return android
 
 
 class TestOwnTracks:
