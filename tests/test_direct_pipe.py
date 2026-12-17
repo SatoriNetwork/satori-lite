@@ -1,15 +1,19 @@
 """Direct links, piece 7: the strfry pipe (lite-direct design, Q5 and section 8, piece 7).
 
-While the neuron's own relay runs, an incoming link's relay half is that relay: each link opens its own websocket to it and pipes
-REQ and CLOSE to it and the replies back. An EVENT is refused as ever. With the relay off, or gone, the ring answers as before.
+The pipe adds to the ring and never replaces it. The ring answers every REQ as it always did (its history, then its live pushes).
+While the neuron's own relay runs, the REQ goes to it as well, narrowed to our own streams: each link opens its own websocket and
+pipes REQ and CLOSE to it. What the relay sends comes back to the follower past the reply guards, and never as a copy of what the
+ring already sent on that subscription (by id, and by `record`'s copy rule). The follower's EOSE waits for the relay's EOSE, or for
+its drop, or for `pipeS`. A drop ends that wait and nothing more: the ring was answering all along. An EVENT is refused as ever.
+Why not replace: a relay that runs but is not connected to the neuron holds none of our events, and the link would be empty.
 
 The fake relay is a real websocket server on loopback (websockets), holding what a strfry holds and answering REQ by the filter it
 is sent. What the link carries is judged twice: by what the relay is sent (the narrowing: the follower's filters are cut down to our
 own streams before they leave), and by what comes back (a relay that answers wider than asked, as a bug or a stored stranger's
 event would make it, is still not carried).
 
-What a link carries is what the ring carries (`Direct.record`): our own announcements and observations (kinds 34600 and 34601),
-none addressed to anyone, none of a private stream. The two are the same rule, `Direct._carried`.
+What a link carries is one rule, for the ring's answer (history and live) and for the pipe's: our own announcements and
+observations (kinds 34600 and 34601) of a stream, none addressed to anyone, none of a stream that is private now (`withheld`).
 """
 import asyncio
 import json
@@ -20,7 +24,7 @@ from websockets.asyncio.server import serve
 from satorineuron import direct
 from satorineuron.direct import KIND_DATASTREAM_ANNOUNCE, KIND_DATASTREAM_DATA, select
 from tests.fake_direct import FAKE_CRYPTO, until
-from tests.test_direct import T0, announced, clock, net, own, rtc, tick  # noqa: F401  (the fixtures: parties over fake peer connections)
+from tests.test_direct import T0, again, announced, clock, net, own, rtc, tick  # noqa: F401  (the fixtures: parties over fake peer connections)
 
 
 class FakeRelay:
@@ -33,6 +37,8 @@ class FakeRelay:
         self.frames = []
         self.opened = 0
         self.dropAfter = None  # a REQ is answered with this many events, then the connection is dropped, before EOSE
+        self.delay = 0  # seconds before a REQ is answered
+        self.refuse = None  # a REQ is answered with CLOSED and this text, no events, no EOSE
         self._live = {}  # connection -> {sub id: filters}
         self._server = None
         self.port = 0
@@ -84,6 +90,11 @@ class FakeRelay:
                 self.frames.append(m)
                 if m[0] == 'REQ':
                     subs[m[1]] = m[2:]
+                    if self.refuse is not None:
+                        await ws.send(json.dumps(['CLOSED', m[1], self.refuse]))
+                        continue
+                    if self.delay:
+                        await asyncio.sleep(self.delay)
                     hits = list(self.events) if self.leaky else list(reversed(select(m[2:], self.events)))
                     if self.dropAfter is not None:
                         hits = hits[:self.dropAfter]
@@ -149,15 +160,88 @@ def stranger(net):
 
 class TestRelayRuns:
 
-    async def test_a_req_is_answered_by_the_relay_oldest_first_and_then_eose_and_not_by_the_ring(self, net, strfry):
+    async def test_a_req_is_answered_by_the_ring_and_then_by_the_relay_with_what_the_ring_did_not_send_and_then_eose_once(self, net, strfry):
         b, app = await publisher(net, strfry)
         held = [own(b, 's1', 1, T0 + 1), own(b, 's1', 2, T0 + 2), own(b, 's1', 3, T0 + 3)]
         strfry.events += held
-        b.record(own(b, 's1', 9, T0 + 9))  # the ring holds a value the relay does not: the relay answers, not the ring
+        ring = [held[1], own(b, 's1', 9, T0 + 9)]  # the ring holds one the relay holds too, and one it does not
+        for e in ring:
+            b.record(e)
         app.send(['REQ', 'f', {'kinds': [34601], '#d': ['s1']}])
         await until(lambda: app.kinds('EOSE'))
-        assert app.ids() == [e['id'] for e in held]
-        assert app.got[-1] == ['EOSE', 'f']
+        await tick(0.1)
+        assert app.ids() == [ring[0]['id'], ring[1]['id'], held[0]['id'], held[2]['id']]  # the ring's, oldest first; the relay's rest
+        assert app.got[-1] == ['EOSE', 'f'] and len(app.kinds('EOSE')) == 1  # the end of both, told once
+
+    async def test_the_eose_waits_for_the_relays_while_the_rings_answer_is_already_there(self, net, strfry):
+        b, app = await publisher(net, strfry)
+        strfry.delay = 0.4
+        r, h = own(b, 's1', 1, T0 + 1), own(b, 's1', 2, T0 + 2)
+        b.record(r)
+        strfry.events += [h]
+        app.send(['REQ', 'f', {'kinds': [34601]}])
+        await until(lambda: app.ids() == [r['id']])  # the ring's answer does not wait for the relay
+        await tick(0.15)
+        assert app.kinds('EOSE') == []  # the end does
+        await until(lambda: app.kinds('EOSE'))
+        assert [m[0] for m in app.got] == ['EVENT', 'EVENT', 'EOSE'] and app.ids() == [r['id'], h['id']]
+
+    async def test_a_relay_that_runs_but_holds_none_of_ours_the_ring_still_answers_history_and_live(self, net, strfry):
+        """The neuron need not be connected to its own relay: then the relay holds nothing of ours, and the link is the ring's."""
+        b, app = await publisher(net, strfry)
+        r = own(b, 's1', 1, T0 + 1)
+        b.record(r)
+        app.send(['REQ', 'f', {'kinds': [34601]}])
+        await until(lambda: app.kinds('EOSE'))
+        assert app.ids() == [r['id']] and strfry.reqs()  # asked, and empty
+        live = own(b, 's1', 2, T0 + 2)
+        b.record(live)  # the relay is never sent it, as the neuron is not connected to it
+        await until(lambda: app.ids() == [r['id'], live['id']])
+
+    async def test_a_relay_that_holds_ours_when_the_ring_is_empty_the_neuron_restarted_the_relay_answers(self, net, strfry):
+        b, app = await publisher(net, strfry)
+        held = [own(b, 's1', 1, T0 + 1), own(b, 's1', 2, T0 + 2)]
+        strfry.events += held
+        app.send(['REQ', 'f', {'kinds': [34601]}])
+        await until(lambda: app.kinds('EOSE'))
+        assert app.ids() == [e['id'] for e in held] and app.got[-1] == ['EOSE', 'f']
+
+    async def test_a_copy_the_relay_holds_of_what_the_ring_sent_is_not_carried_though_its_id_and_created_at_differ(self, net, strfry):
+        b, app = await publisher(net, strfry)
+        o = own(b, 's1', 1, T0 + 1)
+        copy = again(b, o, T0 + 2)
+        assert copy['id'] != o['id']
+        b.record(o)
+        strfry.events += [copy, own(b, 's1', 2, T0 + 3)]
+        app.send(['REQ', 'f', {'kinds': [34601]}])
+        await until(lambda: app.kinds('EOSE'))
+        assert app.seqs() == [1, 2]
+
+    async def test_a_copy_of_what_the_ring_pushed_live_is_not_carried_when_the_relay_pushes_it(self, net, strfry):
+        b, app = await publisher(net, strfry)
+        app.send(['REQ', 'f', {'kinds': [34601]}])
+        await until(lambda: app.kinds('EOSE'))
+        o = own(b, 's1', 1, T0 + 1)
+        b.record(o)
+        await until(lambda: app.ids() == [o['id']])
+        await strfry.push(again(b, o, T0 + 2))  # a second relay client's copy of it
+        await strfry.push(o)  # and the event itself
+        await strfry.push(own(b, 's1', 2, T0 + 3))  # one the ring never had
+        await until(lambda: app.seqs() == [1, 2])
+        await tick(0.1)
+        assert app.seqs() == [1, 2]
+
+    async def test_an_event_is_carried_once_on_each_subscription_whichever_of_the_ring_and_the_relay_sent_it_first(self, net, strfry):
+        b, app = await publisher(net, strfry)
+        o = own(b, 's1', 1, T0 + 1)
+        strfry.events += [o]
+        app.send(['REQ', 'f', {'kinds': [34601]}])
+        await until(lambda: app.ids() == [o['id']])  # the relay's, first
+        b.record(o)  # then the neuron's ring gets it: its live push of it to `f` is the same event again
+        app.send(['REQ', 'g', {'kinds': [34601]}])  # a second subscription: the ring's history first, then the relay's copy of it
+        await until(lambda: len(app.kinds('EOSE')) == 2)
+        await tick(0.1)
+        assert [m[1] for m in app.got if m[0] == 'EVENT'] == ['f', 'g']
 
     async def test_the_filters_that_reach_the_relay_are_cut_down_to_our_own_pubkey_and_the_kinds_a_link_carries(self, net, strfry):
         b, app = await publisher(net, strfry)
@@ -231,7 +315,7 @@ class TestRelayRuns:
         await tick(0.1)
         assert app.ids() == [first['id']]
 
-    async def test_an_event_the_relay_pushes_live_is_carried_once_and_the_ring_does_not_push_it_as_well(self, net, strfry):
+    async def test_an_event_the_ring_pushes_live_and_the_relay_too_is_carried_once(self, net, strfry):
         b, app = await publisher(net, strfry)
         app.send(['REQ', 'f', {'kinds': [34601], '#d': ['s1']}])
         await until(lambda: app.kinds('EOSE'))
@@ -242,6 +326,15 @@ class TestRelayRuns:
         await tick(0.1)
         assert app.ids() == [e['id']]
 
+    async def test_an_event_only_the_relay_pushes_live_is_carried_and_one_only_the_ring_pushes_too(self, net, strfry):
+        b, app = await publisher(net, strfry)
+        app.send(['REQ', 'f', {'kinds': [34601]}])
+        await until(lambda: app.kinds('EOSE'))
+        viaRelay, viaRing = own(b, 's1', 1, T0 + 1), own(b, 's2', 1, T0 + 2)
+        await strfry.push(viaRelay)
+        b.record(viaRing)
+        await until(lambda: sorted(app.ids()) == sorted([viaRelay['id'], viaRing['id']]))
+
     async def test_a_req_with_the_same_id_again_is_the_relays_to_answer_again(self, net, strfry):
         b, app = await publisher(net, strfry)
         strfry.events += [own(b, 's1', 1, T0 + 1)]
@@ -250,6 +343,16 @@ class TestRelayRuns:
         app.send(['REQ', 'f', {'kinds': [34601]}])
         await until(lambda: len(app.kinds('EOSE')) == 2)
         assert len(strfry.reqs()) == 2 and strfry.opened == 1  # one websocket for the link
+        assert [m[0] for m in app.got] == ['EVENT', 'EOSE', 'EVENT', 'EOSE']  # the second answer is whole: its own sub, nothing seen yet
+
+    async def test_a_req_that_replaces_a_piped_one_with_a_filter_the_relay_is_not_asked_closes_the_relays_subscription(self, net, strfry):
+        b, app = await publisher(net, strfry)
+        s = stranger(net).key.pubkey
+        app.send(['REQ', 'f', {'kinds': [34601]}])
+        await until(lambda: app.kinds('EOSE'))
+        app.send(['REQ', 'f', {'authors': [s]}])
+        await until(lambda: ['CLOSE', 'f'] in strfry.frames and len(app.kinds('EOSE')) == 2)
+        assert len(strfry.reqs()) == 1
 
     async def test_an_event_is_still_refused_and_never_reaches_the_relay(self, net, strfry):
         b, app = await publisher(net, strfry)
@@ -279,12 +382,29 @@ class TestRelayRuns:
         await tick(0.15)
         assert app.got == [['EOSE', 'f']]
 
-    async def test_a_closed_from_the_relay_is_told_to_the_app_and_the_subscription_ends(self, net, strfry):
+    async def test_a_closed_from_the_relay_ends_its_part_of_the_subscription_and_is_not_told_the_ring_goes_on(self, net, strfry):
         b, app = await publisher(net, strfry)
         app.send(['REQ', 'f', {'kinds': [34601]}])
         await until(lambda: app.kinds('EOSE'))
         await strfry.say('CLOSED', 'f', 'error: shutting down')
-        await until(lambda: ['CLOSED', 'f', 'error: shutting down'] in app.got)
+        await tick(0.1)
+        e = own(b, 's1', 1, T0 + 1)
+        b.record(e)
+        await until(lambda: app.ids() == [e['id']])
+        assert not [m for m in app.got if m[0] == 'CLOSED']
+        late = own(b, 's1', 2, T0 + 2)
+        await strfry.push(late)  # its part is over: what it pushes on that subscription now is not carried
+        await tick(0.1)
+        assert app.ids() == [e['id']]
+
+    async def test_a_closed_from_the_relay_in_answer_to_the_req_ends_the_wait_for_its_eose(self, net, strfry):
+        b, app = await publisher(net, strfry)
+        strfry.refuse = 'error: too many filters'
+        r = own(b, 's1', 1, T0 + 1)
+        b.record(r)
+        app.send(['REQ', 'f', {'kinds': [34601]}])
+        await until(lambda: app.kinds('EOSE'))
+        assert app.got == [['EVENT', 'f', r], ['EOSE', 'f']]
 
     async def test_each_link_has_its_own_websocket_and_what_one_asks_the_other_does_not_get(self, net, strfry):
         b, one = await publisher(net, strfry)
@@ -320,7 +440,7 @@ class TestRelayRuns:
         b, app = await publisher(net, strfry, subsPerLink=2)
         for i in ('a', 'b', 'c'):
             app.send(['REQ', i, {'kinds': [34601]}])
-        await until(lambda: ['CLOSED', 'c', 'error: too many subscriptions'] in app.got)
+        await until(lambda: ['CLOSED', 'c', 'error: too many subscriptions'] in app.got and len(app.kinds('EOSE')) == 2)
         assert [r[1] for r in strfry.reqs()] == ['a', 'b']
         app.send(['CLOSE', 'a'])
         app.send(['REQ', 'c', {'kinds': [34601]}])
@@ -395,10 +515,69 @@ class TestWhatALinkCarries:
         assert app.ids() == [held['ours']['id']]
 
     async def test_the_ring_and_the_pipe_carry_the_same_events(self, net, strfry):
-        """One rule: what `record` keeps is what the pipe carries, for each of these."""
+        """One rule: what `record` keeps is what `_carried` says, for each of these (what the pipe and the ring's answer both start
+        from); `withheld` is the other half, and the next tests are about it."""
         b, app = await publisher(net, strfry, withheld=lambda stream: False)
         for k, e in kept_events(net, b).items():
             assert direct.Direct._carried(b, e) == (b._kept.get(e['id']) is not None or (b.record(e) or e['id'] in b._kept)), k
+
+    @pytest.mark.parametrize('relay', [False, True])
+    async def test_the_rings_answer_withholds_a_stream_that_is_private_now_history_and_live(self, net, strfry, relay):
+        """The ring's old gap: a stream turned private keeps its last public value in the ring. Now the ring's answer holds it
+        back as the pipe's does, with the relay on or off."""
+        private = set()
+        b, app = await publisher(net, strfry if relay else None, withheld=lambda stream: stream in private)
+        old, other = own(b, 's1', 1, T0 + 1), own(b, 's2', 1, T0 + 2)
+        b.record(old)
+        b.record(other)
+        private.add('s1')  # it was public when it was recorded
+        app.send(['REQ', 'f', {'kinds': [34601]}])
+        await until(lambda: app.kinds('EOSE'))
+        assert app.ids() == [other['id']]
+        b.record(own(b, 's1', 2, T0 + 3))  # and a new value of it is not pushed live
+        b.record(own(b, 's2', 2, T0 + 4))
+        await until(lambda: app.seqs() == [1, 2])
+        await tick(0.1)
+        assert app.ids()[0] == other['id'] and app.seqs() == [1, 2] and len(app.ids()) == 2
+
+    async def test_the_rings_answer_does_not_carry_what_it_cannot_tell_is_public(self, net, strfry):
+        def broken(stream):
+            raise RuntimeError('the database is locked')
+        b, app = await publisher(net, None, withheld=broken)
+        b.record(own(b, 's1', 1, T0 + 1))
+        app.send(['REQ', 'f', {}])
+        await until(lambda: app.kinds('EOSE'))
+        b.record(own(b, 's1', 2, T0 + 2))
+        await tick(0.1)
+        assert app.ids() == []
+
+    async def test_the_rings_answer_does_not_carry_an_event_with_no_stream_though_the_ring_keeps_it(self, net, strfry):
+        """There is no stream to ask `withheld` about: as with the pipe, it is not told."""
+        b, app = await publisher(net, None, withheld=lambda stream: False)
+        e = own(b, 'x', 6, T0 + 9, tags=[['seq', '6']])
+        b.record(e)
+        assert b.kept() == [e]
+        app.send(['REQ', 'f', {}])
+        await until(lambda: app.kinds('EOSE'))
+        b.record(own(b, 'x', 7, T0 + 10, tags=[['seq', '7']]))
+        await tick(0.1)
+        assert app.ids() == []
+
+    async def test_a_stream_is_asked_about_once_for_an_answer_and_away_from_the_loop(self, net, strfry):
+        import threading
+        asked = []
+
+        def withheld(stream):
+            asked.append((stream, threading.get_ident()))
+            return False
+        b, app = await publisher(net, strfry, withheld=withheld)
+        for i in range(1, 6):
+            b.record(own(b, 's1', i, T0 + i))
+        app.send(['REQ', 'f', {'kinds': [34601]}])
+        await until(lambda: app.kinds('EOSE'))
+        assert len(app.ids()) == 5
+        assert [a[0] for a in asked] == ['s1']  # five events of one stream: one question
+        assert all(a[1] != threading.get_ident() for a in asked)  # a database read does not block the loop
 
     async def test_a_stream_that_is_private_now_is_not_carried_even_if_the_relay_still_holds_its_last_value(self, net, strfry):
         private = set()
@@ -456,7 +635,7 @@ class TestRelayStoppedOrDropping:
         b.record(e)
         await until(lambda: app.ids() == [e['id']])
 
-    async def test_a_relay_stopped_between_two_reqs_the_second_is_the_rings(self, net, strfry):
+    async def test_a_relay_stopped_between_two_reqs_the_second_is_the_rings_alone(self, net, strfry):
         up = {'on': True}
         b, app = await publisher(net, strfry, relay=lambda: strfry.url if up['on'] else None)
         piped, ringed = own(b, 's1', 1, T0 + 1), own(b, 's1', 2, T0 + 2)
@@ -464,14 +643,14 @@ class TestRelayStoppedOrDropping:
         b.record(ringed)
         app.send(['REQ', 'f', {'kinds': [34601]}])
         await until(lambda: app.kinds('EOSE'))
-        assert app.ids() == [piped['id']]
+        assert app.ids() == [ringed['id'], piped['id']]  # the ring's, then the relay's
         await strfry.stop()
         up['on'] = False
         app.send(['REQ', 'g', {'kinds': [34601]}])
         await until(lambda: len(app.kinds('EOSE')) == 2)
-        assert app.ids() == [piped['id'], ringed['id']]
+        assert app.ids() == [ringed['id'], piped['id'], ringed['id']]
 
-    async def test_a_relay_the_neuron_thinks_runs_but_that_refuses_the_connection_the_ring_answers(self, net, strfry):
+    async def test_a_relay_the_neuron_thinks_runs_but_that_refuses_the_connection_the_wait_ends_and_the_ring_answered(self, net, strfry):
         url = strfry.url
         await strfry.stop()  # nothing listens at that port now
         b, app = await publisher(net, None, relay=lambda: url)
@@ -481,7 +660,7 @@ class TestRelayStoppedOrDropping:
         await until(lambda: app.kinds('EOSE'))
         assert app.ids() == [e['id']] and app.got[-1] == ['EOSE', 'f']
 
-    async def test_a_relay_that_takes_the_connection_and_never_answers_the_ring_answers_after_the_wait(self, net, strfry):
+    async def test_a_relay_that_takes_the_connection_and_never_answers_the_eose_comes_after_the_wait(self, net, strfry):
         async def mute(ws):
             await asyncio.sleep(30)
         server = await serve(mute, '127.0.0.1', 0, process_request=lambda c, r: None)
@@ -491,12 +670,15 @@ class TestRelayStoppedOrDropping:
             e = own(b, 's1', 1, T0 + 1)
             b.record(e)
             app.send(['REQ', 'f', {'kinds': [34601]}])
-            await until(lambda: app.kinds('EOSE'), seconds=3)
-            assert app.ids() == [e['id']]
+            await until(lambda: app.ids() == [e['id']])  # the ring's answer does not wait
+            await tick(0.1)
+            assert app.kinds('EOSE') == []
+            await until(lambda: app.kinds('EOSE'), seconds=3)  # the end does, pipeS
+            assert app.ids() == [e['id']] and app.got[-1] == ['EOSE', 'f']
         finally:
             server.close(close_connections=True)
 
-    async def test_the_relay_drops_in_the_middle_of_an_answer_the_ring_finishes_it(self, net, strfry):
+    async def test_the_relay_drops_in_the_middle_of_an_answer_the_drop_ends_the_wait_for_its_eose_and_nothing_more(self, net, strfry):
         b, app = await publisher(net, strfry)
         theirs = [own(b, 's1', 1, T0 + 1), own(b, 's1', 2, T0 + 2)]
         strfry.events += theirs
@@ -505,8 +687,35 @@ class TestRelayStoppedOrDropping:
         b.record(ring)
         app.send(['REQ', 'f', {'kinds': [34601]}])
         await until(lambda: app.kinds('EOSE'))
-        assert app.ids()[0] == theirs[0]['id']  # what the relay had said is not unsaid
-        assert app.ids()[-1] == ring['id'] and app.got[-1] == ['EOSE', 'f']  # and the ring's answer follows, with its EOSE
+        await tick(0.1)
+        # the ring's answer was never re-sent: it was there all along; what the relay had said is not unsaid; one EOSE, last
+        assert app.ids() == [ring['id'], theirs[0]['id']] and app.got[-1] == ['EOSE', 'f'] and len(app.kinds('EOSE')) == 1
+
+    async def test_a_drop_ends_the_wait_of_every_subscription_that_was_waiting(self, net, strfry):
+        b, app = await publisher(net, strfry)
+        strfry.delay = 10
+        r = own(b, 's1', 1, T0 + 1)
+        b.record(r)
+        app.send(['REQ', 'f', {'kinds': [34601]}])
+        app.send(['REQ', 'g', {'kinds': [34601]}])
+        await until(lambda: len(strfry.reqs()) >= 1 and app.ids() == [r['id'], r['id']])
+        assert app.kinds('EOSE') == []
+        strfry.drop()
+        await until(lambda: len(app.kinds('EOSE')) == 2)
+        assert sorted(m[1] for m in app.got if m[0] == 'EOSE') == ['f', 'g']
+
+    async def test_the_wait_ends_at_pipes_and_a_later_event_of_the_relay_is_carried_with_no_second_eose(self, net, strfry):
+        b, app = await publisher(net, strfry, pipeS=0.15)
+        strfry.delay = 0.5
+        r, h = own(b, 's1', 1, T0 + 1), own(b, 's1', 2, T0 + 2)
+        b.record(r)
+        strfry.events += [h]
+        app.send(['REQ', 'f', {'kinds': [34601]}])
+        await until(lambda: app.kinds('EOSE'), seconds=2)
+        assert app.ids() == [r['id']]
+        await until(lambda: app.ids() == [r['id'], h['id']])
+        await tick(0.1)
+        assert app.kinds('EOSE') == ['EOSE']
 
     async def test_the_relay_drops_after_the_answer_a_later_event_is_pushed_from_the_ring(self, net, strfry):
         b, app = await publisher(net, strfry)

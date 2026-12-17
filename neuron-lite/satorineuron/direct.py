@@ -3,7 +3,8 @@ src/neuron/direct.js, with its names and its numbers (docs/plans/market.md, "Dir
 /tmp/owner-satori/lite-direct-design.md, section 4). This is the core: no aiortc and no nostr-sdk is imported here, both
 are handed in (the peer connection, the four crypto functions) and the defaults reach nostr-sdk only when they are called.
 
-    d = Direct(key=Key(secret, pubkey), central=..., RTCPeerConnection=..., publish=..., now=..., onChange=...)
+    d = Direct(key=Key(secret, pubkey), central=..., RTCPeerConnection=..., publish=..., now=..., onChange=...,
+               relay=..., withheld=...)
     d.supported                     a peer connection was given
     await d.iceServers()            central's STUN and TURN servers (central().ice()), or None: no new link this pass
     await d.dial(pubkey)            an offer through the relays -> the open data channel "nostr"
@@ -19,6 +20,14 @@ tagged ["p", recipient]; the session id pairs them. Vanilla ICE: the whole sdp g
 most), no trickle. The relay half answers REQ and CLOSE as a relay would from what we published of our own streams, and
 refuses an EVENT: a link carries the publisher's own streams.
 
+The relay half has two modes, and the second adds to the first, never replaces it. The ring (`record`, `kept`) answers every REQ,
+history and live pushes, as it always did. While the neuron's own relay runs (`relay()` gives its ws URL) the REQ also goes to it,
+narrowed to our own key and the two kinds, over a websocket of the link's own (`_Pipe`); what it sends comes back to the follower
+past the reply guards and never as a copy of what the ring sent on that subscription. The follower's EOSE waits for the relay's
+EOSE, its drop, or `pipeS`. The relay may hold none of our events (the neuron need not be connected to it): the ring answers all
+the same. What a link carries, from either, is one rule: `_carried` (what never changes) and not `withheld(stream)` (checked when
+it goes out, off the loop; failing to tell is withheld).
+
 What is handed in (the shape of aiortc's, which direct_rtc.py gives; the tests' fake is tests/fake_direct.py):
     RTCPeerConnection(config)   config {'iceServers': [...]}; createDataChannel(label), async createOffer / createAnswer /
                                 setLocalDescription(d) / setRemoteDescription(d) with d.type and d.sdp, iceGatheringState,
@@ -30,6 +39,7 @@ What is handed in (the shape of aiortc's, which direct_rtc.py gives; the tests' 
     nip04Encrypt(secret, peer, text) -> str; nip04Decrypt(secret, peer, text) -> str (raises when it cannot)
 """
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -210,23 +220,118 @@ def _noConstant(name):
     raise ValueError(name)  # JSON.parse has no NaN or Infinity: a message holding one is no message
 
 
+def narrow(filters, pubkey):
+    """The filters that may go to the relay for a follower's: only our own pubkey as author (a filter that names others, and not
+    us, or no list at all, is dropped; one that names us among others keeps us alone) and only the kinds a link carries (a filter
+    with none of them is dropped); everything else as it was. [] when no filter is left: the relay is not asked."""
+    out = []
+    for f in filters:
+        if not isinstance(f, dict):
+            continue
+        g = dict(f)
+        if 'authors' in g and not (isinstance(g['authors'], list) and pubkey in g['authors']):
+            continue
+        g['authors'] = [pubkey]
+        if 'kinds' in g:
+            if not isinstance(g['kinds'], list):
+                continue
+            g['kinds'] = list(dict.fromkeys(k for k in g['kinds'] if type(k) is int and k in SERVED))
+            if not g['kinds']:
+                continue
+        else:
+            g['kinds'] = list(SERVED)
+        out.append(g)
+    return out
+
+
+class _Sub:
+    """A follower's subscription on a link: its filters, who still owes it an end (`owed`: 'ring', 'pipe'; its EOSE goes when both
+    have given theirs), the pipe that carries its narrowed REQ (None when none does), and, while one does, what has gone out on it
+    (`sent`: ids and the digests of what a copy shares, so that an event goes out once whichever of the two has it first)."""
+
+    def __init__(self, id, filters):
+        self.id, self.filters = id, filters
+        self.live = True  # False once it is closed, or its link is: what is queued for it is not told
+        self.owed = {'ring'}
+        self.told = False
+        self.pipe = None
+        self.sent = None
+        self.timer = None
+
+
+class _Pipe:
+    """A link's websocket to the neuron's own relay. What is sent before it is open waits, in order. What comes back goes to
+    `onFrame(pipe, text)`; its end, whatever the cause (it never opened, the relay closed or crashed), to `onDrop(pipe)`, once,
+    unless it was closed from here."""
+
+    def __init__(self, url, connectS, onFrame, onDrop):
+        self.url, self.connectS, self.onFrame, self.onDrop = url, connectS, onFrame, onDrop
+        self.closed = False
+        self._out = asyncio.Queue()
+        self._task = asyncio.ensure_future(self._run())
+
+    def send(self, frame):
+        self._out.put_nowait(json.dumps(frame, separators=(',', ':')))
+
+    def close(self):
+        self.closed = True
+        self._task.cancel()
+
+    async def _run(self):
+        ws = None
+        try:
+            from websockets.asyncio.client import connect
+            ws = await connect(self.url, open_timeout=self.connectS)
+            writer = asyncio.ensure_future(self._write(ws))
+            try:
+                async for raw in ws:
+                    self.onFrame(self, raw)
+            finally:
+                writer.cancel()
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            log.info('direct links: the pipe to the relay ended: %s', err)
+        finally:
+            if ws is not None:
+                try:
+                    await asyncio.wait_for(ws.close(), 1)
+                except Exception:
+                    pass
+            if not self.closed:
+                self.onDrop(self)
+
+    async def _write(self, ws):
+        try:
+            while True:
+                await ws.send(await self._out.get())
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # the reader sees the connection end
+            pass
+
+
 class _Link:
     def __init__(self, peer, pc, since):
         self.peer, self.pc, self.since = peer, pc, since
         self.channel = None
-        self.subs = {}  # subscription id -> its filters
+        self.subs = {}  # subscription id -> _Sub
         self.state = 'connecting'
+        self.pipe = None  # the _Pipe to the relay, made by the first REQ that finds it running
+        self.work = None  # what is to be done for this link, in order: (function, args); `runner` does it
+        self.runner = None
 
 
 class Direct:
     def __init__(self, key, central, RTCPeerConnection=None, now=time.time, publish=None, onChange=lambda: None,
                  signEvent=signEvent, verifyEvent=verifyEvent, nip04Encrypt=nip04Encrypt, nip04Decrypt=nip04Decrypt,
                  gatherMs=5000, answerMs=20_000, openMs=15_000, maxIn=16, offersPer=6, offerWindowS=600, skewS=120,
-                 keepMax=1000, keepPerStream=50, subsPerLink=20):
+                 keepMax=1000, keepPerStream=50, subsPerLink=20, relay=lambda: None, withheld=None, pipeS=3):
         self.key, self.central, self.RTCPeerConnection, self.now, self.onChange = key, central, RTCPeerConnection, now, onChange
         self.signEvent, self.verifyEvent, self.nip04Encrypt, self.nip04Decrypt = signEvent, verifyEvent, nip04Encrypt, nip04Decrypt
         self.gatherMs, self.answerMs, self.openMs, self.maxIn, self.offersPer = gatherMs, answerMs, openMs, maxIn, offersPer
         self.offerWindowS, self.skewS, self.keepMax, self.keepPerStream, self.subsPerLink = offerWindowS, skewS, keepMax, keepPerStream, subsPerLink
+        self.relay, self.withheld, self.pipeS = relay, withheld, pipeS  # the relay's ws URL or None; stream -> private?; seconds
         self._send = publish
         self._ice = None  # (servers, at, ttl)
         self._started = self._t()
@@ -441,6 +546,7 @@ class Direct:
                 pass
             if self._incoming.get(peer) is link:
                 del self._incoming[peer]
+            self._stopLink(link)
             self.onChange()
             if not isinstance(err, Exception):  # a cancel, an interrupt: not ours to swallow
                 raise
@@ -452,6 +558,19 @@ class Direct:
         if link.channel is not None and link.channel.readyState == 'open':
             link.channel.send(json.dumps(msg, separators=(',', ':')))
 
+    def _stopLink(self, link):
+        """Whatever runs for a link ends: its worker, its timers, its websocket to the relay."""
+        link.state = 'closed'
+        if link.runner is not None:
+            link.runner.cancel()
+        pipe, link.pipe = link.pipe, None
+        if pipe is not None:
+            pipe.close()
+        for sub in list(link.subs.values()):
+            sub.live = False
+            if sub.timer is not None:
+                sub.timer.cancel()
+
     def _gone(self, link):
         if self._incoming.get(link.peer) is link:
             del self._incoming[link.peer]
@@ -459,8 +578,172 @@ class Direct:
             link.pc.close()
         except Exception:
             pass
-        link.state = 'closed'
+        self._stopLink(link)
         self.onChange()
+
+    # What a link is told goes out in order, one thing at a time, from a worker of its own: a question to the database (is this
+    # stream private?) waits in it, and nothing that came after is told before it.
+
+    def _enqueue(self, link, fn, *args):
+        if link.state == 'closed':
+            return
+        if link.runner is None:
+            link.work = asyncio.Queue()
+            link.runner = asyncio.ensure_future(self._run(link))
+        link.work.put_nowait((fn, args))
+
+    async def _run(self, link):
+        while True:
+            fn, args = await link.work.get()
+            try:
+                await fn(link, *args)
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                log.warning('direct links: serving a link failed: %s', err)
+
+    def _carried(self, e):
+        """What never changes about an event a link may carry: an announcement or an observation (kinds 34600 and 34601) we
+        signed, addressed to no one (a paid stream's delivery to a buyer has a `p` tag). The ring keeps these and only these, and
+        what the relay sends is held to the same."""
+        return (isinstance(e, dict) and e.get('kind') in SERVED and e.get('pubkey') == self.key.pubkey
+                and isinstance(e.get('id'), str) and isinstance(e.get('tags'), list) and _isNumber(e.get('created_at'))
+                and not any(_isTag(x) and x[0] == 'p' for x in e['tags']))
+
+    async def _allowed(self, e, asked):
+        """The one rule for what a link carries, for the ring's answer (history and live) and for the relay's: `_carried`, of a
+        stream (one with no `d` tag has none to ask about), and the stream not private now (it may have been public when it was
+        recorded, or be the last value a relay still holds). The question goes to `withheld` off the loop, once for each stream in
+        `asked`; failing to tell is private."""
+        if not self._carried(e) or not isinstance(_tag(e, 'd'), str):
+            return False
+        if self.withheld is None:
+            return True
+        d = _tag(e, 'd')
+        if d not in asked:
+            try:
+                asked[d] = bool(await asyncio.to_thread(self.withheld, d))
+            except Exception:
+                asked[d] = True
+        return not asked[d]
+
+    async def _emit(self, link, sub, e, asked):
+        """One event to the follower on one subscription, if it may be carried and, on a subscription the relay is on, if neither
+        it nor a copy of it (the same kind, tags and content: `record`'s rule, signed again) went out on it already."""
+        if not await self._allowed(e, asked) or not sub.live:
+            return
+        if sub.sent is not None:
+            keys = (e['id'], hashlib.blake2b(json.dumps([e['kind'], e['tags'], e.get('content')], separators=(',', ':')).encode(),
+                                             digest_size=16).digest())
+            if any(sub.sent.has(k) for k in keys):
+                return
+            for k in keys:
+                sub.sent.add(k)
+        self._reply(link, ['EVENT', sub.id, e])
+
+    def _eose(self, link, sub):
+        if not sub.owed and not sub.told:
+            sub.told = True
+            self._reply(link, ['EOSE', sub.id])
+
+    def _pipeEnds(self, link, sub):
+        """The relay's part of a subscription is over (its EOSE, a refusal, a drop, `pipeS`): the follower's EOSE no longer waits
+        for it."""
+        sub.owed.discard('pipe')
+        if sub.timer is not None:
+            sub.timer.cancel()
+        self._eose(link, sub)
+
+    async def _answer(self, link, sub, hits):
+        """The ring's history for a REQ, oldest first (`hits`, taken when the REQ came, so that an event recorded after it is the live
+        push's and not told twice)."""
+        asked = {}
+        try:
+            for e in hits:
+                await self._emit(link, sub, e, asked)
+        finally:
+            sub.owed.discard('ring')
+        if sub.live:
+            self._eose(link, sub)
+
+    async def _push(self, link, sub, e):
+        await self._emit(link, sub, e, {})
+
+    async def _timedOut(self, link, sub):
+        if link.subs.get(sub.id) is sub:
+            self._pipeEnds(link, sub)
+
+    def _fromRelay(self, link, pipe, raw):
+        """What the relay sent, in the reader's turn: only an EVENT, an EOSE or a CLOSED naming a subscription is taken on, in
+        order with the rest of the link's work."""
+        if not isinstance(raw, str):
+            return
+        try:
+            m = json.loads(raw, parse_constant=_noConstant)
+        except ValueError:
+            return
+        if isinstance(m, list) and len(m) >= 2 and isinstance(m[1], str) and (
+                (m[0] == 'EVENT' and len(m) == 3) or m[0] in ('EOSE', 'CLOSED')):
+            self._enqueue(link, self._fromPipe, pipe, m)
+
+    async def _fromPipe(self, link, pipe, m):
+        sub = link.subs.get(m[1])
+        if sub is None or sub.pipe is not pipe:  # not one the relay carries: another id, a closed one, a subscription since replaced
+            return
+        if m[0] == 'EVENT':
+            await self._emit(link, sub, m[2], {})
+        else:
+            self._pipeEnds(link, sub)
+            if m[0] == 'CLOSED':  # its part is over, the ring's goes on: the follower is not told, its subscription is open
+                sub.pipe = sub.sent = None
+
+    async def _dropped(self, link, pipe):
+        """The websocket ended: every subscription it carried stops waiting for it, and the ring goes on with them."""
+        if link.pipe is pipe:
+            link.pipe = None
+        for sub in list(link.subs.values()):
+            if sub.pipe is pipe:
+                sub.pipe = sub.sent = None
+                self._pipeEnds(link, sub)
+
+    def _pipeFor(self, link):
+        """The link's pipe to the relay while it runs (asked once for a REQ), made at the first call; None when it does not."""
+        try:
+            url = self.relay()
+        except Exception:
+            url = None
+        url = url if isinstance(url, str) and url else None
+        if link.pipe is not None and link.pipe.url != url:  # the relay stopped, or moved
+            pipe, link.pipe = link.pipe, None
+            pipe.close()
+            for sub in list(link.subs.values()):
+                if sub.pipe is pipe:
+                    sub.pipe = sub.sent = None
+                    self._pipeEnds(link, sub)
+        if url is not None and link.pipe is None:
+            link.pipe = _Pipe(url, self.pipeS, lambda p, raw: self._fromRelay(link, p, raw),
+                              lambda p: self._enqueue(link, self._dropped, p))
+        return link.pipe
+
+    def _req(self, link, id_, filters):
+        old = link.subs.get(id_)
+        if old is not None:  # replaced: what was queued for it is still answered (as a relay answers each REQ), but only by the ring
+            old.owed.discard('pipe')
+            if old.timer is not None:
+                old.timer.cancel()
+        sub = link.subs[id_] = _Sub(id_, filters)
+        narrowed = narrow(filters, self.key.pubkey)
+        pipe = self._pipeFor(link) if narrowed else None
+        if pipe is not None:
+            sub.pipe, sub.sent = pipe, SeenSet(2 * self.keepMax)
+            sub.owed.add('pipe')
+            pipe.send(['REQ', id_, *narrowed])  # a REQ with the same id replaces the relay's subscription
+            sub.timer = asyncio.get_running_loop().call_later(self.pipeS, self._enqueue, link, self._timedOut, sub)
+        if old is not None and old.pipe is not None and old.pipe is not sub.pipe:
+            old.pipe.send(['CLOSE', id_])
+        if old is not None:
+            old.pipe = old.sent = None
+        self._enqueue(link, self._answer, sub, list(reversed(select(filters, self.kept()))))  # oldest first, as a relay answers
 
     def _serve(self, link):
         """The relay half over one link: REQ, CLOSE, and a refusal of EVENT."""
@@ -483,12 +766,15 @@ class Direct:
             if type_ == 'REQ' and isinstance(id_, str) and len(id_) <= 64:
                 if id_ not in link.subs and len(link.subs) >= self.subsPerLink:
                     return self._reply(link, ['CLOSED', id_, 'error: too many subscriptions'])
-                link.subs[id_] = filters
-                for e in reversed(select(filters, self.kept())):  # oldest first, as a relay answers
-                    self._reply(link, ['EVENT', id_, e])
-                self._reply(link, ['EOSE', id_])
+                self._req(link, id_, filters)
             elif type_ == 'CLOSE' and isinstance(id_, str):
-                link.subs.pop(id_, None)
+                sub = link.subs.pop(id_, None)
+                if sub is not None:
+                    sub.live = False
+                    if sub.timer is not None:
+                        sub.timer.cancel()
+                    if sub.pipe is not None:
+                        sub.pipe.send(['CLOSE', id_])
             elif type_ == 'EVENT' and isinstance(id_, dict) and isinstance(id_.get('id'), str):
                 self._reply(link, ['OK', id_['id'], False, "blocked: this link carries the publisher's own streams"])
 
@@ -500,13 +786,11 @@ class Direct:
         ch.on('message', onMessage)
 
     def record(self, e):
-        """An event of ours that was published: kept to serve (announcements and observations, none addressed to anyone), and
-        pushed live to the links that asked for it. A copy of one kept is neither: the same event signed again (a second relay
-        client signs it for itself, a resend after a refusal signs it again, each at its own created_at, so with its own id) has
-        the kept one's kind, tags and content, and would take up a second place of the stream's 50 and be pushed twice."""
-        if (not isinstance(e, dict) or e.get('kind') not in SERVED or e.get('pubkey') != self.key.pubkey
-                or not isinstance(e.get('id'), str) or e['id'] in self._kept or not isinstance(e.get('tags'), list)
-                or not _isNumber(e.get('created_at')) or any(_isTag(x) and x[0] == 'p' for x in e['tags'])):
+        """An event of ours that was published: kept to serve (what `_carried` says), and pushed live to the links that asked for
+        it. A copy of one kept is neither: the same event signed again (a second relay client signs it for itself, a resend after
+        a refusal signs it again, each at its own created_at, so with its own id) has the kept one's kind, tags and content, and
+        would take up a second place of the stream's 50 and be pushed twice."""
+        if not self._carried(e) or e['id'] in self._kept:
             return
         d = _tag(e, 'd')
         same = [x for x in self._kept.values() if x['kind'] == e['kind'] and _tag(x, 'd') == d]
@@ -523,6 +807,6 @@ class Direct:
         while len(self._kept) > self.keepMax:
             del self._kept[next(iter(self._kept))]
         for link in list(self._incoming.values()):
-            for id_, filters in list(link.subs.items()):
-                if select(filters, [e]):
-                    self._reply(link, ['EVENT', id_, e])
+            for sub in list(link.subs.values()):
+                if select(sub.filters, [e]):
+                    self._enqueue(link, self._push, sub, e)
