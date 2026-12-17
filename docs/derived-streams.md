@@ -3,9 +3,10 @@
 A stream computed from other streams, its output an ordinary publication of the neuron's. The first transform is
 `km_moved`: the kilometres a phone moved in a day, from its OwnTracks location points.
 
-Status: windows, `km_moved`, the registry, the storage and the runner are built and tested (`satorineuron/derived/`,
-`NetworkDB`, `tests/test_derived_*.py`). Not built: the wiring and the loop (sitting 3), the routes and the Pub/Sub
-page (sitting 4). Their sections below say "Not built" and are the design those sittings build.
+Status: windows, `km_moved`, the registry, the storage, the runner, the wiring into the neuron (the publish path, the
+loop, the auto-creation for Ingest) are built and tested (`satorineuron/derived/`, `NetworkDB`, `start.py`,
+`tests/test_derived_*.py`), and run live (below, "Run live"). Not built: the routes and the Pub/Sub page (sitting 4).
+Their sections say "Not built" and are the design that sitting builds.
 
 ## The need
 
@@ -224,30 +225,51 @@ meanwhile is seen, and does nothing for a name that is not an active derived str
    publishing, so seq is not bumped and nothing is forecast twice; the cursor moves past it.
 
 A stream held by `WAIT` or by a publish that saved nothing stays "due now": its cursor is still behind
-`next_boundary(cursor) + grace <= now` after the pass. The loop (sitting 3) must not spin on it.
+`next_boundary(cursor) + grace <= now` after the pass. The loop does not spin on it (below).
 
 Cost of one value: one indexed range read of the window's points (a day of OwnTracks is 100 to 2000 rows), the
 transform, one `mark_published`, one save, one engine ingest and forecast through the private path. Once a day per
 stream, in `asyncio.to_thread`, no LLM, no network.
 
-### The loop (Not built: sitting 3)
+### The loop
 
-One task, `_networkDerivedLoop`, started in the network loop next to `fetch_task` and `explore_task` (`if
-derived_task is None or done()`). It is event-driven, not polling: it computes the earliest instant any active derived
-stream is due (`next boundary after cursor + grace`), sleeps until then (at most an hour), and an `asyncio.Event`
-wakes it early when a stream is created, updated or deleted (the web thread sets it with `run_coroutine_threadsafe`,
-as `announceNowSync` does). Nothing runs per point: the raw path (`_networkProcessObservation`) is unchanged, no
-hook, no lookup. The "each new value" trigger is a name in the `trigger` column and an interface slot, not built: none
-of the planned transforms (hours at home, left and back, km, sleep, spending, steps) needs it, they are all per day.
+`derived.next_due(db, stream_name, grace=GRACE)` (runner.py) is when the next window of a stream is due: the end of
+the window after the cursor (NULL cursor: after the first whole day following the first stored point) plus `grace`, the
+very test `run_pass` makes, so at `now == next_due` a pass goes past a window and a second before it does not. None for
+a stream with no points yet, a removed one and an unknown one.
+
+One task, `_networkDerivedLoop` (start.py), created in `_networkReconcileLoop` next to `explore_task` (`if
+derived_task is None or done()`) and cancelled in its `finally`. It is event-driven, not polling:
+
+- It makes `self._derivedWake = asyncio.Event()` when it starts (the reconcile loop sets it to None when it starts, so a
+  wake never reaches an event of a dead loop). Each turn it clears the event, awaits `_networkDerivedOnce()`, then
+  `wait_for(wake.wait(), delay)`. Cleared before the pass, so a wake that comes during one (a stream made while it
+  works) is not lost. A pass that raises is logged and counts as an hour, so it cannot spin.
+- `derivedWakeSync()` wakes it from any thread (`call_soon_threadsafe(wake.set)`; nothing when the loop or the event
+  does not exist yet: the loop's first pass finds the stream). `_networkIngestAsk` calls it when it made a stream;
+  sitting 4's routes call it on a stream created, updated or deleted.
+- `_networkDerivedOnce()` returns the seconds to sleep. In one worker thread (`asyncio.to_thread`: the transform's
+  reads and the forecast must not hold the loop) it asks each active stream for `next_due`, runs `run_pass` for those
+  due by the neuron's clock (`_utcNow()`, the seam the prediction timing already uses), and the pass's `publish` is
+  `run_coroutine_threadsafe(_networkPublishObservation(...), loop).result(timeout=600)`. A stream that raises is logged
+  and the others still run.
+- The spin rule. After the pass it asks `next_due` again and ignores every stream still due (held by `WAIT`, a publish
+  that saved nothing, one that raised): it sleeps `min(3600, soonest future due - now)`, an hour when there is none.
+  Such a stream is asked again at the next wake or the next hour, never in a tight loop.
+
+Nothing runs per point: the raw path (`_networkProcessObservation`) has no hook and no lookup of derived streams. The
+"each new value" trigger is a name in the `trigger` column and an interface slot, not built: none of the planned
+transforms (hours at home, left and back, km, sleep, spending, steps) needs it, they are all per day.
 
 ## Timing and numbering
 
 - `timestamp` = `observed_at` = the window's END (UTC epoch). The value is dated when it became knowable, so the
   engine's time order is the order it was learned; the value computed at 03:00 on the 17th for the 16th is dated 00:00
   on the 17th (local). The forecast it returns is for the next value, the 17th. Spacing is 24 h (23 or 25 across DST),
-  so the engine's cadence comes from the data; the publication's `cadence_seconds` 86400 is the label only. How
-  StreamModel infers cadence from timestamps is not read: the first wiring test (sitting 3) feeds ten daily values
-  through `_relayPredict` and asserts a forecast, which pins it.
+  so the engine's cadence comes from the data; the publication's `cadence_seconds` 86400 is the label only. Pinned by
+  `tests/test_derived_wiring.py` (`TestCadencePin`): ten daily values through the real `_relayPredict` and a real
+  StreamModel, all but the last with `predict=False` as a pass sends them, give a forecast, also across London's 25 h
+  day (2026-10-25); a value on each is a forecast as well.
 - `seq` = the publication's own counter (`mark_published`), contiguous, as every publication. Windows are written only
   in order and the cursor never goes back, so seq is monotonic with time.
 - Identity of a window = `round` column = the window end. `save_observation` already refuses a second row with the
@@ -288,16 +310,28 @@ after for `subscribe`).
 A private output is never announced, sent to a relay or Central, and never priced (the data-source route's rules,
 unchanged, since no new publish path is added).
 
-## Auto-creation for Ingest (Not built: sitting 3)
+## Auto-creation for Ingest
 
-`_networkIngestAsk` already holds the rows of Ingest's key after every ask (hourly, and each minute after a new code).
-After it, for each active subscription of Ingest's key named `owntracks-<device>-location`, call `derived.ensure(...)`:
-if no `derived_streams` row exists at all for that (transform, input), create `owntracks-<device>-km-per-day` (the
-Ingest naming family) with its `_pred`, private, and wake the loop. If a row exists, active or deleted, do nothing: a
-deleted one stays deleted ("deletable as any publication"). Run on every ask rather than only when the stream is new:
-it is one query, it repairs a crash between subscribing and deriving, and `apply_answer`'s "changed" also names moved
-streams. It respects the 100 stream cap (skips and logs when full; at most 32 Ingest streams, so at most 32 of these).
-It needs no tap and no key.
+`_networkIngestAsk` holds Ingest's key after every ask (hourly, and each minute after a new code). Right after it (before
+it connects to the relays, in `asyncio.to_thread`, in a try/except so a failure never fails the ask) it calls
+`derived.ensure(db, ingest_key, pubkey, cap)` (`derived/create.py`; `cap` is `getMaxTotalStreams()`), which makes
+`owntracks-<device>-km-per-day` (the Ingest naming family, with its `_pred`, private) for each active subscription of
+Ingest's key named `owntracks-<device>-location` (a device name may hold hyphens), and returns the names it made; if
+any, the ask wakes the loop. The rules:
+
+- Once per input, ever. An input that has any `derived_streams` row for the transform, active or deleted, is left: a
+  deleted one stays deleted ("deletable as any publication"), also when its input is subscribed again.
+- A name already taken is never taken over: a publication of that name by hand (no derived row), or a derived row of
+  another input. (A publication left by a crash inside `add_derived`, the output written and the row not, holds its
+  name the same way, and is not repaired: rare, and harmless, as the design of `add_derived` said.)
+- The cap, counted as the routes count it: `count_active_user_publications() + count_active_subscriptions() >= cap` ends
+  the run (logged), what is left waiting for room; at most 32 Ingest streams, so at most 32 of these. A stream made
+  counts at once, so room is checked before each.
+- One that cannot be made is logged and the others go on. No key for Ingest yet: none made.
+- The owner's zone is taken as `create` takes it (`tz_from` 'set' when it was ever reported, else 'default': UTC).
+
+Run on every ask rather than only when the stream is new: it is a few reads, it repairs a crash between subscribing and
+deriving, and `apply_answer`'s "changed" also names moved streams. It needs no tap and no key.
 
 ## Routes (Not built: sitting 4; login_required, JSON, like the data-source ones)
 
@@ -343,18 +377,25 @@ in Europe/London, through 16 Dec`, or `days in UTC: set your zone` while the zon
 | A deleted stream | Does not run. Created again with the same name, it goes on from its cursor: no gap, no repeat. |
 | Raw JSON in `_pred` | Not possible: `_pred` of a derived stream is made from the derived output, which is a float. |
 
-## Wiring (Not built: sitting 3; the only edits to existing code)
+## Wiring (the only edits to existing code)
 
-1. `_networkPublishObservation(stream, value, game=None, *, timestamp=None, round_num=None, predict=True)`: the private
-   branch stamps `timestamp or now`, passes `round_num` and `predict` on; the public branch uses `timestamp` in its
-   `save_observation`. Today's callers pass none: unchanged. `run_pass`'s `publish` is this wrapped in a sync callable.
+1. `_networkPublishObservation(stream, value, game=None, *, timestamp=None, round_num=None, predict=True)`: the value is
+   dated `timestamp` or now. The private branch passes `round_num` and `predict` on to `_networkProcessObservation`.
+   The public branch uses the same timestamp for its saved row and for the observation it sends, and also passes
+   `round_num` to `save_observation` (beyond the first design: without the round, `run_pass`'s `has_round` stops a
+   public derived stream after its first value; it matters from sitting 4, where an output may be made public). Today's
+   callers pass none: unchanged. `run_pass`'s `publish` is this, made sync by `_networkDerivedOnce`.
 2. `_networkProcessObservation(obs, *, round_num=None, predict=True)`: `round_num` wins over the one it reads from a
-   dict value; `predict=False` takes the branch that ingests with no forecast.
-3. `_networkIngestAsk`: the `ensure` call after the rows. The network loop: the task.
+   dict value; `predict=False` takes the branch that ingests with no forecast (the one a central stream takes after it
+   predicted today).
+3. `_networkIngestAsk`: the `ensure` call. `_networkReconcileLoop`: the task. New in start.py: `derivedWakeSync`,
+   `_networkDerivedLoop`, `_networkDerivedOnce`.
 4. `NetworkDB`: done (see Tables).
 5. `requirements.txt`: `tzdata` (done; zoneinfo needs a zone database, the slim images may not have one).
 
-Everything else is in `satorineuron/derived/`: start.py gets about 40 lines, not logic.
+Everything else is in `satorineuron/derived/`: start.py gets about 125 added lines, almost all of them comments and the loop.
+`tests/test_ingest_e2e.py`'s two `get_all_publications() == []` now name the km stream and its `_pred`, since the ask
+makes them: the point of each, that the raw stream has no prediction stream of its own, still holds.
 
 ## Departures from the first decision, and why
 
@@ -371,6 +412,8 @@ Everything else is in `satorineuron/derived/`: start.py gets about 40 lines, not
 - **First partial day skipped, silent days by the rule above.** Both exist so a day that cannot be known is missing and
   not a wrong number.
 - **Auto-creation on every ingest ask,** not only on a new stream (repairs itself).
+- **The loop sleeps till the soonest future due and ignores a stream that is due after its pass** (the first design
+  said "the earliest instant any stream is due", which for a held stream is now, and would spin).
 
 ### Where the build differs from the design it began with
 
@@ -382,6 +425,18 @@ Everything else is in `satorineuron/derived/`: start.py gets about 40 lines, not
 - `cascade_privacy` returns the names it turned from public to private (it returned nothing).
 - The owner's zone lives in `derived/create.py` (`set_owner_tz`, `owner_tz`), over `meta`, so `network_db.py` still
   loads on its own (`test_network_db.py` needs that).
+
+## Run live
+
+A neuron started from the worktree (neuron-lite, worker mode, its own config, data and wallet; Ingest's directory
+unreachable, so the rows were seeded: a made-up Ingest key, its `owntracks-ab-location` subscription, 82 OwnTracks
+points over a partial first day, 12 whole days of which one silent, and today's morning). On its first reconcile it made
+`owntracks-ab-km-per-day` and its `_pred` (private) through `_networkIngestAsk`, the loop's first pass published 12
+values, one per whole day, each dated and rounded by its window end, the first partial day skipped, the silent day 0.0,
+and made one forecast (the last window's, in the predictions table, kept here). The 12 stored values equal a second
+computation of the same days made apart from the transform (consecutive-fix distances, haversine and equirectangular).
+That run's engine could not open its database (`/Satori`: the run's setting, not the code), so the forecast was the
+echo fallback, not the engine's. The check of what the neuron sent to a relay, from the relay's side, is not made yet.
 
 ## Not verified, and why it is safe to build anyway
 
