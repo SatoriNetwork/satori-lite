@@ -1,0 +1,385 @@
+"""The My life page (tree/own-data.md, Decided 6): each private stream of the person's, its latest value and when, the
+next prediction, and how its past predictions have scored. Behind the usual login, in the nav.
+
+The numbers are not computed here. The pairing of a prediction with the value after the one it followed, and the track
+record over the pairs, are web/own.py's (prediction_record), the code /api/own/predictions answers from: the page gives
+the record that route gives, and these tests hold the two to each other. The words around the numbers are this page's,
+built where they can be tested (web/my_life.py); the template only places them.
+"""
+import json
+import re
+import shutil
+import subprocess
+
+import pytest
+
+from tests.unit.test_derived_page import function_source
+from tests.unit.test_own_routes import (  # noqa: F401  (the fixtures, and the builders of the world the reads are made on)
+    INGEST, KM, LOC, ME, agent, app, browser, folder, get, neuron, token, _obs, _predict, _predictions, _series, _world)
+from tests.unit.test_words import NEVER, TEMPLATES, visible_text
+
+
+def streams(browser):
+    r = browser.get('/api/my-life')
+    assert r.status_code == 200
+    return {s['stream']: s for s in r.get_json()['streams']}
+
+
+def predicted(db, stream):
+    """The stream's `_pred` publication, as the neuron makes it on a stream it predicts."""
+    db.add_publication(stream + '_pred', source_stream_name=stream, source_provider_pubkey=ME, privacy='private')
+
+
+def lunch(db, values, forecast, stream='lunch'):
+    """A predicted private stream of `values`, a forecast made after each value but the last (forecast(i, values) is the
+    one made after value i), and an open one after the last."""
+    t = _series(db, stream, values)
+    predicted(db, stream)
+    for i in range(len(values) - 1):
+        _predict(db, stream, t[i], forecast(i, values))
+    _predict(db, stream, t[-1], values[-1])
+    return t
+
+
+# ── Behind the login, in the nav ────────────────────────────────────
+
+@pytest.mark.parametrize('path', ['/my-life', '/api/my-life'])
+def test_the_page_and_its_data_need_the_login(agent, path):
+    r = agent.get(path)
+    assert r.status_code == 302 and '/my-life' not in r.headers['Location']
+
+
+def test_the_agents_token_is_no_login_for_the_page(agent, token):
+    assert agent.get('/api/my-life', headers={'Authorization': f'Bearer {token}'}).status_code == 302
+
+
+def test_the_page_is_in_the_nav_of_the_other_pages_and_active_on_its_own(browser):
+    other = browser.get('/access').get_data(as_text=True)
+    assert 'href="/my-life"' in other and 'My life' in other
+    mine = browser.get('/my-life')
+    assert mine.status_code == 200
+    html = mine.get_data(as_text=True)
+    assert re.search(r'<a href="/my-life"\s+class="snp-item snp-active">', html)
+    assert '<title>My life | Satori</title>' in html
+
+
+def test_the_data_is_a_503_not_a_crash_before_the_neuron_has_started(browser):
+    from unittest import mock
+    import web.routes as routes
+    with mock.patch.object(routes, 'get_startup', return_value=None):
+        assert browser.get('/api/my-life').status_code == 503
+
+
+# ── Which streams ───────────────────────────────────────────────────
+
+def test_it_lists_each_private_stream_and_nothing_else(neuron, browser):
+    _world(neuron)             # the raw location stream, the km a day, lunch (each private); gold; sat-1 of the Satori Network
+    listed = streams(browser)
+    assert set(listed) == {LOC, KM, 'lunch'}     # not a stream's own _pred, not a public one, not the Network's
+    assert [s['stream'] for s in browser.get('/api/my-life').get_json()['streams']] == sorted(listed, key=str.lower)
+
+
+def test_no_private_stream_is_an_empty_list(neuron, browser):
+    neuron.networkDB.add_publication('rain', privacy='public')
+    assert browser.get('/api/my-life').get_json() == {'streams': []}
+
+
+# ── The latest value, as a person reads it ──────────────────────────
+
+LOCATION = {'_type': 'location', 'lat': 51.5, 'lon': -0.1, 'tst': 400, 'tid': 'ab', 'acc': 12, 'batt': 81, 'bs': 1,
+            'conn': 'w', 'vel': 0, 'topic': 'owntracks/u/d'}
+
+
+@pytest.mark.parametrize('point, text', [
+    (LOCATION, '51.5000 N, 0.1000 W · battery 81% · wifi'),
+    ({**LOCATION, 'lat': -33.8688, 'lon': 151.2093, 'bs': 2, 'conn': 'm'}, '33.8688 S, 151.2093 E · battery 81%, charging · mobile data'),
+    ({**LOCATION, 'bs': 3, 'conn': 'o'}, '51.5000 N, 0.1000 W · battery 81%, full · offline'),
+    ({'_type': 'location', 'lat': 0, 'lon': 0, 'tst': 400}, '0.0000 N, 0.0000 E'),
+    ({**LOCATION, 'batt': None, 'conn': 'x'}, '51.5000 N, 0.1000 W'),
+    ({'_type': 'transition', 'event': 'leave', 'desc': 'Home', 'lat': 51.5, 'lon': -0.1, 'tst': 400}, 'Left Home'),
+    ({'_type': 'transition', 'event': 'enter', 'desc': 'Work', 'tst': 400}, 'Entered Work'),
+    ({'_type': 'transition', 'event': 'enter', 'tst': 400}, 'Entered a place'),
+])
+def test_a_raw_location_stream_shows_what_a_person_reads_and_not_its_json(neuron, browser, point, text):
+    db = neuron.networkDB
+    _world(neuron)
+    _obs(db, LOC, INGEST, 400, point)
+    latest = streams(browser)[LOC]['latest']
+    assert latest == {'text': text, 'at': 400}
+    assert not set('{}"[]') & set(latest['text'])
+
+
+def test_a_stream_of_something_else_is_shown_as_its_pieces_and_never_as_json(neuron, browser):
+    db = neuron.networkDB
+    db.add_publication('sleep', privacy='private')
+    _obs(db, 'sleep', ME, 500, {'hours': 7.25, 'woke': 'late', 'notes': {'a': 1}, 'quiet': True, '_type': 'night'})
+    text = streams(browser)['sleep']['latest']['text']
+    assert text == 'hours: 7.25, woke: late, quiet: yes'
+    assert not set('{}"[]') & set(text)
+
+
+@pytest.mark.parametrize('value, text', [
+    (4.5, '4.5'), (12, '12'), (6.667241379, '6.66724'), (1234.5678, '1,234.57'), (0.000123456, '0.000123456'),
+    (-3.2, '-3.2'), ('a burrito', 'a burrito'), ('  ok  ', 'ok'), (['a', 2], 'a, 2'),
+])
+def test_a_number_or_some_text_is_shown_as_it_reads(neuron, browser, value, text):
+    db = neuron.networkDB
+    db.add_publication('lunch', privacy='private')
+    _obs(db, 'lunch', ME, 500, value)
+    assert streams(browser)['lunch']['latest'] == {'text': text, 'at': 500}
+
+
+def test_the_latest_is_the_newest_value_and_a_stream_with_none_has_none(neuron, browser):
+    db = neuron.networkDB
+    _world(neuron)
+    listed = streams(browser)
+    assert listed[KM]['latest'] == {'text': '4.5', 'at': 2000}
+    assert listed[LOC]['latest']['at'] == 300
+    assert listed['lunch']['latest'] is None
+
+
+def test_a_long_text_is_cut(neuron, browser):
+    db = neuron.networkDB
+    db.add_publication('lunch', privacy='private')
+    _obs(db, 'lunch', ME, 500, 'x' * 500)
+    text = streams(browser)['lunch']['latest']['text']
+    assert len(text) <= 200 and text.endswith('…')
+
+
+# ── The next prediction ─────────────────────────────────────────────
+
+def test_a_stream_the_neuron_does_not_predict_says_so(neuron, browser):
+    _world(neuron)
+    raw = streams(browser)[LOC]
+    assert (raw['predicted'], raw['next']) == (False, None)
+    assert raw['accuracy']['state'] == 'not_predicted'
+    assert raw['accuracy']['track_record'] is None
+
+
+def test_the_next_prediction_is_the_open_one_and_the_time_it_was_made(neuron, browser):
+    db = neuron.networkDB
+    t = _series(db, 'lunch', [10, 12, 11])
+    predicted(db, 'lunch')
+    _predict(db, 'lunch', t[0], 13)
+    _predict(db, 'lunch', t[1], 12)
+    _predict(db, 'lunch', t[2], 9.5)                 # not yet followed by a value: the next one
+    entry = streams(browser)['lunch']
+    assert entry['predicted'] is True
+    assert entry['next'] == {'text': '9.5', 'made_at': t[2] + 1}
+
+
+def test_the_next_prediction_is_the_one_the_prediction_route_gives_open(neuron, browser, agent, token):
+    t = lunch(neuron.networkDB, [10, 12, 11, 13, 12, 14], lambda i, v: v[i] + 1)
+    open_one = _predictions(agent, token, stream='lunch')[1]['predictions'][0]
+    assert open_one['actual'] is None
+    assert streams(browser)['lunch']['next']['text'] == str(open_one['value'])
+
+
+def test_a_predicted_stream_with_no_open_prediction_has_no_next_one_yet(neuron, browser):
+    db = neuron.networkDB
+    t = _series(db, 'lunch', [10, 12])
+    predicted(db, 'lunch')
+    assert streams(browser)['lunch']['next'] is None            # none stored at all
+    _predict(db, 'lunch', t[0], 13)                              # one, and the value after it has come
+    entry = streams(browser)['lunch']
+    assert (entry['predicted'], entry['next']) == (True, None)
+
+
+def test_a_words_prediction_is_shown_as_the_words(neuron, browser):
+    db = neuron.networkDB
+    t = _series(db, 'mood', ['good', 'ok'])
+    predicted(db, 'mood')
+    _predict(db, 'mood', t[1], 'good')
+    assert streams(browser)['mood']['next']['text'] == 'good'
+
+
+# ── How the past predictions scored: the route's numbers, in words ──
+
+def test_the_record_is_the_one_the_prediction_route_gives_for_the_same_stream(neuron, browser, agent, token):
+    values = [3, 9, 4, 8, 5, 7, 6, 12, 2, 10]
+    lunch(neuron.networkDB, values, lambda i, v: v[i + 1] + (i % 3) - 1)
+    route = _predictions(agent, token, stream='lunch')[1]['track_record']
+    assert route['scored'] == 9 and route['skill'] is not None
+    assert streams(browser)['lunch']['accuracy']['track_record'] == route
+
+
+def test_the_record_is_the_routes_with_the_limit_it_does_not_have_and_for_each_stream(neuron, browser, agent, token):
+    db = neuron.networkDB
+    _world(neuron)
+    lunch(db, [0, 1, 2, 3, 4, 5, 6, 7], lambda i, v: v[i] - 2, stream='climb')
+    for stream in ('climb', KM, 'lunch'):
+        route = _predictions(agent, token, stream=stream)[1]['track_record']
+        assert streams(browser)[stream]['accuracy']['track_record'] == route
+
+
+@pytest.mark.parametrize('scored', [0, 1, 4])
+def test_under_five_scored_it_says_so_plainly_and_how_many_there_are(neuron, browser, scored):
+    db = neuron.networkDB
+    values = [10, 12, 11, 13, 12, 14][:scored + 1]
+    if scored:
+        lunch(db, values, lambda i, v: v[i + 1])
+    else:
+        _series(db, 'lunch', [10])
+        predicted(db, 'lunch')
+    acc = streams(browser)['lunch']['accuracy']
+    assert acc['state'] == 'too_few'
+    assert acc['headline'] == 'Too few predictions are scored yet'
+    assert acc['detail'] == f'{scored} of 5 scored so far'
+    assert acc['track_record']['scored'] == scored
+
+
+@pytest.mark.parametrize('values, forecast, headline, detail', [
+    # steps of 10: the last value is off by 10 every time; a forecast that is the next value is never off
+    ([0, 10, 0, 10, 0, 10, 0, 10], lambda i, v: v[i + 1], 'Off by 0 on average',
+     '100% closer than repeating the last value (7 predictions)'),
+    # a rise of 1 a step, a forecast half a step short of the next value: off by 0.5, the last value by 1
+    ([0, 1, 2, 3, 4, 5, 6, 7], lambda i, v: v[i + 1] - 0.5, 'Off by 0.5 on average',
+     '50% closer than repeating the last value (7 predictions)'),
+    # the forecast is the last value: exactly as close
+    ([0, 10, 0, 10, 0, 10, 0, 10], lambda i, v: v[i], 'Off by 10 on average',
+     'As close as repeating the last value (7 predictions)'),
+    # a forecast 2 below the last value: off by 3, the last value by 1
+    ([0, 1, 2, 3, 4, 5, 6, 7], lambda i, v: v[i] - 2, 'Off by 3 on average',
+     '200% further off than repeating the last value (7 predictions)'),
+])
+def test_five_or_more_scored_says_how_far_off_and_against_repeating_the_last_value(
+        neuron, browser, values, forecast, headline, detail):
+    lunch(neuron.networkDB, values, forecast)
+    acc = streams(browser)['lunch']['accuracy']
+    assert (acc['headline'], acc['detail']) == (headline, detail)
+    assert acc['state'] in ('closer', 'as_close', 'further')
+
+
+def test_five_scored_is_enough(neuron, browser):
+    lunch(neuron.networkDB, [0, 10, 0, 10, 0, 10], lambda i, v: v[i + 1])
+    acc = streams(browser)['lunch']['accuracy']
+    assert acc['track_record']['scored'] == 5 and acc['state'] == 'closer'
+
+
+def test_a_value_that_never_changed_has_nothing_to_beat_and_says_so(neuron, browser):
+    lunch(neuron.networkDB, [5] * 8, lambda i, v: 5)
+    acc = streams(browser)['lunch']['accuracy']
+    assert acc['state'] == 'unchanging'
+    assert acc['headline'] == 'Off by 0 on average'
+    assert acc['detail'] == 'The value never changed, so repeating the last value was never off (7 predictions)'
+
+
+def test_a_stream_of_words_is_not_scored_and_the_page_says_that_and_not_too_few(neuron, browser):
+    db = neuron.networkDB
+    t = _series(db, 'mood', ['good', 'ok', 'good', 'ok', 'good', 'ok', 'good'])
+    predicted(db, 'mood')
+    for i in range(6):
+        _predict(db, 'mood', t[i], 'good')
+    acc = streams(browser)['mood']['accuracy']
+    assert (acc['state'], acc['headline']) == ('only_numbers', 'Not scored')
+    assert acc['detail'] == 'Only streams of numbers are scored.'
+
+
+@pytest.mark.parametrize('skill, state, detail', [
+    (0.004, 'as_close', 'As close as repeating the last value'),      # under half a percent either way is no difference
+    (-0.004, 'as_close', 'As close as repeating the last value'),
+    (0.006, 'closer', '1% closer than repeating the last value'),
+    (-0.006, 'further', '1% further off than repeating the last value'),
+    (0.999, 'closer', '100% closer than repeating the last value'),
+])
+def test_a_skill_that_rounds_to_nothing_is_as_close(skill, state, detail):
+    from web import my_life
+    record = {'scored': 9, 'mean_abs_error': 2.0, 'last_value_mean_abs_error': 2.0, 'skill': skill}
+    words = my_life.accuracy_words(record, predicting=True, numeric=True)
+    assert (words['state'], words['detail']) == (state, detail + ' (9 predictions)')
+
+
+# ── The words ───────────────────────────────────────────────────────
+
+def test_the_words_the_page_builds_avoid_the_never_say_words(neuron, browser):
+    """test_words reads a template's text; these are built in python, so they are held to the same list here."""
+    db = neuron.networkDB
+    _world(neuron)
+    db.add_publication('sleep', privacy='private')
+    _obs(db, 'sleep', ME, 500, {'hours': 7, 'woke': 'late'})
+    lunch(db, [0, 10, 0, 10, 0, 10, 0, 10], lambda i, v: v[i + 1], stream='a')
+    lunch(db, [0, 1, 2, 3, 4, 5, 6, 7], lambda i, v: v[i] - 2, stream='b')
+    lunch(db, [5] * 8, lambda i, v: 5, stream='c')
+    lunch(db, [0, 10, 0], lambda i, v: v[i], stream='d')
+    t = _series(db, 'mood', ['a', 'b'])
+    predicted(db, 'mood')
+    _predict(db, 'mood', t[0], 'a')
+    seen = set()
+    for s in streams(browser).values():
+        seen.add(s['accuracy']['state'])
+        pieces = [s['latest'] and s['latest']['text'], s['next'] and s['next']['text'],
+                  s['accuracy']['headline'], s['accuracy']['detail']]
+        for text in filter(None, pieces):
+            for label, pattern in NEVER.items():
+                assert not re.search(pattern, text, flags=re.I), (label, text)
+    assert seen >= {'not_predicted', 'too_few', 'closer', 'further', 'unchanging', 'only_numbers'}
+
+
+# ── The page ────────────────────────────────────────────────────────
+
+def test_the_empty_state_says_how_a_person_gets_a_private_stream():
+    text = ' '.join(visible_text(TEMPLATES / 'my_life.html'))
+    assert 'No private streams yet' in text
+    assert 'Show my code' in text and 'OwnTracks' in text            # the phone
+    assert 'Connect my agent' in text and 'log a value' in text      # their agent
+    assert 'Pub/Sub' in text                                         # the page those buttons are on
+
+
+def test_the_page_names_each_of_the_three_things_it_shows_for_a_stream():
+    text = ' '.join(visible_text(TEMPLATES / 'my_life.html'))
+    for label in ('Latest', 'Next prediction', 'Past accuracy'):
+        assert label in text
+
+
+def test_the_empty_state_links_to_the_page_its_buttons_are_on(browser):
+    assert 'href="/p2p"' in browser.get('/my-life').get_data(as_text=True).split('id="emptyState"')[1]
+
+
+needs_node = pytest.mark.skipif(shutil.which('node') is None, reason="no node here to run the page's function")
+
+
+def render(page, stream, now=1_000_000):
+    """The page's own renderStream, run in node, for one stream of the answer; the HTML it makes."""
+    script = '\n'.join([
+        'const timeText = (at) => "T" + at;',
+        function_source(page, 'esc'), function_source(page, 'renderStream'),
+        f'console.log(JSON.stringify(renderStream({json.dumps(stream)})));'])
+    done = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def an_answer(**over):
+    base = {'stream': 'lunch', 'provider': 'p', 'predicted': True,
+            'latest': {'text': 'a burrito', 'at': 100},
+            'next': {'text': '12', 'made_at': 101},
+            'accuracy': {'state': 'too_few', 'headline': 'Too few predictions are scored yet',
+                         'detail': '2 of 5 scored so far', 'track_record': {'scored': 2}}}
+    return {**base, **over}
+
+
+@needs_node
+def test_the_page_puts_a_streams_words_in_as_text_never_as_markup():
+    page = (TEMPLATES / 'my_life.html').read_text()
+    name = '<img src=x onerror=alert(1)>'
+    html = render(page, an_answer(stream=name, latest={'text': '<b>x</b>', 'at': 100}))
+    assert '<img' not in html and '<b>' not in html
+    assert '&lt;img src=x onerror=alert(1)&gt;' in html and '&lt;b&gt;x&lt;/b&gt;' in html
+
+
+@needs_node
+def test_the_page_shows_not_predicted_and_no_value_in_words():
+    page = (TEMPLATES / 'my_life.html').read_text()
+    html = render(page, an_answer(predicted=False, latest=None, next=None, accuracy={
+        'state': 'not_predicted', 'headline': 'Not scored', 'detail': 'The neuron does not predict this stream.',
+        'track_record': None}))
+    assert 'Not predicted' in html and 'No value yet' in html and 'Not scored' in html
+
+
+@needs_node
+def test_the_page_shows_a_predicted_stream_with_no_prediction_yet():
+    page = (TEMPLATES / 'my_life.html').read_text()
+    assert 'No prediction yet' in render(page, an_answer(next=None))
+    shown = render(page, an_answer())
+    assert 'a burrito' in shown and 'T100' in shown and '12' in shown and 'T101' in shown
+    assert 'Too few predictions are scored yet' in shown and '2 of 5 scored so far' in shown
