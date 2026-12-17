@@ -6,8 +6,8 @@ A stream computed from other streams, its output an ordinary publication of the 
 Status: windows, `km_moved`, the registry, the storage, the runner, the wiring into the neuron (the publish path, the
 loop, the auto-creation for Ingest) are built and tested (`satorineuron/derived/`, `NetworkDB`, `start.py`,
 `tests/test_derived_*.py`), and run live (below, "Run live"). The routes are built and tested (sitting 4a:
-`web/routes.py`, `tests/unit/test_derived_routes.py`). Not built: the Pub/Sub page (sitting 4b); its section says "Not
-built" and is the design that sitting builds.
+`web/routes.py`, `tests/unit/test_derived_routes.py`), and so is the Pub/Sub page (sitting 4b:
+`web/templates/dashboard.html`, `tests/unit/test_derived_page.py`; seen in a browser on seeded data).
 
 ## The need
 
@@ -181,7 +181,7 @@ points, in the end-to-end task.
 ## Time zone
 
 A param `tz` of the derived row, an IANA name, so a day is the person's calendar day. It comes from the person's
-browser (decided 2026-12-17): the "Show my code" page sends Intl's `timeZone` as `tz` (the page: sitting 4b; the route:
+browser (decided 2026-12-17): the "Show my code" page sends Intl's `timeZone` as `tz` (the page: 4b; the route:
 4a), and the neuron keeps it as its owner's zone: `derived.set_owner_tz(db, tz)` (ValueError for a name that is no
 zone, nothing changed) in the `meta` table under `owner_tz`, read by `derived.owner_tz(db)` (None until it is set). No
 `timezonefinder`: nothing is looked up from a point.
@@ -388,13 +388,37 @@ route that refuses writes nothing and wakes nothing.
   code: the code is made as always, the zone is ignored and logged, nothing is changed, and the answer says
   `tz_taken: false`. With no `tz` sent the answer has no `tz_taken`. `POST /api/ingest/code/new` takes no zone.
 
-## Pub/Sub page (Not built: sitting 4b; no new page)
+## Pub/Sub page (as built, sitting 4b; no new page)
 
-The publications table's Source column shows `source_stream_name` for a `_pred` and a blue "Original" badge for
-anything else. For a derived row it shows `km_moved of owntracks-ab-location` instead; the "+ Add" class link and the
-drawer's Edit button (both for data sources) are hidden for it; Delete works as it is. The drawer gains one line: `days
-in Europe/London, through 16 Dec`, or `days in UTC: set your zone` while the zone was never known (`tz_from`:
-`default` or `set`). Its values table is the existing one (Observed At is the window end). "My life" comes later.
+All in `web/templates/dashboard.html`, over what the routes give: a publication's `derived` annotation (`transform`,
+`inputs`, `tz`, `tz_from`, `cursor`) and the `privacy` both lists already carry. Its helpers are small functions
+(`pubSourceCell`, `privateMark`, `pubDerivedLine`, `syncPubDrawerHead`, `browserZone`) that `tests/unit/test_derived_page.py`
+cuts out of the rendered page and runs in node.
+
+- **Source.** A derived row shows `km_moved of owntracks-ab-location` (the transform, then its inputs' stream names,
+  comma-separated) in the muted small text a `_pred` row's source has, where a data source has the blue "Original" badge.
+  A `_pred` still shows the stream it predicts. Its "+ Add" class link is not drawn, and the drawer's Edit button is
+  hidden (both are for data sources); Delete works as it is.
+- **The drawer's line**, under the title, for a derived row only: `Days in Europe/London, through 16 Dec.` The day is the
+  one before the cursor (the cursor is the end of the last window looked at), in the stream's zone, written by the browser
+  (`en-GB`); `none done yet` while the cursor is NULL; no date where the browser lacks the zone's name. While the zone
+  was never known (`tz_from` `default`, so UTC) the line goes on: `Your time zone was never given: opening Show my code in
+  this browser sets it.` Opened for a row that is no derived stream, the Edit button is back and the line is gone. The line
+  is read from the list the page holds, so a reload of the list (after Show my code) rewrites it with the drawer open.
+- **Private.** A small lock (Material icon `lock`, its title says what it means: publications "Private: kept on this
+  neuron, never published.", subscriptions "Private: its data stays on this neuron, and nothing made from it is
+  published.") beside the name of every private row, publications and subscriptions alike. Private is any level but
+  `public`, as the data source form reads it, so a row with none counts as public (the column's default).
+- **The nag** ("N of your publication is missing a classification") counts no private row, for classifying is for
+  discovery and a private stream is never announced, and no derived row either: its class link is not drawn and the
+  nag's button opens the data source form, which a derived stream has none of.
+- **Show my code** sends `{tz}` (Intl's `timeZone`, `Content-Type: application/json`) with its POST to
+  `/api/ingest/code`; the new-code POST sends none. Where the browser gives none, nothing is sent and the neuron
+  changes nothing. The answer's `tz_taken: true` reloads the publications (a stream that was on UTC is on the person's
+  zone now and its line says so); `false` shows `This neuron does not know your browser's time zone (X), so your days
+  stay as they were.` in the panel, beside the code, which is shown as always.
+
+Its values table is the existing one (its Published At is the window end, for a derived stream). "My life" comes later.
 
 ## Edges
 
@@ -504,7 +528,7 @@ ten under the same key; they are no longer on either relay (the key's events fro
 
 The Pub/Sub page (`/p2p`) lists `Km per day of ab` (Original, 24h, Free, seq 12, Active) and `Predictions for Km per day
 of ab`. It does not say private: no publication row draws its privacy, and `GET /api/network/publications` says
-`"privacy": "private"` for both. Showing it, and the stream's source, is sitting 4b's page.
+`"privacy": "private"` for both. Sitting 4b's page shows it (a lock) and the stream's source.
 
 ## Not verified, and why it is safe to build anyway
 
@@ -515,6 +539,7 @@ of ab`. It does not say private: no publication row draws its privacy, and `GET 
   `_relayPredict`, also across a 25 h day) and showed a forecast live, nothing more.
 - Not run live, only tested (`tests/test_derived_wiring.py`): a pass at a later window (the next, 12-18 03:00 UTC), the
   loop's wake from an ask answered by a real Ingest, a time-zone update, a DST day.
-- The page (sitting 4b), and the routes against a real browser: they are tested through Flask's test client.
+- The page's own pieces against a real neuron: it was looked at in a browser on the routes of this branch with a copy of the
+  seeded database (no Central, no relay), and its functions are tested in node.
 
-None changes a table: each is a constant, a test, or the sitting-4b page over the tables as they are.
+None changes a table: each is a constant or a test.

@@ -422,6 +422,8 @@
         background: #22c55e; box-shadow: 0 0 8px rgba(34,197,94,0.6);
     }
     .p2p-meta-pill .material-icons { font-size: 14px; opacity: 0.7; }
+    /* a private stream's lock, beside its name in the Pub/Sub tables */
+    .private-mark { font-size: 14px; vertical-align: -2px; opacity: 0.6; cursor: help; }
 
     /* ── Card header rhythm (overrides dashboard's h5 style inside p2p widgets) ── */
     #p2pLayoutRow .p2p-widget-col > .card { overflow: hidden; }
@@ -2317,10 +2319,11 @@
                                 <h6 class="mb-0" id="pubDrawerTitle">Publication Data</h6>
                                 <div class="d-flex gap-2">
                                     <button class="btn btn-sm btn-outline-secondary" onclick="exportPubCsv()">Export CSV</button>
-                                    <button class="btn btn-sm btn-outline-secondary" onclick="editDataSource(pubDrawerStream.name)">Edit</button>
+                                    <button id="pubDrawerEdit" class="btn btn-sm btn-outline-secondary" onclick="editDataSource(pubDrawerStream.name)">Edit</button>
                                     <button class="btn btn-sm btn-outline-secondary" onclick="closePubDrawer()">Close</button>
                                 </div>
                             </div>
+                            <div id="pubDrawerNote" class="small text-muted mb-2" style="display: none;"></div>
                             <div id="pubChartContainer" style="display: none; max-height: 250px; margin-bottom: 12px;">
                                 <canvas id="pubChart"></canvas>
                             </div>
@@ -3790,6 +3793,7 @@
             row.innerHTML =
                 '<td><strong>' + esc(s.name || s.stream_name) + '</strong>' +
                 (s.central ? ' ' + SatoriNetwork.mark : '') +
+                privateMark(s, 'Private: its data stays on this neuron, and nothing made from it is published.') +
                 '</td>' +
                 '<td><small class="text-muted">' + esc(s.relay_url || '-') + '</small></td>' +
                 '<td>' + formatCadence(s.cadence_seconds) + '</td>' +
@@ -3945,7 +3949,11 @@
         error.textContent = '';
         if (btn) { btn.disabled = true; }
         try {
-            const resp = await fetch(url, {method: 'POST'});
+            // the code shown carries the person's zone (their browser's), which their derived streams cut days in;
+            // a new code takes none
+            const zone = url === '/api/ingest/code' ? browserZone() : undefined;
+            const resp = await fetch(url, zone === undefined ? {method: 'POST'} : {
+                method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({tz: zone})});
             const data = await resp.json();
             if (!resp.ok) { error.textContent = data.error || 'No code could be made.'; return; }
             document.getElementById('ingestQr').src = data.qr_code;
@@ -3953,6 +3961,11 @@
             document.getElementById('ingestUsername').value = data.username;
             document.getElementById('ingestPassword').value = data.password;
             fitIngestFields();
+            if (data.tz_taken === true) {
+                loadPublications();   // a derived stream that was on UTC is on the person's zone now: its line says so
+            } else if (data.tz_taken === false) {
+                error.textContent = 'This neuron does not know your browser\'s time zone (' + zone + '), so your days stay as they were.';
+            }
         } catch (err) {
             error.textContent = 'No code could be made.';
         } finally {
@@ -3961,6 +3974,11 @@
     }
 
     function newIngestCode(btn) { return showIngestCode('/api/ingest/code/new', btn); }
+
+    // the person's time zone, as their browser has it (an IANA name), or undefined where it gives none
+    function browserZone() {
+        try { return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined; } catch (e) { return undefined; }
+    }
 
     // each value's box as tall as its wrapped text: one line where it fits, more at phone width
     function fitIngestFields() {
@@ -4526,6 +4544,7 @@
         const streamName = pub.stream_name;
         const pubkey = document.getElementById('nostrPubkey').value;
         pubDrawerStream = {name: streamName, pubkey: pubkey};
+        syncPubDrawerHead();
         try {
             const resp = await fetch('/api/network/observations?stream_name=' +
                 encodeURIComponent(streamName) + '&provider_pubkey=' +
@@ -4536,6 +4555,54 @@
         }
         renderPubChart();
         renderPubDrawerTable();
+    }
+
+    // A private stream stays on this neuron: a lock beside its name, on a publication and on a subscription. Any level
+    // but 'public' is private, as the data source form reads it.
+    function isPrivateRow(row) { return (row.privacy || 'public') !== 'public'; }
+    function privateMark(row, what) {
+        return isPrivateRow(row) ? ' <i class="material-icons private-mark" title="' + esc(what) + '">lock</i>' : '';
+    }
+
+    // What a publication comes from: what it derives ("km_moved of owntracks-ab-location"), the stream a prediction
+    // stream predicts, or "Original" for a data source.
+    function pubSourceCell(p) {
+        if (p.derived) {
+            const of = p.derived.inputs.map(i => i.stream_name).join(', ');
+            return '<small class="text-muted">' + esc(p.derived.transform + ' of ' + of) + '</small>';
+        }
+        return p.source_stream_name
+            ? '<small class="text-muted">' + esc(p.source_stream_name) + '</small>'
+            : '<span class="badge bg-info">Original</span>';
+    }
+
+    // The drawer's line for a derived stream: the zone its days are cut in and the last day done (the cursor is the end
+    // of the last window looked at, so that day is the one before it, in the zone). A stream that never knew a zone is on
+    // UTC until the person opens Show my code in this browser.
+    function pubDerivedLine(d) {
+        const tz = d.tz || 'UTC';
+        let through = ', none done yet';
+        if (d.cursor != null) {
+            try {
+                through = ', through ' + new Date((d.cursor - 1) * 1000)
+                    .toLocaleDateString('en-GB', {timeZone: tz, day: 'numeric', month: 'short'});
+            } catch (e) { through = ''; }   // a zone this browser lacks: no date
+        }
+        const line = 'Days in ' + tz + through + '.';
+        return d.tz_from === 'default'
+            ? line + ' Your time zone was never given: opening Show my code in this browser sets it.'
+            : line;
+    }
+
+    // The open drawer's Edit button and derived line, as the list now has its stream: a derived stream is no data source
+    // to edit.
+    function syncPubDrawerHead() {
+        const pub = pubsAllItems.find(p => p.stream_name === pubDrawerStream.name);
+        const d = pub && pub.derived;
+        const note = document.getElementById('pubDrawerNote');
+        document.getElementById('pubDrawerEdit').style.display = d ? 'none' : '';
+        note.textContent = d ? pubDerivedLine(d) : '';
+        note.style.display = d ? '' : 'none';
     }
 
     function renderPubsPage(page) {
@@ -4552,9 +4619,7 @@
             const statusBadge = inactive
                 ? '<span class="badge bg-secondary">Inactive</span>'
                 : '<span class="badge bg-success">Active</span>';
-            const source = p.source_stream_name
-                ? '<small class="text-muted">' + esc(p.source_stream_name) + '</small>'
-                : '<span class="badge bg-info">Original</span>';
+            const source = pubSourceCell(p);
             const actionBtn = inactive
                 ? ''
                 : '<button class="btn btn-sm btn-outline-danger" onclick="event.stopPropagation(); deletePublication(\'' +
@@ -4570,7 +4635,7 @@
             let classCell;
             if (cls) {
                 classCell = '<span class="badge bg-secondary">' + classificationLabel(cls) + '</span>';
-            } else if (isOriginal && !inactive) {
+            } else if (isOriginal && !inactive && !p.derived) {   // a derived stream is no data source to classify
                 classCell = '<a href="#" class="text-warning text-decoration-none small" ' +
                     'onclick="event.stopPropagation(); editDataSource(\'' +
                     jsArg(p.stream_name) + '\'); return false;">+ Add</a>';
@@ -4578,7 +4643,8 @@
                 classCell = '<span class="text-muted">-</span>';
             }
             row.innerHTML =
-                '<td><strong>' + esc(p.name || p.stream_name) + '</strong></td>' +
+                '<td><strong>' + esc(p.name || p.stream_name) + '</strong>' +
+                privateMark(p, 'Private: kept on this neuron, never published.') + '</td>' +
                 '<td>' + classCell + '</td>' +
                 '<td>' + source + '</td>' +
                 '<td>' + formatCadence(p.cadence_seconds) + '</td>' +
@@ -4616,6 +4682,7 @@
             pubsAllItems = data.publications;
             renderPubsPage(pubsCurrentPage);
             updatePubsNeedClassBanner();
+            if (document.getElementById('pubDrawer').style.display === 'block') syncPubDrawerHead();
         } catch (err) { /* ignore */ }
     }
 
@@ -4624,6 +4691,8 @@
         return pubsAllItems.filter(p => {
             if (p.active === 0) return false;
             if (p.source_stream_name) return false; // only originals
+            if (p.derived) return false; // not a data source: there is nothing to classify it in
+            if (isPrivateRow(p)) return false; // classifying is for discovery, and a private stream is never announced
             const tags = (typeof p.tags === 'string')
                 ? p.tags.split(',').filter(Boolean)
                 : (p.tags || []);
