@@ -1,6 +1,7 @@
 """Local SQLite storage for network datastream subscriptions."""
 
 import json
+import math
 import os
 import random
 import sqlite3
@@ -53,6 +54,27 @@ def is_private(row: dict) -> bool:
     anything but 'public' is private, so a level added later is held back by
     this code too."""
     return row.get('privacy', PUBLIC) != PUBLIC
+
+
+def stored_value(raw):
+    """The value an observation's stored text carries, whichever way it was kept: the whole observation JSON
+    ({"stream_name", "value", ...}: a private stream's, a relay's, a derived stream's) gives its `value`; any other JSON
+    object or list is itself; a bare number is a number; everything else is the text as it is ('true' is a word, not a
+    flag). None is none. The python twin of dashboard.html's readStoredValue: the reader of a stored value for what an
+    agent is given."""
+    if raw is None:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return raw
+    if isinstance(parsed, dict):
+        return parsed['value'] if 'stream_name' in parsed and 'value' in parsed else parsed
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, (int, float)) and not isinstance(parsed, bool) and math.isfinite(parsed):
+        return parsed
+    return raw
 
 
 def _ensureAliasPubkeyColumn(conn, table: str, role: str) -> None:
@@ -1261,6 +1283,23 @@ class NetworkDB:
             args.append(limit)
         return [(r[0], r[1])
                 for r in self._get_conn().execute(sql, args).fetchall()]
+
+    def observed_page(self, stream_name: str, provider_pubkey: str,
+                      before: int = None, limit: int = 100) -> list[tuple]:
+        """(observed_at, received_at, seq_num, value) of the stream's points, newest observed_at first (two in one
+        second, the later stored first), those with observed_at < `before` when it is given, at most `limit`. A point
+        with no observed_at is not read. The same index as observed_range: a read never scans the stream."""
+        sql = ("SELECT observed_at, received_at, seq_num, value FROM observations "
+               "WHERE stream_name = ? AND provider_pubkey = ?")
+        args = [stream_name, provider_pubkey]
+        if before is None:
+            sql += " AND observed_at IS NOT NULL"
+        else:
+            sql += " AND observed_at < ?"
+            args.append(before)
+        sql += " ORDER BY observed_at DESC, id DESC LIMIT ?"
+        args.append(limit)
+        return [tuple(r) for r in self._get_conn().execute(sql, args).fetchall()]
 
     # ── Access Requests (producer side) ───────────────────────────
 
