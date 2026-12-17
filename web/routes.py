@@ -140,6 +140,25 @@ def get_startup():
     return _startup_instance
 
 
+def _qr_data_uri(text: str, box_size: int = 4) -> str:
+    """A QR code of `text` as a PNG data URI: the wallet's address and Ingest's OwnTracks link are made by it."""
+    import io
+    import qrcode
+    qr = qrcode.QRCode(version=1, box_size=box_size, border=2)
+    qr.add_data(text)
+    qr.make(fit=True)
+    buffer = io.BytesIO()
+    qr.make_image(fill_color="black", back_color="white").save(buffer, format='PNG')
+    return 'data:image/png;base64,' + base64.b64encode(buffer.getvalue()).decode()
+
+
+def _is_ingest_stream(startup, provider_pubkey: str) -> bool:
+    """A stream of Ingest's key: a person's phone, raw points (central ingest/SPEC.md)."""
+    from satorineuron import ingest
+    key = ingest.ingest_pubkey(startup.networkDB)
+    return bool(key) and provider_pubkey == key
+
+
 def _is_central_stream(startup, provider_pubkey: str) -> bool:
     """A stream is the Satori Network's own only if its publisher key signed
     it; a name or a tag anyone can copy."""
@@ -1831,19 +1850,8 @@ def register_routes(app):
     @login_required
     def api_wallet_qr(address: str):
         """Generate QR code for an address."""
-        import io
-        import base64
         try:
-            import qrcode
-            qr = qrcode.QRCode(version=1, box_size=4, border=2)
-            qr.add_data(address)
-            qr.make(fit=True)
-            img = qr.make_image(fill_color="black", back_color="white")
-            buffer = io.BytesIO()
-            img.save(buffer, format='PNG')
-            buffer.seek(0)
-            img_base64 = base64.b64encode(buffer.getvalue()).decode()
-            return jsonify({'qr_code': f'data:image/png;base64,{img_base64}'})
+            return jsonify({'qr_code': _qr_data_uri(address)})
         except ImportError:
             return jsonify({'error': 'QR code library not available'}), 500
         except Exception as e:
@@ -2841,9 +2849,7 @@ def register_routes(app):
         # Ingest's streams are raw points, a JSON object each (a phone's
         # position, its battery): the engine cannot predict one. The streams
         # made from them are what is predicted.
-        from satorineuron import ingest
-        ingest_key = ingest.ingest_pubkey(startup.networkDB)
-        if ingest_key and provider_pubkey == ingest_key:
+        if _is_ingest_stream(startup, provider_pubkey):
             return jsonify({'error': (
                 "A stream of Ingest's is a raw point, which cannot be "
                 'predicted: predict a stream derived from it.')}), 400
@@ -2928,10 +2934,40 @@ def register_routes(app):
             sub['predicting'] = startup.networkDB.is_predicting(
                 sub['stream_name'], sub['provider_pubkey'])
             sub['central'] = _is_central_stream(startup, sub['provider_pubkey'])
+            sub['ingest'] = _is_ingest_stream(startup, sub['provider_pubkey'])
         return jsonify({
             'subscriptions': subs,
             'satori_network': _satori_network_summary(startup),
         })
+
+    def _ingest_code_answer(method: str):
+        """What the 'Show my code' screen shows for the code the neuron's `method` gives: the code, the OwnTracks
+        configuration made of it, the link that opens it in the app and the QR of that link."""
+        from satorineuron import ingest
+        startup = get_startup()
+        if not startup:
+            return jsonify({'error': 'Startup not initialized'}), 503
+        try:
+            username, password = getattr(startup, method)()
+        except RuntimeError as e:
+            return jsonify({'error': str(e)}), 503
+        config = ingest.owntracks_config(startup.ingestUrl, username, password)
+        link = ingest.owntracks_link(config)
+        return jsonify({'username': username, 'password': password, 'config': config,
+                        'link': link, 'qr_code': _qr_data_uri(link, box_size=6)})
+
+    @app.route('/api/ingest/code', methods=['POST'])
+    @login_required
+    def api_ingest_code():
+        """Show my code: the code made already, signed again, so showing it for a second phone does not cut off the
+        first. A first code when none was made."""
+        return _ingest_code_answer('ingestShowCode')
+
+    @app.route('/api/ingest/code/new', methods=['POST'])
+    @login_required
+    def api_ingest_code_new():
+        """A new code, for a lost phone: it retires every older one, so every phone set up before is cut off."""
+        return _ingest_code_answer('ingestMakeCode')
 
     @app.route('/api/network/observations', methods=['GET'])
     @login_required

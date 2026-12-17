@@ -972,7 +972,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         or none, or one that names what is known, is False and leaves what is
         known."""
         db = self.networkDB
-        url = config.get().get('ingest url') or self.INGEST_URL
+        url = self.ingestUrl
         before = await asyncio.to_thread(ingest.ingest_pubkey, db)
         changed = None
         try:
@@ -1027,14 +1027,32 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         write policy (LocalRelayManager) lets its observations in."""
         return ingest.ingest_pubkey(self.networkDB)
 
+    @property
+    def ingestUrl(self) -> str:
+        """Ingest's address: the 'ingest url' setting, else its own."""
+        return config.get().get('ingest url') or self.INGEST_URL
+
     def ingestMakeCode(self) -> tuple:
         """A new identity code for OwnTracks, (username, password), from the
-        web thread; the asks of the first hour follow it on the network loop.
-        Before the loop runs, the ask at its start is the first."""
+        web thread: it retires every older one, so every phone set up before
+        is cut off. A phone's person is shown the code made already
+        (ingestShowCode). The asks of the first hour follow it on the network
+        loop; before the loop runs, the ask at its start is the first."""
+        return self._ingestCode(ingest.make_code)
+
+    def ingestShowCode(self) -> tuple:
+        """The code made already, (username, password), signed again: no
+        older code is retired, so showing it for a second phone leaves the
+        first working. A first code when none was made. The asks of the first
+        hour follow, as after a new code: the new phone's stream comes within
+        a minute of its first point."""
+        return self._ingestCode(ingest.show_code)
+
+    def _ingestCode(self, code) -> tuple:
         from satorilib.satori_nostr import SatoriNostrConfig
         if not hasattr(self, '_networkSecretHex'):
             raise RuntimeError('The network is not running yet.')
-        made = ingest.make_code(self.networkDB, self._networkSecretHex)
+        made = code(self.networkDB, self._networkSecretHex)
         loop = getattr(self, '_networkLoop', None)
         if loop is not None and not loop.is_closed():
             loop.call_soon_threadsafe(

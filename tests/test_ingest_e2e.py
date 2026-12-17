@@ -397,6 +397,56 @@ class TestNewCode:
         assert events == ['started', 'cancelled', 'started', 'cancelled']
 
 
+class TestShowCode:
+    """'Show my code' makes no new code (each one retires every older), but starts the minute asks as a new one does."""
+
+    def test_with_none_made_the_first_code_is_made(self, neuron):
+        username, password = neuron.ingestShowCode()
+        n = ingest.counter(neuron.networkDB)
+        assert n is not None and username == neuron.nostrPubkey and password.startswith(f'{n}.')
+
+    def test_with_one_made_it_is_shown_again_with_the_same_counter(self, neuron):
+        neuron.ingestMakeCode()
+        n = ingest.counter(neuron.networkDB)
+        neuron.ingestShowCode()
+        neuron.ingestShowCode()
+        assert ingest.counter(neuron.networkDB) == n
+
+    def test_a_new_code_after_showing_is_a_later_counter(self, neuron):
+        neuron.ingestShowCode()
+        first = ingest.counter(neuron.networkDB)
+        neuron.ingestMakeCode()
+        assert ingest.counter(neuron.networkDB) > first
+
+    def test_a_neuron_with_no_network_key_shows_no_code(self, harness):  # noqa: F811
+        with pytest.raises(RuntimeError):
+            harness.ingestShowCode()
+
+    @pytest.mark.parametrize('call', ['ingestShowCode', 'ingestMakeCode'])
+    def test_each_starts_the_fast_asks_on_the_network_loop(self, neuron, call):
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        started = threading.Event()
+
+        async def fast(ConfigClass):
+            started.set()
+        neuron._networkLoop = loop
+        neuron._networkIngestFast = fast
+        try:
+            getattr(neuron, call)()
+            assert started.wait(5)
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(5)
+            loop.close()
+
+    def test_the_ingest_url_is_the_setting_else_ingests_own_address(self, neuron, monkeypatch):
+        assert neuron.ingestUrl == BASE
+        monkeypatch.setattr(start, 'config', mock.MagicMock(**{'get.return_value': {'ingest url': 'https://elsewhere.test'}}))
+        assert neuron.ingestUrl == 'https://elsewhere.test'
+
+
 class TestFast:
     """After a new code: an ask each minute until an answer changes something, for an hour at most."""
 

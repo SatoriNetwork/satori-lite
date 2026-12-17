@@ -811,11 +811,18 @@
     }
 
     /* ── Data Source Form ───────────────────────────────── */
-    #dataSourceForm {
+    #dataSourceForm, #ingestPanel {
         background: var(--bg-secondary);
         border: 1px solid var(--border-color) !important;
         border-radius: 10px;
     }
+    /* Show my code: the QR beside the code's fields, one under the other at phone width */
+    .ingest-set { display: flex; flex-wrap: wrap; gap: 1rem 1.5rem; align-items: flex-start; }
+    #ingestQrBox { background: #fff; padding: 8px; border-radius: 10px; line-height: 0; }
+    #ingestQr { width: 260px; max-width: 100%; height: auto; image-rendering: pixelated; }
+    .ingest-fields { flex: 1 1 260px; min-width: 0; }
+    .ingest-fields .form-control { font-family: var(--bs-font-monospace, monospace); }
+    .ingest-new { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; margin-top: 1rem; }
     .ds-form-header {
         display: flex;
         align-items: center;
@@ -2046,6 +2053,7 @@
                     <div class="d-flex align-items-center gap-2">
                         <div class="d-flex gap-2">
                             <button class="btn btn-sm btn-outline-primary" onclick="resetDataSourceForm(); toggleDataSourceForm()">New Data Source</button>
+                            <button class="btn btn-sm btn-outline-primary" onclick="toggleIngestPanel()">Show my code</button>
                             <button class="btn btn-sm btn-outline-success" onclick="downloadCsvTemplate()">CSV Template</button>
                             <label class="btn btn-sm btn-outline-success mb-0">
                                 Upload CSV
@@ -2059,6 +2067,41 @@
                     </div>
                 </div>
                 <div class="card-body">
+                    <!-- Show my code: a phone's data in, by OwnTracks -->
+                    <div id="ingestPanel" style="display: none;" class="mb-3">
+                        <div class="ds-form-header">
+                            <span class="ds-form-title">
+                                <i class="material-icons">smartphone</i>
+                                <span>Your phone</span>
+                            </span>
+                            <button class="ds-close-btn" onclick="toggleIngestPanel(false)" title="Close">
+                                <i class="material-icons">close</i>
+                            </button>
+                        </div>
+                        <div class="ds-form-body">
+                            <p class="small text-muted">
+                                Install OwnTracks on your phone, then scan this code with its camera. Each phone you set up
+                                streams under its own name, and only this neuron reads it.
+                            </p>
+                            <div class="ingest-set">
+                                <div id="ingestQrBox"><img id="ingestQr" alt="Scan with your phone's camera to set up OwnTracks"></div>
+                                <div class="ingest-fields ds-field">
+                                    <a id="ingestOpenLink" class="btn btn-sm btn-primary mb-1" href="#">Open in OwnTracks</a>
+                                    <p class="small text-muted">On the phone itself? Tap this instead of scanning.</p>
+                                    <label for="ingestUsername">OwnTracks username</label>
+                                    <input id="ingestUsername" class="form-control mb-2" readonly onclick="this.select()">
+                                    <label for="ingestPassword">OwnTracks password</label>
+                                    <input id="ingestPassword" class="form-control" readonly onclick="this.select()">
+                                </div>
+                            </div>
+                            <div class="ingest-new">
+                                <button id="ingestNewBtn" class="btn btn-sm btn-outline-danger" onclick="newIngestCode(this)">New code</button>
+                                <small class="text-muted">For a lost phone. It cuts off every phone set up before: set each one up again.</small>
+                            </div>
+                            <span id="ingestError" class="ds-error"></span>
+                        </div>
+                    </div><!-- /ingestPanel -->
+
                     <!-- New / Edit Data Source Form -->
                     <div id="dataSourceForm" style="display: none;" class="mb-3">
                         <!-- Header -->
@@ -3728,7 +3771,7 @@
                   jsArg(s.stream_name) + "', '" +
                   jsArg(s.provider_pubkey) + '\', this)">Unsubscribe</button>';
             const isPredStream = s.stream_name.endsWith('_pred');
-            const predictBtn = inactive ? '' : (s.predicting
+            const predictBtn = inactive || s.ingest ? '' : (s.predicting
                 ? '<button class="btn btn-sm btn-outline-warning ms-1" onclick="networkStopPredict(\'' +
                   jsArg(s.stream_name) + "', '" +
                   jsArg(s.provider_pubkey) + '\', this)">Stop Predicting</button>'
@@ -3880,6 +3923,41 @@
         alert(msg);
         loadPublications();
     }
+
+    // ── Show my code ──────────────────────────────────────────
+    function toggleIngestPanel(forceShow) {
+        const panel = document.getElementById('ingestPanel');
+        const show = forceShow === undefined ? panel.style.display === 'none' : forceShow;
+        panel.style.display = show ? 'block' : 'none';
+        if (show) { showIngestCode('/api/ingest/code'); return; }
+        // closed: the code leaves the page
+        document.getElementById('ingestQr').removeAttribute('src');
+        ['ingestUsername', 'ingestPassword'].forEach(id => document.getElementById(id).value = '');
+        document.getElementById('ingestOpenLink').href = '#';
+        document.getElementById('ingestError').textContent = '';
+    }
+
+    // '/api/ingest/code' shows the code made already; '/api/ingest/code/new' makes a new one.
+    async function showIngestCode(url, btn) {
+        const error = document.getElementById('ingestError');
+        error.textContent = '';
+        if (btn) { btn.disabled = true; }
+        try {
+            const resp = await fetch(url, {method: 'POST'});
+            const data = await resp.json();
+            if (!resp.ok) { error.textContent = data.error || 'No code could be made.'; return; }
+            document.getElementById('ingestQr').src = data.qr_code;
+            document.getElementById('ingestOpenLink').href = data.link;
+            document.getElementById('ingestUsername').value = data.username;
+            document.getElementById('ingestPassword').value = data.password;
+        } catch (err) {
+            error.textContent = 'No code could be made.';
+        } finally {
+            if (btn) { btn.disabled = false; }
+        }
+    }
+
+    function newIngestCode(btn) { return showIngestCode('/api/ingest/code/new', btn); }
 
     function toggleDataSourceForm(forceShow) {
         const form = document.getElementById('dataSourceForm');

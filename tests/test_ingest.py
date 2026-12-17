@@ -6,10 +6,12 @@ identity.py, neuron.py, event.py, directory.py), not a copy of it: the suite ski
 (SATORI_INGEST_DIR, else /code/Satori/central/ingest). Ingest's FastAPI app is not run: `FakeIngest` answers a post
 as the app's /directory route does, with Ingest's own `identity.verify_nip98` and `Directory`.
 """
+import base64
 import json
 import os
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -186,6 +188,97 @@ class TestCode:
     def test_the_newest_counter_is_kept_across_a_reopened_database(self, db, secret, tmp_path):
         ingest.make_code(db, secret, now=NOW)
         assert ingest.counter(NetworkDB(str(tmp_path / "network.db"))) == NOW
+
+    def test_a_counter_more_than_a_day_ahead_of_now_is_not_built_on(self, db, secret):
+        # A clock that once ran ahead made it; Ingest refused it (SPEC part 1) and would refuse the next one too.
+        ingest.make_code(db, secret, now=NOW + 3 * 86400)
+        ingest.make_code(db, secret, now=NOW)
+        assert ingest.counter(db) == NOW
+
+    def test_a_counter_within_a_day_ahead_is_still_built_on(self, db, secret):
+        ingest.make_code(db, secret, now=NOW + 3600)
+        ingest.make_code(db, secret, now=NOW)
+        assert ingest.counter(db) == NOW + 3601
+
+
+class TestShowCode:
+    """'Show my code': the code already made, signed again, so showing it to a second phone does not cut off the
+    first (each new code retires every older one)."""
+
+    def test_with_no_code_made_it_makes_the_first_one_at_now(self, theirs, db, secret, keys):
+        user, password = ingest.show_code(db, secret, now=NOW)
+        assert ingest.counter(db) == NOW
+        assert theirs.identity.parse(theirs.neuron.basic(user, password)) == (keys.public_key().to_hex(), NOW)
+
+    def test_with_a_code_made_it_is_the_same_counter_signed_again_and_ingest_accepts_it(self, theirs, db, secret, keys):
+        ingest.make_code(db, secret, now=NOW)
+        user, password = ingest.show_code(db, secret, now=NOW + 500)
+        assert ingest.counter(db) == NOW                  # no new code: the clock is not read
+        assert theirs.identity.parse(theirs.neuron.basic(user, password)) == (keys.public_key().to_hex(), NOW)
+
+    def test_shown_again_and_again_the_counter_stays(self, db, secret):
+        ingest.make_code(db, secret, now=NOW)
+        for later in (NOW + 1, NOW + 60, NOW + 86400):
+            ingest.show_code(db, secret, now=later)
+        assert ingest.counter(db) == NOW
+
+    def test_ingest_takes_the_shown_code_after_it_holds_the_counter(self, theirs, db, secret, keys, server):
+        ingest.make_code(db, secret, now=NOW)
+        ask(db, secret, server)                            # Ingest holds the counter
+        user, password = ingest.show_code(db, secret, now=NOW + 5)
+        pubkey, n = theirs.identity.parse(theirs.neuron.basic(user, password))
+        assert server.directory.admit(pubkey, n, RELAY) is not None   # a counter equal to the newest is accepted
+
+    def test_a_new_code_after_it_is_a_later_counter(self, db, secret):
+        ingest.make_code(db, secret, now=NOW)
+        ingest.show_code(db, secret, now=NOW)
+        ingest.make_code(db, secret, now=NOW)
+        assert ingest.counter(db) == NOW + 1
+
+    def test_a_counter_more_than_a_day_ahead_is_no_code_ingest_takes_so_a_first_one_is_made(self, theirs, db, secret, keys):
+        db.set_meta(ingest.META_COUNTER, str(NOW + 3 * 86400))
+        user, password = ingest.show_code(db, secret, now=NOW)
+        assert ingest.counter(db) == NOW
+        assert theirs.identity.parse(theirs.neuron.basic(user, password)) == (keys.public_key().to_hex(), NOW)
+
+
+# ── What OwnTracks is given ──────────────────────────────────────────
+
+
+def _inline(link):
+    """The JSON a link's `inline` carries, read as OwnTracks' Android does: the raw query, split on & and =, each
+    value percent-decoded (a + is a space there), then base64."""
+    assert link.startswith("owntracks:///config?inline=")
+    value = urllib.parse.unquote_plus(link.split("?inline=", 1)[1])
+    return json.loads(base64.b64decode(value, validate=True))
+
+
+class TestOwnTracks:
+    USER, PASSWORD = "ab" * 32, "1765950000." + "cd" * 64
+
+    def test_the_configuration_is_http_mode_to_the_owntracks_path_with_auth_and_the_code(self):
+        assert ingest.owntracks_config(BASE, self.USER, self.PASSWORD) == {
+            "_type": "configuration", "mode": 3, "url": BASE + "/owntracks", "auth": True,
+            "username": self.USER, "password": self.PASSWORD}
+
+    def test_the_device_is_left_unset_so_each_phone_keeps_its_own_name(self):
+        config = ingest.owntracks_config(BASE, self.USER, self.PASSWORD)
+        assert "deviceId" not in config and "tid" not in config
+
+    def test_a_trailing_slash_of_the_url_does_not_double(self):
+        assert ingest.owntracks_config(BASE + "/", self.USER, self.PASSWORD)["url"] == BASE + "/owntracks"
+
+    def test_the_link_carries_the_configuration(self):
+        config = ingest.owntracks_config(BASE, self.USER, self.PASSWORD)
+        assert _inline(ingest.owntracks_link(config)) == config
+
+    def test_the_link_has_no_plus_or_equals_for_a_query_to_misread(self):
+        # '>>>' is Pj4+ in base64 and '??' is Pz8=: a raw + is a space to Android's decoder, which breaks the base64
+        config = ingest.owntracks_config(BASE, ">>>>>>>>>", "1.??>>??>>")
+        link = ingest.owntracks_link(config)
+        query = link.split("?inline=", 1)[1]
+        assert "+" not in query and "=" not in query and "/" not in query
+        assert _inline(link) == config
 
 
 # ── The directory request ────────────────────────────────────────────

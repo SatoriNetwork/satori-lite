@@ -1,6 +1,6 @@
 """The neuron's side of Ingest, our server for private streams (central ingest/SPEC.md parts 1, 3, 5, 6): the label
-Ingest tags a stream's points with, the identity code and its counter, the signed request that asks which streams are
-ours, and the answer applied to subscription rows.
+Ingest tags a stream's points with, the identity code and its counter (made, or shown again), what OwnTracks is given
+to use it, the signed request that asks which streams are ours, and the answer applied to subscription rows.
 
 Everything here is computed from the neuron's secret key and what Ingest says, the same bytes as Ingest's own
 `crypto.py`, `identity.py` and `neuron.py` (tests/test_ingest.py checks it against that code).
@@ -12,6 +12,7 @@ import json
 import re
 import threading
 import time
+import urllib.parse
 
 import requests
 from coincurve import PublicKey
@@ -25,6 +26,9 @@ NIP98_KIND = 27235
 META_PUBKEY = "ingest_pubkey"    # networkDB meta: Ingest's key, as its last valid answer gave it
 META_COUNTER = "ingest_counter"  # networkDB meta: the counter of the newest code this neuron made
 MAX_STREAMS = 32                 # a key's streams at Ingest (its directory.py MAX_STREAMS)
+MAX_AHEAD = 86400                # Ingest refuses a counter more than a day past its clock (SPEC part 1)
+OWNTRACKS_PATH = "/owntracks"    # where a phone posts (SPEC part 2)
+OWNTRACKS_HTTP = 3               # OwnTracks' `mode` for HTTP (booklet tech/json); 0 is MQTT
 
 _KEY = re.compile(r"[0-9a-f]{64}")
 _NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,127}")
@@ -59,17 +63,52 @@ def counter(db) -> int | None:
     return int(value) if value else None
 
 
+def _signed(secret_hex: str, n: int) -> tuple[str, str]:
+    keys = Keys.parse(secret_hex)
+    return keys.public_key().to_hex(), f"{n}.{keys.sign_schnorr(f'{CODE_PREFIX}{n}'.encode())}"
+
+
 def make_code(db, secret_hex: str, now: int | None = None) -> tuple[str, str]:
     """A new identity code, (username, password) for OwnTracks: the neuron's key and `<counter>.<BIP-340 signature
     over satori-ingest:v1:<counter>>`. The counter is now in unix seconds, or one past the last if that is not
-    behind it; the newest is kept, and it is what the directory request carries."""
+    behind it; the newest is kept, and it is what the directory request carries. A last more than a day ahead of now
+    is not built on: Ingest refused it (it never took one that far ahead of its clock), and a clock that once ran
+    ahead would otherwise lock out every later code."""
     now = int(time.time()) if now is None else int(now)
     with _codeLock:
         last = counter(db)
-        n = now if last is None else max(now, last + 1)
+        n = now if last is None or last > now + MAX_AHEAD else max(now, last + 1)
         db.set_meta(META_COUNTER, str(n))
-    keys = Keys.parse(secret_hex)
-    return keys.public_key().to_hex(), f"{n}.{keys.sign_schnorr(f'{CODE_PREFIX}{n}'.encode())}"
+    return _signed(secret_hex, n)
+
+
+def show_code(db, secret_hex: str, now: int | None = None) -> tuple[str, str]:
+    """The code already made, signed again: its counter is the newest, which Ingest accepts, and no other code is
+    retired, so showing it for a second phone leaves the first working. A first code when none was made, or when the
+    counter kept is one Ingest would refuse (more than a day ahead of now)."""
+    now = int(time.time()) if now is None else int(now)
+    with _codeLock:
+        last = counter(db)
+        if last is not None and last <= now + MAX_AHEAD:
+            return _signed(secret_hex, last)
+    return make_code(db, secret_hex, now)
+
+
+# ── What OwnTracks is given ──────────────────────────────────────────
+
+def owntracks_config(base_url: str, username: str, password: str) -> dict:
+    """OwnTracks' configuration (booklet tech/json) for HTTP mode to Ingest, with the code in its Username and
+    Password and `auth` on. `deviceId` and `tid` are left unset, so each phone keeps its own name, and its stream."""
+    return {"_type": "configuration", "mode": OWNTRACKS_HTTP, "url": base_url.rstrip("/") + OWNTRACKS_PATH,
+            "auth": True, "username": username, "password": password}
+
+
+def owntracks_link(config: dict) -> str:
+    """The link that sets OwnTracks up (booklet features/remoteconfig): `owntracks:///config?inline=` and the
+    configuration's JSON in base64. Percent-encoded: Android's app reads the query with URLDecoder, which turns a
+    raw + (base64 has them) into a space and breaks the value."""
+    inline = base64.b64encode(json.dumps(config, separators=(",", ":")).encode()).decode()
+    return "owntracks:///config?inline=" + urllib.parse.quote(inline, safe="")
 
 
 # ── The directory request ────────────────────────────────────────────

@@ -40,6 +40,8 @@ NEVER = {
 # today: the Evrmore payment channels and the SATORIEVR airdrop (they really run on Evrmore),
 # "sats", Lite's local "Accuracy", "Rewards go to your wallet" and the navbar's "Connected".
 ALLOW = [
+    # The names of OwnTracks' own fields, which a person types the code into (the Pub/Sub page's 'Show my code').
+    ('dashboard.html', 'OwnTracks password'),
 ]
 
 
