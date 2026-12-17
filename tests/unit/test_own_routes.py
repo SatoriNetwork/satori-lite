@@ -5,12 +5,15 @@ they have scored. Through the real routes, on a real NetworkDB.
 The wall: no rule outside /api/own/ treats the token as anything, and no /api/own/ rule answers without it, so a
 route added later is held to it by the test that walks the url_map.
 """
+import asyncio
 import hashlib
 import itertools
 import json
 import os
 import re
 import stat
+import threading
+import time
 from types import SimpleNamespace
 from unittest import mock
 
@@ -19,6 +22,7 @@ import pytest
 from satorineuron import ingest
 from satorineuron.network_db import NetworkDB
 from satorineuron.relay_ids import relay_uuid
+from tests.test_network_pipeline import harness  # noqa: F401  (a fixture: StartupDag's real methods, no wallet)
 
 ME = 'pub_me'
 INGEST = 'pub_ingest'
@@ -215,7 +219,7 @@ def test_no_rule_outside_own_takes_the_token(app, agent, token):
 
 def test_no_rule_under_own_answers_without_the_token(app, agent, browser, token):
     rules = list(_rules(app, inside=True))
-    assert {p for p, _ in rules} >= {'/api/own/streams', '/api/own/history', '/api/own/predictions'}
+    assert {p for p, _ in rules} >= {'/api/own/streams', '/api/own/history', '/api/own/predictions', '/api/own/log'}
     for path, method in rules:
         for who, headers in ((agent, {}), (agent, bearer('wrong')), (browser, {}),   # the unlocked session is no token
                              (browser, {'Authorization': 'Basic ' + token})):
@@ -604,3 +608,337 @@ def test_what_the_stream_is_forecast_with_is_the_adapter_or_the_last_value_or_un
     _series(neuron.networkDB, 'lunch', [1, 2])
     neuron.aiengine = engine
     assert _predictions(agent, token, stream='lunch')[1]['forecasts_with'] == forecasts_with
+
+
+# ── Log a value ─────────────────────────────────────────────────────
+# Through the neuron's own publish path (start.py's StartupDag, built with no wallet and no browser), on a real
+# NetworkDB and a real event loop in a thread, as the network client's is.
+
+NOW = 1_800_000_000
+
+
+@pytest.fixture
+def live(harness, app):                                                      # noqa: F811  (harness is a fixture)
+    import web.own as own
+    import web.routes as routes
+    h = harness
+    h.nostrPubkey = ME
+    h.aiengine = None
+    h.server = mock.Mock()                                                   # Central
+    h.market = mock.Mock()                                                   # a buyer's delivery
+    h._networkSend = mock.AsyncMock(return_value=0)                          # a relay
+    h._networkClients = {RELAY: mock.Mock(publish_observation=mock.AsyncMock())}
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    h._networkLoop = loop
+    with mock.patch.object(routes, 'get_startup', return_value=h), mock.patch.object(own, '_now', return_value=NOW):
+        yield h
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(5)
+    loop.close()
+
+
+def log(agent, token, **body):
+    return agent.post('/api/own/log', json=body, headers=bearer(token))
+
+
+def snapshot(db):
+    """Everything the database holds, as SQL: two snapshots equal means nothing was written between them."""
+    return list(db._get_conn().iterdump())
+
+
+def nothing_left_the_neuron(h):
+    h._networkSend.assert_not_called()
+    h.market.deliver.assert_not_called()
+    h._networkClients[RELAY].publish_observation.assert_not_called()
+    assert h.server.method_calls == [] and h._networkUnsent == {}
+
+
+def stored(h, stream):
+    return sorted((r['seq_num'], r['observed_at'], json.loads(r['value'])['value'])
+                  for r in h.networkDB.get_observations(stream, ME, 50))
+
+
+def test_a_first_log_makes_a_private_stream_and_its_private_prediction_and_saves_the_value(live, agent, token):
+    r = log(agent, token, stream='lunch', value=12.5)
+    assert r.status_code == 200
+    assert r.get_json() == {'stream': 'lunch', 'seq': 1, 'observed_at': NOW, 'created': True, 'private': True}
+    pubs = {p['stream_name']: p for p in live.networkDB.get_all_publications()}
+    assert {n: (p['privacy'], p['active'], p['price_per_obs']) for n, p in pubs.items()} == {
+        'lunch': ('private', 1, 0), 'lunch_pred': ('private', 1, 0)}
+    assert (pubs['lunch_pred']['source_stream_name'], pubs['lunch_pred']['source_provider_pubkey']) == ('lunch', ME)
+    assert stored(live, 'lunch') == [(1, NOW, 12.5)]
+    assert [p['value'] for p in live.networkDB.get_predictions('lunch', ME)] == ['12.5']   # no engine here: the echo
+    nothing_left_the_neuron(live)
+
+
+def test_the_answer_comes_after_the_save_not_before_it(live, agent, token):
+    real = live._networkProcessObservation
+
+    async def slow(*a, **k):
+        await asyncio.sleep(0.4)                  # the save is behind this: a route that did not wait answers first
+        return await real(*a, **k)
+    live._networkProcessObservation = slow
+    assert log(agent, token, stream='lunch', value=1).status_code == 200
+    assert live.networkDB.observed_extent('lunch', ME) == (1, NOW)
+
+
+def test_the_value_is_read_back_by_the_history_route(live, agent, token):
+    log(agent, token, stream='lunch', value='a burrito')
+    log(agent, token, stream='lunch', value=7, at=NOW - 3600)
+    got = get(agent, token, '/api/own/history', stream='lunch').get_json()
+    assert [(o['observed_at'], o['value']) for o in got['observations']] == [(NOW, 'a burrito'), (NOW - 3600, 7)]
+
+
+def test_a_second_log_to_the_stream_is_a_second_value_and_makes_nothing(live, agent, token):
+    log(agent, token, stream='lunch', value=3)
+    made = [p['stream_name'] for p in live.networkDB.get_all_publications()]
+    r = log(agent, token, stream='lunch', value=3)                 # the same value again: no dedupe, two lunches
+    assert r.get_json() == {'stream': 'lunch', 'seq': 2, 'observed_at': NOW, 'created': False, 'private': True}
+    assert [p['stream_name'] for p in live.networkDB.get_all_publications()] == made
+    assert [row[2] for row in stored(live, 'lunch')] == [3, 3]
+    assert len(live.networkDB.get_predictions('lunch', ME)) == 2
+
+
+def test_a_stream_the_person_made_private_by_hand_is_logged_to(live, agent, token):
+    _world(live)
+    live.networkDB.add_data_source('manual', url='')               # the page's "New data source" with no address
+    live.networkDB.add_publication('manual', privacy='private')
+    for name in ('lunch', 'manual'):
+        r = log(agent, token, stream=name, value=1)
+        assert (r.status_code, r.get_json()['created']) == (200, False)
+
+
+def test_text_is_stored_as_text_and_numbers_as_numbers(live, agent, token):
+    for value in ('burrito', '12', 0, -4, 2.5, 10 ** 12):
+        assert log(agent, token, stream='lunch', value=value).status_code == 200
+    assert [row[2] for row in stored(live, 'lunch')] == ['burrito', '12', 0, -4, 2.5, 10 ** 12]
+
+
+def test_the_stream_name_is_trimmed_as_the_page_trims_it(live, agent, token):
+    assert log(agent, token, stream='  lunch ', value=1).get_json()['stream'] == 'lunch'
+
+
+def test_a_value_dated_at_is_dated_there_and_with_none_is_dated_now(live, agent, token):
+    assert log(agent, token, stream='lunch', value=1, at=NOW - 7200).get_json()['observed_at'] == NOW - 7200
+    assert log(agent, token, stream='lunch', value=2, at=NOW - 7200.9).get_json()['observed_at'] == NOW - 7201
+    assert log(agent, token, stream='lunch', value=3).get_json()['observed_at'] == NOW
+    assert [row[1] for row in stored(live, 'lunch')] == [NOW - 7200, NOW - 7201, NOW]
+
+
+def test_a_value_may_be_dated_a_minute_ahead_and_no_more(live, agent, token):
+    assert log(agent, token, stream='lunch', value=1, at=NOW + 60).status_code == 200
+    before = snapshot(live.networkDB)
+    r = log(agent, token, stream='lunch', value=2, at=NOW + 61)
+    assert r.status_code == 400 and 'future' in r.get_json()['error']
+    assert snapshot(live.networkDB) == before
+
+
+def _refusals():
+    yield 'no body', None, 'JSON'
+    yield 'a list', ['lunch', 1], 'JSON'
+    yield 'no stream', {'value': 1}, 'stream'
+    yield 'an empty stream', {'stream': '', 'value': 1}, 'stream'
+    yield 'a blank stream', {'stream': '   ', 'value': 1}, 'stream'
+    yield 'a stream that is no text', {'stream': 5, 'value': 1}, 'stream'
+    yield 'a prediction stream', {'stream': 'lunch_pred', 'value': 1}, '_pred'
+    yield 'a new prediction stream', {'stream': 'brunch_pred', 'value': 1}, '_pred'
+    yield 'no value', {'stream': 'lunch'}, 'value'
+    yield 'a null value', {'stream': 'lunch', 'value': None}, 'value'
+    yield 'a true', {'stream': 'lunch', 'value': True}, 'value'
+    yield 'a list value', {'stream': 'lunch', 'value': [1]}, 'value'
+    yield 'an object value', {'stream': 'lunch', 'value': {'a': 1}}, 'value'
+    yield 'an empty text', {'stream': 'lunch', 'value': ''}, 'value'
+    yield 'a blank text', {'stream': 'lunch', 'value': '  '}, 'value'
+    yield 'an at that is text', {'stream': 'lunch', 'value': 1, 'at': 'noon'}, 'at must'
+    yield 'an at that is a true', {'stream': 'lunch', 'value': 1, 'at': True}, 'at must'
+    yield 'an at in milliseconds', {'stream': 'lunch', 'value': 1, 'at': NOW * 1000}, 'future'
+    yield 'a public stream', {'stream': 'pub-stream', 'value': 1}, 'public'
+    yield 'a derived stream', {'stream': KM, 'value': 1}, 'derived'
+    yield 'a stream that predicts', {'stream': 'predicts-gold', 'value': 1}, 'predict'
+    yield 'a stream that fetches from an address', {'stream': 'fetched', 'value': 1}, 'data source'
+    yield 'a name of Ingest\'s', {'stream': LOC, 'value': 1}, 'subscri'
+    yield 'a name of another provider\'s', {'stream': 'gold', 'value': 1}, 'subscri'
+    yield 'a deleted stream', {'stream': 'old-lunch', 'value': 1}, 'deleted'
+    yield 'a name whose prediction stream another stream\'s', {'stream': 'ale', 'value': 1}, 'predicts'
+
+
+def _refusal_world(h):
+    _world(h)
+    db = h.networkDB
+    db.add_publication('pub-stream')                                           # public
+    db.add_publication('predicts-gold', source_stream_name='gold', source_provider_pubkey=OTHER, privacy='private')
+    db.add_data_source('fetched', url='https://example.test/x', cadence_seconds=900, parser_type='json_path',
+                       parser_config='$.x')
+    db.add_publication('fetched', privacy='private')
+    db.add_publication('old-lunch', privacy='private')
+    db.remove_publication('old-lunch')
+    db.add_publication('ale_pred', source_stream_name='ale', source_provider_pubkey=OTHER, privacy='private')
+
+
+@pytest.mark.parametrize('what, body, says', [pytest.param(*r, id=r[0]) for r in _refusals()])
+def test_a_refusal_is_a_400_that_writes_nothing_and_publishes_nothing(live, agent, token, what, body, says):
+    _refusal_world(live)
+    live._networkPublishObservation = mock.AsyncMock()
+    before = snapshot(live.networkDB)
+    r = agent.post('/api/own/log', headers=bearer(token), **({'json': body} if body is not None else {}))
+    assert r.status_code == 400, r.get_data(as_text=True)
+    assert says in r.get_json()['error'], r.get_json()
+    assert snapshot(live.networkDB) == before
+    live._networkPublishObservation.assert_not_called()
+    nothing_left_the_neuron(live)
+
+
+@pytest.mark.parametrize('raw', ['NaN', 'Infinity', '-Infinity'])
+def test_a_value_or_an_at_that_is_no_finite_number_is_refused(live, agent, token, raw):
+    before = snapshot(live.networkDB)
+    for body in ('{"stream": "lunch", "value": %s}' % raw, '{"stream": "lunch", "value": 1, "at": %s}' % raw):
+        r = agent.post('/api/own/log', data=body, content_type='application/json', headers=bearer(token))
+        assert r.status_code == 400
+    assert snapshot(live.networkDB) == before
+
+
+def test_the_stream_name_rule_is_the_data_source_routes_not_a_new_one(live, agent, token, browser):
+    """The neuron has no character rule for a name (the data-source route takes any non-empty one): so any is logged
+    to, as that route would make it."""
+    for name in ('Lunch @ work', 'café-☕', 'a' * 200, '12', 'lunch/dinner'):
+        assert log(agent, token, stream=name, value=1).get_json()['created'] is True
+
+
+def test_at_the_cap_a_new_stream_is_refused_with_the_data_source_routes_message_and_an_old_one_is_not(
+        live, agent, token, browser):
+    import satorineuron.network_db as network_db
+    _world(live)
+    db = live.networkDB
+    total = db.count_active_user_publications() + db.count_active_subscriptions()
+    with mock.patch.object(network_db, 'getMaxTotalStreams', return_value=total):
+        before = snapshot(db)
+        r = log(agent, token, stream='brunch', value=1)
+        assert r.status_code == 400 and snapshot(db) == before
+        asked = browser.post('/api/network/data-source', json={'stream_name': 'brunch'})
+        assert asked.status_code == 400
+        assert r.get_json()['error'] == asked.get_json()['error'] == (
+            f'Combined publication+subscription limit reached ({total}). Remove an existing publication or '
+            f'subscription before adding a new one.')
+        assert log(agent, token, stream='lunch', value=1).status_code == 200      # one it has is no new stream
+    assert log(agent, token, stream='brunch', value=1).status_code == 200          # below the cap again
+
+
+def test_a_name_whose_prediction_stream_is_the_prediction_of_a_stream_of_another_provider_is_refused(
+        live, agent, token, browser):
+    live.networkDB.add_publication('ale_pred', source_stream_name='ale', source_provider_pubkey=OTHER, privacy='private')
+    asked = browser.post('/api/network/data-source', json={'stream_name': 'ale', 'privacy': 'private'})
+    r = log(agent, token, stream='ale', value=1)
+    assert r.status_code == 400
+    assert r.get_json()['error'] == asked.get_json()['error']
+    assert live.networkDB.prediction_source('ale_pred') == OTHER
+
+
+def test_nothing_is_made_when_the_network_is_not_running(live, agent, token):
+    before = snapshot(live.networkDB)
+    live._networkLoop = None
+    r = log(agent, token, stream='lunch', value=1)
+    assert r.status_code == 503 and 'not saved' in r.get_json()['error']
+    assert snapshot(live.networkDB) == before
+    live._networkLoop = asyncio.new_event_loop()
+    live._networkLoop.close()                                       # a loop that has stopped is no loop
+    assert log(agent, token, stream='lunch', value=1).status_code == 503
+    assert snapshot(live.networkDB) == before
+
+
+def test_a_neuron_with_no_network_key_makes_nothing(live, agent, token):
+    live.nostrPubkey = None
+    before = snapshot(live.networkDB)
+    assert log(agent, token, stream='lunch', value=1).status_code == 503
+    assert snapshot(live.networkDB) == before
+
+
+def test_a_value_is_logged_on_a_neuron_no_browser_has_unlocked(live, agent, token):
+    """The private branch of the publish needs the neuron's database, its nostr key (read from nostr.yaml when it
+    starts) and the network loop: no wallet. The harness has no wallet at all, and the session wallets are empty."""
+    import web.routes as routes
+    assert not hasattr(live, 'wallet') and not hasattr(live, '_networkSecretHex')
+    with mock.patch.dict(routes._session_wallets, {}, clear=True), mock.patch.object(routes, '_startup_wallet_manager', None):
+        r = log(agent, token, stream='lunch', value=1)
+    assert (r.status_code, r.get_json()['seq']) == (200, 1)
+    assert stored(live, 'lunch') == [(1, NOW, 1)]
+
+
+def test_a_publish_that_saved_nothing_is_an_error_and_the_stream_made_is_kept_for_the_next_try(live, agent, token):
+    real = live._networkProcessObservation
+    live._networkProcessObservation = mock.AsyncMock(side_effect=RuntimeError('disk full'))
+    r = log(agent, token, stream='lunch', value=1)
+    assert r.status_code == 500 and 'was not saved' in r.get_json()['error'] and 'disk full' not in r.get_data(as_text=True)
+    assert live.networkDB.observed_extent('lunch', ME) == (0, None)
+    live._networkProcessObservation = real
+    r = log(agent, token, stream='lunch', value=1)
+    assert (r.status_code, r.get_json()['created']) == (200, False)         # the stream was made by the first try
+
+
+def test_a_value_that_was_saved_is_an_answer_whatever_the_engine_did_after(live, agent, token):
+    live._relayPredict = mock.Mock(side_effect=RuntimeError('the model fell over'))
+    r = log(agent, token, stream='lunch', value=1)
+    assert r.status_code == 200 and live.networkDB.observed_extent('lunch', ME) == (1, NOW)
+
+
+def test_a_save_that_outlasts_the_wait_is_a_504_that_says_it_may_still_land(live, agent, token):
+    import web.own as own
+    real = live._networkProcessObservation
+
+    async def slow(*a, **k):
+        await asyncio.sleep(0.5)
+        return await real(*a, **k)
+    live._networkProcessObservation = slow
+    with mock.patch.object(own, 'LOG_WAIT', 0.05):
+        r = log(agent, token, stream='lunch', value=1)
+    assert r.status_code == 504 and 'history' in r.get_json()['error']
+    time.sleep(0.8)                                                           # the neuron went on, as the answer said
+    assert live.networkDB.observed_extent('lunch', ME) == (1, NOW)
+
+
+def test_the_log_answer_carries_only_names_and_numbers(live, agent, token):
+    body = log(agent, token, stream='lunch', value='x').get_json()
+    assert set(body) == {'stream', 'seq', 'observed_at', 'created', 'private'}
+
+
+# ── The panel ───────────────────────────────────────────────────────
+
+@pytest.fixture
+def page(browser):
+    return browser.get('/p2p').get_data(as_text=True)
+
+
+def test_the_page_has_a_connect_my_agent_button_by_show_my_code(page):
+    assert 'Connect my agent' in page
+    button = page.index('onclick="toggleAgentPanel()"')
+    assert page.index('onclick="toggleIngestPanel()">Show my code') < button < page.index('CSV Template')
+
+
+def test_the_panel_is_in_the_publications_card_between_show_my_code_and_the_data_source_form(page):
+    assert page.index('id="ingestPanel"') < page.index('id="agentPanel"') < page.index('id="dataSourceForm"')
+    for part in ('agentState', 'agentMake', 'agentRevoke', 'agentToken', 'agentLine', 'agentError', 'agentShown'):
+        assert f'id="{part}"' in page, part
+
+
+def test_the_panel_makes_sees_and_revokes_through_the_token_routes(page):
+    assert page.count("'/api/agent-token'") >= 1
+    for method in ("method: 'POST'", "method: 'DELETE'"):
+        assert method in page
+    assert 'onclick="makeAgentToken(this)"' in page and 'onclick="revokeAgentToken(this)"' in page
+
+
+def test_the_panel_says_the_token_is_shown_once_and_that_a_new_one_cuts_off_the_agent_holding_the_old(page):
+    assert 'shown once' in page.lower()
+    assert 'cuts off' in page and 'agent' in page
+
+
+def test_the_line_for_the_agents_config_names_the_neuron_and_the_token_by_the_names_the_server_reads(page):
+    assert 'SATORI_NEURON_URL' in page and 'SATORI_AGENT_TOKEN' in page and 'claude mcp add' in page
+
+
+def test_closing_the_panel_takes_the_token_off_the_page(page):
+    assert 'function toggleAgentPanel' in page
+    body = page[page.index('function toggleAgentPanel'):]
+    body = body[:body.index('\n    }\n')]
+    assert "getElementById('agentToken').value = ''" in body and "getElementById('agentLine').value = ''" in body
