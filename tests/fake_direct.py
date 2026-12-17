@@ -12,7 +12,21 @@ only the two sides can open (it fails for any other key, as NIP-04 does). The te
 import asyncio
 import hashlib
 import json
+import time
 from types import SimpleNamespace
+
+
+async def until(check, seconds=3.0):
+    """Wait for `check()` to hold (a test's vi.waitFor)."""
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            assert check()
+            return
+        except AssertionError:
+            if time.monotonic() > end:
+                raise
+            await asyncio.sleep(0.005)
 
 
 class Emitter:

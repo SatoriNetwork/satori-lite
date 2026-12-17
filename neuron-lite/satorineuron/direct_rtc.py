@@ -1,0 +1,159 @@
+"""aiortc, in the shape direct.py's seam asks for. direct.py (the core) imports neither aiortc nor nostr-sdk; this module is
+the one that imports aiortc, so importing the core still needs none of it.
+
+    d = Direct(key=..., central=..., publish=..., **seam())
+
+`seam()` gives the core the one thing it is handed for aiortc: `RTCPeerConnection`, aiortc's peer connection wrapped. What the
+wrapper changes of aiortc's:
+    - config {'iceServers': [{'urls': str | [str], 'username', 'credential'}]} is aiortc's RTCConfiguration, with each TURN
+      server's tcp url first (below);
+    - a description given to setRemoteDescription may be any object with .type and .sdp;
+    - close() is synchronous (aiortc's is a coroutine): it starts that one on the loop the connection was made in and returns
+      at once, from that loop's thread or another;
+    - events through .on(name, fn) and .remove_listener(name, fn), as aiortc's pyee does; data channels are aiortc's own.
+
+TURN over tcp, first. aioice (aiortc's ICE) uses one TURN server and takes the first TURN url it is given, and Central lists
+`?transport=udp` before `?transport=tcp`: a link would be udp-only, and a Lite behind a network that blocks udp out (or one that
+answers it and carries nothing) could make none. So the wrapper always gives aiortc the tcp url first, on both sides of a link
+(the one that dials and the one that answers are the same class). It costs a direct path nothing: host and server-reflexive
+candidates are udp whatever the TURN url, and only the client-to-TURN leg rides tcp, for small Nostr messages.
+
+Relay-only (`seam(relayOnly=True)`): aiortc has no ICE transport policy, aioice does. It is set on each connection's ICE
+connection before gathering starts, so only relayed candidates are made. aioice 0.10 (the image's Python 3.10) still gathers
+a server-reflexive candidate under that policy while aioice 0.15 does not, so a strict proof also gives an ICE list that
+holds the TURN server alone.
+"""
+import asyncio
+import logging
+from types import SimpleNamespace
+
+from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
+
+log = logging.getLogger(__name__)
+
+_closing = set()  # the close tasks, held so that the loop's weak reference does not drop one half done
+
+
+def _urls(server):
+    urls = server.get('urls') or []
+    return [urls] if isinstance(urls, str) else list(urls)
+
+
+def tcpFirst(servers):
+    """The servers with each one's turn urls reordered, `transport=tcp` first (the others in the order they came). A new list:
+    the one given, which the core caches, is left as it is."""
+    def isTcp(url):
+        return url.startswith('turn') and 'transport=tcp' in url
+    out = []
+    for s in servers:
+        urls = _urls(s)
+        out.append({**s, 'urls': [u for u in urls if isTcp(u)] + [u for u in urls if not isTcp(u)]})
+    return out
+
+
+def _servers(config):
+    """aiortc's RTCIceServer list from a config {'iceServers': [...]}, each TURN server's tcp url first."""
+    return [RTCIceServer(urls=s['urls'], username=s.get('username'), credential=s.get('credential'))
+            for s in tcpFirst((config or {}).get('iceServers', []))]
+
+
+class RtcPeerConnection:
+    """aiortc's RTCPeerConnection in the core's shape (the module's docstring says what differs)."""
+
+    def __init__(self, config, relayOnly=False):
+        self.iceServers = _servers(config)  # what aiortc was given
+        self._pc = RTCPeerConnection(RTCConfiguration(iceServers=self.iceServers))
+        self._loop = asyncio.get_running_loop()
+        self._relayOnly = relayOnly
+        self._closed = False
+
+    # -- what the core reads ------------------------------------------------------------------------------------------------
+
+    iceGatheringState = property(lambda self: self._pc.iceGatheringState)
+    connectionState = property(lambda self: self._pc.connectionState)
+    localDescription = property(lambda self: self._pc.localDescription)
+
+    def on(self, name, fn=None):
+        return self._pc.on(name, fn) if fn else self._pc.on(name)
+
+    def remove_listener(self, name, fn):
+        self._pc.remove_listener(name, fn)
+
+    # -- what the core calls ------------------------------------------------------------------------------------------------
+
+    def createDataChannel(self, label):
+        channel = self._pc.createDataChannel(label)
+        self._policy()
+        return channel
+
+    async def createOffer(self):
+        return await self._pc.createOffer()
+
+    async def createAnswer(self):
+        return await self._pc.createAnswer()
+
+    async def setLocalDescription(self, description):
+        await self._pc.setLocalDescription(description)
+
+    async def setRemoteDescription(self, description):
+        await self._pc.setRemoteDescription(RTCSessionDescription(sdp=description.sdp, type=description.type))
+        self._policy()
+
+    def close(self):
+        """Closes the connection, which aiortc does in a coroutine: started on the loop this one was made in."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            here = asyncio.get_running_loop()
+        except RuntimeError:
+            here = None
+        if here is self._loop:
+            task = self._loop.create_task(self._close())
+            _closing.add(task)
+            task.add_done_callback(_closing.discard)
+        else:
+            coro = self._close()
+            try:
+                asyncio.run_coroutine_threadsafe(coro, self._loop)
+            except RuntimeError:  # its loop is closed: so is everything it held
+                coro.close()
+
+    async def _close(self):
+        try:
+            await self._pc.close()
+        except Exception as err:
+            log.info('direct link: closing a peer connection failed: %s', err)
+
+    # -- what proofs read ---------------------------------------------------------------------------------------------------
+
+    def selectedPair(self):
+        """The ICE pair the link runs over, (local, remote), each SimpleNamespace(type, host, port, transport), or None before one
+        is chosen. From aioice's nominated pair, which aiortc keeps but does not expose."""
+        try:
+            pair = self._pc.sctp.transport.transport._connection._nominated.get(1)
+        except AttributeError:
+            return None
+        if pair is None:
+            return None
+
+        def of(c):
+            return SimpleNamespace(type=c.type, host=c.host, port=c.port, transport=c.transport)
+        return of(pair.local_candidate), of(pair.remote_candidate)
+
+    # -- relay-only ---------------------------------------------------------------------------------------------------------
+
+    def _policy(self):
+        """Relay-only is aioice's policy, set before gathering (which setLocalDescription starts) on the connection of each ICE
+        gatherer aiortc has made so far."""
+        if not self._relayOnly:
+            return
+        from aioice.ice import TransportPolicy
+        sctp = self._pc.sctp
+        if sctp is not None:
+            sctp.transport.transport.iceGatherer._connection._transport_policy = TransportPolicy.RELAY
+
+
+def seam(relayOnly=False):
+    """The keyword arguments direct.py's Direct is given for aiortc: `Direct(key=..., central=..., **seam())`."""
+    return {'RTCPeerConnection': lambda config: RtcPeerConnection(config, relayOnly=relayOnly)}

@@ -1,0 +1,292 @@
+"""Direct links, the aiortc glue (satorineuron/direct_rtc.py; docs: /tmp/owner-satori/lite-direct-design.md, sections 2 and 8).
+
+The core's tests (tests/test_direct.py) run on a fake peer connection. These run the real one: aiortc, in this process, over the
+loopback, through the core. A STUN responder of the test's own is on the loopback and aioice (aiortc's ICE) is told to use the
+loopback address alone, so no network and no interface is needed and a link comes up in about 0.2 s.
+"""
+import asyncio
+import json
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip('aiortc')
+pytest.importorskip('nostr_sdk')
+import aioice.ice  # noqa: E402
+from aioice import stun  # noqa: E402
+from aiortc import RTCIceServer  # noqa: E402
+from aiortc.rtcicetransport import connection_kwargs  # noqa: E402
+
+from satorineuron import direct  # noqa: E402
+from satorineuron.direct import Direct, Key  # noqa: E402
+from satorineuron.direct_rtc import RtcPeerConnection, _servers, seam, tcpFirst  # noqa: E402
+from tests.fake_direct import until  # noqa: E402
+
+CENTRAL = [{'urls': ['stun:stun.test:19302']},
+           {'urls': ['turn:turn.test:3478?transport=udp', 'turn:turn.test:3478?transport=tcp'], 'username': 'u', 'credential': 'c'}]
+
+
+# --- the servers --------------------------------------------------------------------------------------------------------
+
+class TestServers:
+    def test_a_server_in_the_shape_central_gives_is_aiortcs_with_the_tcp_url_first(self):
+        servers = _servers({'iceServers': CENTRAL})
+        assert [s.urls for s in servers] == [['stun:stun.test:19302'], ['turn:turn.test:3478?transport=tcp', 'turn:turn.test:3478?transport=udp']]
+        assert (servers[1].username, servers[1].credential) == ('u', 'c') and servers[0].username is None
+        assert _servers({'iceServers': [{'urls': 'stun:one.test'}]})[0].urls == ['stun:one.test']  # a url alone is a list of one
+
+    def test_no_servers_is_none_never_aiortcs_default_of_googles(self):
+        assert connection_kwargs(_servers({'iceServers': []})) == {} and connection_kwargs(_servers({})) == {}
+
+    def test_aioice_takes_the_first_turn_url_so_the_order_of_the_urls_decides_udp_or_tcp(self):
+        stun = RTCIceServer(urls=CENTRAL[0]['urls'])
+        for urls, transport in ((CENTRAL[1]['urls'], 'udp'), (CENTRAL[1]['urls'][::-1], 'tcp')):
+            kw = connection_kwargs([stun, RTCIceServer(urls=urls, username='u', credential='c')])
+            assert (kw['stun_server'], kw['turn_server'], kw['turn_transport']) == (('stun.test', 19302), ('turn.test', 3478), transport)
+            assert (kw['turn_username'], kw['turn_password']) == ('u', 'c')
+
+    def test_aiortc_is_given_the_tcp_url_first_so_the_turn_leg_rides_tcp(self):
+        kw = connection_kwargs(_servers({'iceServers': CENTRAL}))  # Central lists udp first
+        assert (kw['stun_server'], kw['turn_server'], kw['turn_transport']) == (('stun.test', 19302), ('turn.test', 3478), 'tcp')
+        assert (kw['turn_username'], kw['turn_password']) == ('u', 'c')
+
+    async def test_the_connection_hands_aiortc_those_servers_whichever_side_of_a_link_it_is(self):
+        make = seam()['RTCPeerConnection']
+        dialer, answerer = make({'iceServers': CENTRAL}), make({'iceServers': CENTRAL})  # the core builds both with Central's list
+        for pc in (dialer, answerer):
+            assert connection_kwargs(pc.iceServers)['turn_transport'] == 'tcp'
+            pc.close()
+
+    def test_tcp_first_moves_each_turn_servers_tcp_url_to_the_front_and_keeps_the_rest_as_it_was(self):
+        out = tcpFirst(CENTRAL)
+        assert out[0] == CENTRAL[0]
+        assert out[1] == {**CENTRAL[1], 'urls': ['turn:turn.test:3478?transport=tcp', 'turn:turn.test:3478?transport=udp']}
+        assert CENTRAL[1]['urls'][0].endswith('udp')  # the list the core caches is not changed
+        many = [{'urls': ['turn:a.test?transport=udp', 'turns:b.test:443?transport=tcp', 'turn:a.test?transport=tcp']}]
+        assert tcpFirst(many)[0]['urls'] == ['turns:b.test:443?transport=tcp', 'turn:a.test?transport=tcp', 'turn:a.test?transport=udp']
+        assert tcpFirst([{'urls': 'turn:a.test?transport=tcp'}])[0]['urls'] == ['turn:a.test?transport=tcp']  # a url alone
+        assert tcpFirst([CENTRAL[0]]) == [CENTRAL[0]]  # no TURN: as it was
+        assert tcpFirst(tcpFirst(CENTRAL)) == tcpFirst(CENTRAL)  # tcp already first
+
+    def test_seam_gives_the_core_the_connection_alone(self):
+        assert set(seam()) == {'RTCPeerConnection'}
+
+
+# --- close --------------------------------------------------------------------------------------------------------------
+
+class TestClose:
+    async def test_close_is_synchronous_and_the_connection_closes(self):
+        pc = RtcPeerConnection({'iceServers': []})
+        pc.createDataChannel('x')
+        assert pc.close() is None  # aiortc's close() is a coroutine: this one is not
+        await until(lambda: pc.connectionState == 'closed')
+        pc.close()  # twice: no error, nothing more
+
+    async def test_close_from_another_thread_closes_it_on_its_loop(self):
+        pc = RtcPeerConnection({'iceServers': []})
+        pc.createDataChannel('x')
+        t = threading.Thread(target=pc.close)
+        t.start()
+        t.join()
+        await until(lambda: pc.connectionState == 'closed')
+
+    async def test_close_with_the_loop_gone_is_no_error_from_a_loop_or_a_thread(self):
+        def gone():
+            pc = RtcPeerConnection({'iceServers': []})
+            pc._loop = asyncio.new_event_loop()
+            pc._loop.close()
+            return pc
+        gone().close()  # from another loop (this test's): no error
+        errors = []
+
+        def inThread():
+            try:
+                gone_.close()
+            except BaseException as err:  # a thread's error is otherwise only a warning
+                errors.append(err)
+        gone_ = gone()
+        t = threading.Thread(target=inThread)
+        t.start()
+        t.join()
+        assert errors == []
+
+
+# --- two aiortc peers in one process, over the loopback, through the core -----------------------------------------------
+
+class _Stun(asyncio.DatagramProtocol):
+    """Answers a binding request with the address it came from: the one thing a STUN server does."""
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, data, addr):
+        request = stun.parse_message(data)
+        response = stun.Message(stun.Method.BINDING, stun.Class.RESPONSE, request.transaction_id)
+        response.attributes['XOR-MAPPED-ADDRESS'] = addr
+        self.transport.sendto(bytes(response), addr)
+
+
+@pytest.fixture
+async def stunPort(monkeypatch):
+    """A STUN server on the loopback (its port), and ICE gathering that uses the loopback address alone."""
+    monkeypatch.setattr(aioice.ice, 'get_host_addresses', lambda *a, **k: ['127.0.0.1'])
+    transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(_Stun, local_addr=('127.0.0.1', 0))
+    yield transport.get_extra_info('sockname')[1]
+    transport.close()
+
+
+class Peers:
+    """Two parties over fake relays (what one publishes, the other's onSignal gets), real aiortc and real NIP-04 and signatures."""
+
+    def __init__(self, port, **seamArgs):
+        self.pcs = []
+        self.parties = {}
+        self.sent = []
+        make = seam(**seamArgs)['RTCPeerConnection']
+
+        def made(config):
+            pc = make(config)
+            self.pcs.append(pc)
+            return pc
+        self.rtc = made
+        self.port = port
+        self.tasks = []
+
+    async def ice(self):
+        return {'ice_servers': [{'urls': [f'stun:127.0.0.1:{self.port}']}], 'ttl': 3600}
+
+    def party(self, **limits):
+        from nostr_sdk import Keys
+        k = Keys.generate()
+
+        async def send(ev):
+            self.sent.append(ev)
+            target = self.parties.get(next((t[1] for t in ev['tags'] if t[0] == 'p'), None))
+            if target:
+                self.tasks.append(asyncio.ensure_future(target.onSignal(ev)))
+            return 1
+        kw = dict(gatherMs=5000, answerMs=8000, openMs=8000)
+        kw.update(limits)
+        d = Direct(key=Key(k.secret_key().to_hex(), k.public_key().to_hex()), central=lambda: self, publish=send,
+                   RTCPeerConnection=self.rtc, **kw)
+        self.parties[d.key.pubkey] = d
+        return d
+
+    async def close(self):
+        for t in self.tasks:
+            t.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+        for d in self.parties.values():
+            d.stop()
+        for pc in self.pcs:
+            pc.close()
+        await until(lambda: all(pc.connectionState == 'closed' for pc in self.pcs), 10)
+
+
+@pytest.fixture
+async def peers(stunPort):
+    p = Peers(stunPort)
+    yield p
+    await p.close()
+
+
+def signed(party, kind, d, content, at):
+    tags = [['d', d], ['satori', 'datastream']] if kind == direct.KIND_DATASTREAM_ANNOUNCE else [['d', d], ['stream', d], ['satori', 'observation']]
+    return direct.signEvent({'created_at': at, 'kind': kind, 'tags': tags, 'content': json.dumps(content)}, party.key.secret)
+
+
+class TestLoopback:
+    async def test_a_link_comes_up_through_the_core_and_the_publisher_serves_over_it(self, peers):
+        follower, publisher = peers.party(), peers.party()
+        t = int(time.time())
+        announcement = signed(publisher, direct.KIND_DATASTREAM_ANNOUNCE, 's1', {'stream_name': 's1'}, t - 10)
+        first = signed(publisher, direct.KIND_DATASTREAM_DATA, 's1', {'seq_num': 1, 'value': '1'}, t - 5)
+        publisher.record(announcement)
+        publisher.record(first)
+
+        channel = await follower.dial(publisher.key.pubkey)
+        assert channel.label == direct.CHANNEL == 'nostr' and channel.readyState == 'open'
+        got = []
+        channel.on('message', lambda data: got.append(json.loads(data)))
+        channel.send(json.dumps(['REQ', 'sub', {'kinds': [34600, 34601], 'authors': [publisher.key.pubkey]}]))
+        await until(lambda: [m[0] for m in got] == ['EVENT', 'EVENT', 'EOSE'])
+        assert [m[2]['id'] for m in got[:2]] == [announcement['id'], first['id']]  # oldest first, then the end of the stored ones
+        assert all(m[1] == 'sub' for m in got)
+
+        later = signed(publisher, direct.KIND_DATASTREAM_DATA, 's1', {'seq_num': 2, 'value': '2'}, t)
+        publisher.record(later)  # published after: pushed over the link
+        await until(lambda: len(got) == 4)
+        assert got[3][0] == 'EVENT' and got[3][2]['id'] == later['id']
+        assert [(x['peer'], x['state']) for x in publisher.incoming()] == [(follower.key.pubkey, 'open')]
+
+    async def test_an_event_sent_to_the_publisher_is_refused_over_a_real_link_too(self, peers):
+        follower, publisher = peers.party(), peers.party()
+        channel = await follower.dial(publisher.key.pubkey)
+        got = []
+        channel.on('message', lambda data: got.append(json.loads(data)))
+        foreign = signed(follower, direct.KIND_DATASTREAM_DATA, 's1', {'seq_num': 1}, int(time.time()))
+        channel.send(json.dumps(['EVENT', foreign]))
+        await until(lambda: len(got) == 1)
+        assert got[0][:3] == ['OK', foreign['id'], False] and got[0][3].startswith('blocked')
+
+    async def test_the_follower_closing_the_link_ends_it_for_the_publisher_and_both_connections_close(self, peers):
+        follower, publisher = peers.party(), peers.party()
+        channel = await follower.dial(publisher.key.pubkey)
+        await until(lambda: [x['state'] for x in publisher.incoming()] == ['open'])
+        channel.close()
+        await until(lambda: publisher.incoming() == [])
+        await until(lambda: [pc.connectionState for pc in peers.pcs] == ['closed', 'closed'])
+
+    async def test_the_selected_pair_is_read_from_aioice(self, peers):
+        follower, publisher = peers.party(), peers.party()
+        await follower.dial(publisher.key.pubkey)
+        for pc in peers.pcs:
+            local, remote = pc.selectedPair()
+            assert local.type in ('host', 'srflx') and remote.type in ('host', 'srflx')
+            assert (local.host, remote.host) == ('127.0.0.1', '127.0.0.1') and local.transport == 'udp'
+
+    async def test_there_is_no_pair_before_a_link_is_up(self, stunPort):
+        pc = RtcPeerConnection({'iceServers': []})
+        assert pc.selectedPair() is None  # no data channel yet, so no transport
+        pc.createDataChannel('x')
+        assert pc.selectedPair() is None  # not connected
+        pc.close()
+
+    async def test_a_dial_to_a_publisher_that_does_not_answer_fails_and_its_connection_closes(self, peers):
+        follower = peers.party(answerMs=300)
+        nobody = 'a' * 64
+        with pytest.raises(RuntimeError, match='(?i)answer'):
+            await follower.dial(nobody)
+        await until(lambda: [pc.connectionState for pc in peers.pcs] == ['closed'])
+
+
+class TestRelayOnly:
+    @staticmethod
+    async def offer(pc):
+        pc.createDataChannel('x')
+        await pc.setLocalDescription(await pc.createOffer())
+        sdp = pc.localDescription.sdp
+        pc.close()
+        return sdp
+
+    async def test_a_connection_is_given_host_candidates_unless_relay_only(self, stunPort):
+        config = {'iceServers': [{'urls': [f'stun:127.0.0.1:{stunPort}']}]}
+        assert 'typ host' in await self.offer(RtcPeerConnection(config))
+        sdp = await self.offer(RtcPeerConnection(config, relayOnly=True))
+        assert 'typ host' not in sdp  # (aioice 0.10 still gathers a server-reflexive one under this policy, 0.15 none)
+
+    async def test_the_relay_only_seam_makes_relay_only_connections(self, stunPort):
+        pc = seam(relayOnly=True)['RTCPeerConnection']({'iceServers': [{'urls': [f'stun:127.0.0.1:{stunPort}']}]})
+        assert 'typ host' not in await self.offer(pc)
+
+    async def test_an_answerer_is_relay_only_too(self, stunPort):
+        config = {'iceServers': [{'urls': [f'stun:127.0.0.1:{stunPort}']}]}
+        offer = await self.offer(RtcPeerConnection(config))
+        pc = RtcPeerConnection(config, relayOnly=True)
+        await pc.setRemoteDescription(SimpleNamespace(type='offer', sdp=offer))
+        await pc.setLocalDescription(await pc.createAnswer())
+        sdp = pc.localDescription.sdp
+        pc.close()
+        assert 'typ host' not in sdp

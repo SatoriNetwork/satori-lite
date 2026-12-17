@@ -19,7 +19,7 @@ tagged ["p", recipient]; the session id pairs them. Vanilla ICE: the whole sdp g
 most), no trickle. The relay half answers REQ and CLOSE as a relay would from what we published of our own streams, and
 refuses an EVENT: a link carries the publisher's own streams.
 
-What is handed in (the shape of aiortc's, which piece 2's glue gives; the tests' fake is tests/fake_direct.py):
+What is handed in (the shape of aiortc's, which direct_rtc.py gives; the tests' fake is tests/fake_direct.py):
     RTCPeerConnection(config)   config {'iceServers': [...]}; createDataChannel(label), async createOffer / createAnswer /
                                 setLocalDescription(d) / setRemoteDescription(d) with d.type and d.sdp, iceGatheringState,
                                 connectionState, localDescription, events through .on(name, fn) ('icegatheringstatechange',

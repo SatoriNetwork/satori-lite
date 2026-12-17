@@ -21,7 +21,7 @@ import pytest
 from satorineuron import direct
 from satorineuron.direct import (
     CHANNEL, KIND_DATASTREAM_ANNOUNCE, KIND_DATASTREAM_DATA, KIND_SIGNAL, Direct, Key, SeenSet, matches, select)
-from tests.fake_direct import FAKE_CRYPTO, fakePubkey, fakeRTC
+from tests.fake_direct import FAKE_CRYPTO, fakePubkey, fakeRTC, until
 
 ICE = {'ice_servers': [{'urls': ['stun:stun.test']}], 'ttl': 3600}
 FIXTURE = json.loads((Path(__file__).parent / 'fixtures' / 'direct_filter.json').read_text())
@@ -30,19 +30,6 @@ T0 = 1_800_000_000
 
 async def tick(seconds=0.01):
     await asyncio.sleep(seconds)
-
-
-async def until(check, seconds=3.0):
-    """Wait for `check()` to hold (a test's vi.waitFor)."""
-    end = time.monotonic() + seconds
-    while True:
-        try:
-            assert check()
-            return
-        except AssertionError:
-            if time.monotonic() > end:
-                raise
-            await asyncio.sleep(0.005)
 
 
 class Clock:
