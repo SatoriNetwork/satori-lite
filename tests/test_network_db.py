@@ -691,3 +691,215 @@ class TestAliasPubkeyColumns:
         db.subscribe({**sample_stream, 'metadata': {'wallet_pubkey': '02dd'}}, 'wss://r')
         assert conn.execute(
             'SELECT provider_alias_pubkey FROM subscriptions').fetchone()[0] == '02dd'
+
+
+# ── Privacy ────────────────────────────────────────────────────────
+
+
+class TestPrivacy:
+    """subscriptions.privacy and publications.privacy: 'public' or 'private'.
+    A private stream is predicted locally and never published, announced or
+    sent to Central. Anything not 'public' reads as private."""
+
+    def _privacy(self, db, table, stream_name):
+        return db._get_conn().execute(
+            f'SELECT privacy FROM {table} WHERE stream_name = ?',
+            (stream_name,)).fetchone()[0]
+
+    def test_the_levels(self):
+        assert (_mod.PUBLIC, _mod.PRIVATE) == ('public', 'private')
+
+    def test_a_new_row_is_public(self, db, sample_stream):
+        db.subscribe(sample_stream, 'wss://r')
+        db.add_publication('own')
+        assert self._privacy(db, 'subscriptions', 'btc-price') == 'public'
+        assert self._privacy(db, 'publications', 'own') == 'public'
+
+    def test_an_older_database_migrates_to_public(self, tmp_path):
+        """A database from before the column keeps its rows, all public."""
+        import sqlite3 as sql
+        path = str(tmp_path / 'old.db')
+        conn = sql.connect(path)
+        conn.execute("""
+            CREATE TABLE subscriptions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                stream_name TEXT NOT NULL, relay_url TEXT NOT NULL,
+                provider_pubkey TEXT NOT NULL, provider_alias_pubkey TEXT,
+                name TEXT, description TEXT, cadence_seconds INTEGER,
+                price_per_obs INTEGER DEFAULT 0, encrypted INTEGER DEFAULT 0,
+                tags TEXT, active INTEGER DEFAULT 1,
+                subscribed_at INTEGER NOT NULL, unsubscribed_at INTEGER,
+                stale_since INTEGER, UNIQUE(stream_name, provider_pubkey)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE publications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                stream_name TEXT NOT NULL UNIQUE,
+                source_stream_name TEXT, source_provider_pubkey TEXT,
+                name TEXT, description TEXT, cadence_seconds INTEGER,
+                price_per_obs INTEGER NOT NULL DEFAULT 0,
+                encrypted INTEGER NOT NULL DEFAULT 0, tags TEXT,
+                active INTEGER DEFAULT 1, created_at INTEGER NOT NULL,
+                last_published_at INTEGER,
+                last_seq_num INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+        conn.execute(
+            "INSERT INTO subscriptions (stream_name, relay_url, provider_pubkey,"
+            " subscribed_at) VALUES ('s', 'wss://r', 'p', 1)")
+        conn.execute(
+            "INSERT INTO publications (stream_name, created_at) VALUES ('own', 1)")
+        conn.commit()
+        conn.close()
+        db2 = NetworkDB(path)
+        assert self._privacy(db2, 'subscriptions', 's') == 'public'
+        assert self._privacy(db2, 'publications', 'own') == 'public'
+        assert not db2.is_private_subscription('s', 'p')
+        assert not db2.is_private_publication('own')
+
+    def test_opening_a_migrated_database_again_keeps_the_privacy(self, tmp_path):
+        path = str(tmp_path / 'again.db')
+        first = NetworkDB(path)
+        first.add_publication('own', privacy='private')
+        assert NetworkDB(path).is_private_publication('own')
+
+    def test_is_private_fails_closed(self):
+        assert _mod.is_private({'privacy': 'private'})
+        assert _mod.is_private({'privacy': 'secret'})
+        assert _mod.is_private({'privacy': ''})
+        assert _mod.is_private({'privacy': None})
+        assert not _mod.is_private({'privacy': 'public'})
+
+    def test_subscribe_stores_the_privacy_it_is_given(self, db, sample_stream):
+        db.subscribe({**sample_stream, 'privacy': 'private'}, 'wss://r')
+        assert self._privacy(db, 'subscriptions', 'btc-price') == 'private'
+        assert db.is_private_subscription('btc-price', 'abc123')
+
+    def test_a_resubscribe_without_privacy_keeps_it(self, db, sample_stream):
+        db.subscribe({**sample_stream, 'privacy': 'private'}, 'wss://r')
+        db.subscribe(sample_stream, 'wss://r')
+        assert db.is_private_subscription('btc-price', 'abc123')
+
+    def test_a_resubscribe_with_privacy_changes_it(self, db, sample_stream):
+        db.subscribe({**sample_stream, 'privacy': 'private'}, 'wss://r')
+        db.subscribe({**sample_stream, 'privacy': 'public'}, 'wss://r')
+        assert not db.is_private_subscription('btc-price', 'abc123')
+
+    def test_a_publication_inherits_the_privacy_of_the_stream_it_predicts(
+            self, db, sample_stream):
+        db.subscribe({**sample_stream, 'privacy': 'private'}, 'wss://r')
+        db.add_publication(
+            'btc-price_pred', source_stream_name='btc-price',
+            source_provider_pubkey='abc123')
+        assert self._privacy(db, 'publications', 'btc-price_pred') == 'private'
+
+    def test_a_publication_of_a_public_stream_is_public(self, db, sample_stream):
+        db.subscribe(sample_stream, 'wss://r')
+        db.add_publication(
+            'btc-price_pred', source_stream_name='btc-price',
+            source_provider_pubkey='abc123')
+        assert self._privacy(db, 'publications', 'btc-price_pred') == 'public'
+
+    def test_inheritance_matches_the_provider(self, db, sample_stream):
+        db.subscribe({**sample_stream, 'privacy': 'private'}, 'wss://r')
+        db.add_publication(
+            'btc-price_pred', source_stream_name='btc-price',
+            source_provider_pubkey='another-provider')
+        assert self._privacy(db, 'publications', 'btc-price_pred') == 'public'
+
+    def test_a_publication_given_its_privacy_uses_it(self, db, sample_stream):
+        db.subscribe(sample_stream, 'wss://r')
+        db.add_publication(
+            'btc-price_pred', source_stream_name='btc-price',
+            source_provider_pubkey='abc123', privacy='private')
+        assert db.is_private_publication('btc-price_pred')
+
+    def test_a_resave_inherits_again(self, db, sample_stream):
+        db.subscribe(sample_stream, 'wss://r')
+        db.add_publication(
+            'btc-price_pred', source_stream_name='btc-price',
+            source_provider_pubkey='abc123')
+        db.subscribe({**sample_stream, 'privacy': 'private'}, 'wss://r')
+        db.add_publication(
+            'btc-price_pred', source_stream_name='btc-price',
+            source_provider_pubkey='abc123')
+        assert db.is_private_publication('btc-price_pred')
+
+    def test_a_resave_of_an_own_private_stream_keeps_it_private(self, db):
+        """No subscription to inherit from: the row's own privacy stands."""
+        db.add_publication('own', privacy='private')
+        db.add_publication('own', name='renamed')
+        assert db.is_private_publication('own')
+        assert db.get_active_publications()[0]['name'] == 'renamed'
+
+    def test_a_resave_given_a_privacy_changes_it(self, db):
+        db.add_publication('own', privacy='private')
+        db.add_publication('own', privacy='public')
+        assert not db.is_private_publication('own')
+
+    def test_subscribe_cascades_its_privacy_to_its_predictions(
+            self, db, sample_stream):
+        db.subscribe(sample_stream, 'wss://r')
+        db.add_publication(
+            'btc-price_pred', source_stream_name='btc-price',
+            source_provider_pubkey='abc123')
+        db.subscribe({**sample_stream, 'privacy': 'private'}, 'wss://r')
+        assert db.is_private_publication('btc-price_pred')
+        db.subscribe({**sample_stream, 'privacy': 'public'}, 'wss://r')
+        assert not db.is_private_publication('btc-price_pred')
+
+    def test_a_subscribe_without_privacy_leaves_its_predictions_alone(
+            self, db, sample_stream):
+        db.add_publication(
+            'btc-price_pred', source_stream_name='btc-price',
+            source_provider_pubkey='abc123', privacy='private')
+        db.subscribe(sample_stream, 'wss://r')
+        assert db.is_private_publication('btc-price_pred')
+
+    def test_the_cascade_reaches_only_that_streams_predictions(
+            self, db, sample_stream):
+        db.add_publication(
+            'other_pred', source_stream_name='other',
+            source_provider_pubkey='abc123')
+        db.add_publication(
+            'same-name_pred', source_stream_name='btc-price',
+            source_provider_pubkey='another-provider')
+        db.subscribe({**sample_stream, 'privacy': 'private'}, 'wss://r')
+        assert not db.is_private_publication('other_pred')
+        assert not db.is_private_publication('same-name_pred')
+
+    def test_the_cascade_reaches_a_soft_deleted_prediction(
+            self, db, sample_stream):
+        db.add_publication(
+            'btc-price_pred', source_stream_name='btc-price',
+            source_provider_pubkey='abc123')
+        db.remove_publication('btc-price_pred')
+        db.subscribe({**sample_stream, 'privacy': 'private'}, 'wss://r')
+        assert db.is_private_publication('btc-price_pred')
+
+    def test_a_soft_deleted_private_publication_still_reads_private(self, db):
+        db.add_publication('own', privacy='private')
+        db.remove_publication('own')
+        assert db.get_active_publications() == []
+        assert db.is_private_publication('own')
+
+    def test_a_soft_deleted_private_subscription_still_reads_private(
+            self, db, sample_stream):
+        db.subscribe({**sample_stream, 'privacy': 'private'}, 'wss://r')
+        db.unsubscribe('btc-price', 'abc123')
+        assert db.is_private_subscription('btc-price', 'abc123')
+
+    def test_an_unknown_level_reads_as_private(self, db, sample_stream):
+        db.add_publication('own', privacy='secret')
+        db.subscribe({**sample_stream, 'privacy': 'secret'}, 'wss://r')
+        assert db.is_private_publication('own')
+        assert db.is_private_subscription('btc-price', 'abc123')
+
+    def test_a_stream_that_is_not_there_is_not_private(self, db):
+        assert not db.is_private_publication('nothing')
+        assert not db.is_private_subscription('nothing', 'nobody')
+
+    def test_a_subscription_is_matched_on_its_provider(self, db, sample_stream):
+        db.subscribe({**sample_stream, 'privacy': 'private'}, 'wss://r')
+        assert not db.is_private_subscription('btc-price', 'another-provider')

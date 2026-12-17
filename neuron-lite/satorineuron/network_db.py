@@ -12,6 +12,12 @@ SQLITE_BUSY_TIMEOUT_MS = 30000
 SQLITE_READ_RETRIES = 3
 SQLITE_READ_RETRY_DELAY_SECONDS = 0.2
 
+# A stream's privacy, on its subscription and publication rows. A private
+# stream is predicted locally and its values and predictions are never
+# published to a relay, announced, or sent to Central.
+PUBLIC = 'public'
+PRIVATE = 'private'
+
 # Per-neuron cap to prevent a single node from overloading itself or the network.
 # Active user publications + active subscriptions cannot exceed this combined cap.
 # User-created publications exclude auto-generated `_pred` prediction streams.
@@ -35,6 +41,13 @@ def setMaxTotalStreams(value) -> None:
             _max_total_streams_override = v
     except (TypeError, ValueError):
         pass
+
+
+def is_private(row: dict) -> bool:
+    """Whether a subscription or publication row is private. Fails closed:
+    anything but 'public' is private, so a level added later is held back by
+    this code too."""
+    return row.get('privacy', PUBLIC) != PUBLIC
 
 
 def _ensureAliasPubkeyColumn(conn, table: str, role: str) -> None:
@@ -318,6 +331,15 @@ class NetworkDB:
             conn.execute(
                 "ALTER TABLE publications "
                 "ADD COLUMN approval_required INTEGER NOT NULL DEFAULT 0")
+        # Migration: add privacy to subscriptions and publications (existing
+        # rows are public)
+        for table in ('subscriptions', 'publications'):
+            try:
+                conn.execute(f"SELECT privacy FROM {table} LIMIT 1")
+            except sqlite3.OperationalError:
+                conn.execute(
+                    f"ALTER TABLE {table} "
+                    f"ADD COLUMN privacy TEXT NOT NULL DEFAULT '{PUBLIC}'")
         # Small JSON blobs by key (the paid-stream market's state: 'market').
         conn.execute("""
             CREATE TABLE IF NOT EXISTS meta (
@@ -351,16 +373,21 @@ class NetworkDB:
         assigned: one of the streams central rewards, taken from its list
         (`streams` in /peer/relay-config). Such a subscription comes and goes
         with central's list and does not count against the neuron's stream
-        cap. Subscribing by hand makes it the user's own."""
+        cap. Subscribing by hand makes it the user's own.
+
+        stream['privacy']: the stream's privacy. None (absent) keeps a
+        resubscribed row's value, and a new row is public. A value given is
+        also the privacy of the publications that predict the stream."""
         conn = self._get_conn()
         tags = ','.join(stream.get('tags', []))
         alias_pubkey = announcedAliasPubkey(stream.get('metadata'))
+        privacy = stream.get('privacy')
         conn.execute("""
             INSERT INTO subscriptions
                 (stream_name, relay_url, provider_pubkey, provider_alias_pubkey,
                  name, description, cadence_seconds, price_per_obs, encrypted,
-                 tags, active, subscribed_at, stale_since, assigned)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, NULL, ?)
+                 tags, active, subscribed_at, stale_since, assigned, privacy)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, NULL, ?, COALESCE(?, ?))
             ON CONFLICT(stream_name, provider_pubkey) DO UPDATE SET
                 active = 1,
                 assigned = excluded.assigned,
@@ -375,7 +402,8 @@ class NetworkDB:
                 tags = excluded.tags,
                 subscribed_at = excluded.subscribed_at,
                 unsubscribed_at = NULL,
-                stale_since = NULL
+                stale_since = NULL,
+                privacy = COALESCE(?, privacy)
         """, (
             stream['stream_name'],
             relay_url,
@@ -389,7 +417,12 @@ class NetworkDB:
             tags,
             int(time.time()),
             1 if assigned else 0,
+            privacy, PUBLIC,
+            privacy,
         ))
+        if privacy is not None:
+            self.cascade_privacy(
+                stream['stream_name'], stream['nostr_pubkey'], privacy)
         conn.commit()
         self.upsert_relay(relay_url)
         return conn.execute(
@@ -663,15 +696,27 @@ class NetworkDB:
                         encrypted: bool = False,
                         tags: list[str] = None,
                         source_stream_name: str = None,
-                        source_provider_pubkey: str = None) -> int:
-        """Register a stream we intend to publish. Returns row id."""
+                        source_provider_pubkey: str = None,
+                        privacy: str = None) -> int:
+        """Register a stream we intend to publish. Returns row id.
+
+        privacy: with none given, a stream that predicts a subscription takes
+        that subscription's privacy, and otherwise a new row is public and a
+        saved one keeps its own."""
         conn = self._get_conn()
+        if privacy is None and source_stream_name and source_provider_pubkey:
+            sub = conn.execute(
+                "SELECT privacy FROM subscriptions "
+                "WHERE stream_name = ? AND provider_pubkey = ?",
+                (source_stream_name, source_provider_pubkey)).fetchone()
+            if sub:
+                privacy = sub[0]
         conn.execute("""
             INSERT INTO publications
                 (stream_name, source_stream_name, source_provider_pubkey,
                  name, description, cadence_seconds, price_per_obs,
-                 encrypted, tags, active, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                 encrypted, tags, active, created_at, privacy)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, COALESCE(?, ?))
             ON CONFLICT(stream_name) DO UPDATE SET
                 active = 1,
                 source_stream_name = excluded.source_stream_name,
@@ -681,7 +726,8 @@ class NetworkDB:
                 cadence_seconds = excluded.cadence_seconds,
                 price_per_obs = excluded.price_per_obs,
                 encrypted = excluded.encrypted,
-                tags = excluded.tags
+                tags = excluded.tags,
+                privacy = COALESCE(?, privacy)
         """, (
             stream_name, source_stream_name, source_provider_pubkey,
             name, description,
@@ -689,6 +735,8 @@ class NetworkDB:
             1 if encrypted else 0,
             ','.join(tags or []),
             int(time.time()),
+            privacy, PUBLIC,
+            privacy,
         ))
         conn.commit()
         return conn.execute(
@@ -712,6 +760,35 @@ class NetworkDB:
                 "UPDATE publications SET active = 0 WHERE stream_name = ?",
                 (stream_name,))
         conn.commit()
+
+    def cascade_privacy(self, source_stream_name: str,
+                        source_provider_pubkey: str, privacy: str):
+        """Give every publication that predicts this stream, soft-deleted
+        ones too, the stream's privacy."""
+        conn = self._get_conn()
+        conn.execute(
+            "UPDATE publications SET privacy = ? "
+            "WHERE source_stream_name = ? AND source_provider_pubkey = ?",
+            (privacy, source_stream_name, source_provider_pubkey))
+        conn.commit()
+
+    def is_private_publication(self, stream_name: str) -> bool:
+        """Whether the publication is private. Soft-deleted rows count: a
+        delete deactivates the row before it reaches anything that asks."""
+        row = self._get_conn().execute(
+            "SELECT privacy FROM publications WHERE stream_name = ?",
+            (stream_name,)).fetchone()
+        return row is not None and is_private(dict(row))
+
+    def is_private_subscription(self, stream_name: str,
+                                provider_pubkey: str) -> bool:
+        """Whether this provider's stream is subscribed to privately, an
+        unsubscribed row included."""
+        row = self._get_conn().execute(
+            "SELECT privacy FROM subscriptions "
+            "WHERE stream_name = ? AND provider_pubkey = ?",
+            (stream_name, provider_pubkey)).fetchone()
+        return row is not None and is_private(dict(row))
 
     def prediction_source(self, pred_stream_name: str):
         """The provider whose stream an active prediction publication
