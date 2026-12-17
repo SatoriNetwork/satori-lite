@@ -942,7 +942,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         takers = set().union(*await asyncio.gather(*(
             tagged(client) for client in list(self._networkClients.values()))))
         for provider in sorted(takers & waiting, key=lambda p: (-counts[p], p))[:room]:
-            await self._networkLinkOpen(provider, ConfigClass, [p for p in pairs if p[0] == provider])
+            await self._networkLinkOpen(provider, ConfigClass)
 
     def networkDirectSnapshot(self) -> dict:
         """What the settings page tells of direct links, as they are now: {on, off, links}. `off` is why there is no Direct
@@ -960,9 +960,9 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             'links': [{'peer': peer, 'label': link_label(peer), 'direction': direction, 'state': state}
                       for peer, direction, state in sorted(rows, key=lambda r: (r[1] != 'out', r[0]))]}
 
-    async def _networkLinkOpen(self, provider: str, ConfigClass, followed: list):
+    async def _networkLinkOpen(self, provider: str, ConfigClass):
         """A link to a publisher: its loopback socket, a client on it following
-        these streams, and the listener that takes what it delivers."""
+        this publisher's streams, and the listener that takes what it delivers."""
         from satorilib.satori_nostr import SatoriNostr
         from satorineuron.direct import link_label
         from satorineuron.direct_bridge import Bridge
@@ -986,7 +986,10 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             await link.client.start()
             if self._networkLinks.get(provider) is not link:
                 return await self._networkLinkEnd(provider, link)
-            await link.client.set_followed_streams(followed)
+            # Read now, not at the pass's start: a refresh made while the client was
+            # starting found it not running and was refused (_networkRefreshFollowed).
+            await link.client.set_followed_streams(
+                [p for p in await self._networkFollowed() if p[0] == provider])
             if self._networkLinks.get(provider) is not link:
                 return await self._networkLinkEnd(provider, link)
             link.task = asyncio.ensure_future(
