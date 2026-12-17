@@ -18,6 +18,9 @@ PyYAML>=6.0
 # System utilities
 psutil>=5.9.0
 joblib==1.2.0
+# Time zones: zoneinfo reads a zone database, which a slim image does not have (derived streams cut days in the
+# person's zone)
+tzdata>=2024.1
 
 # AI Engine - Machine Learning
 xgboost==1.7.2

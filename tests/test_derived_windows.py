@@ -173,7 +173,7 @@ def test_check_tz_accepts_an_iana_name():
     assert check_tz("UTC") == "UTC"
 
 
-@pytest.mark.parametrize("bad", ["", "Nowhere/Land", "europe london", "../etc/passwd", "/etc/localtime", None, 5, b"UTC"])
+@pytest.mark.parametrize("bad", ["", "Nowhere/Land", "europe london", "../etc/passwd", "/etc/localtime", "Europe", "zone.tab", None, 5, b"UTC"])
 def test_check_tz_refuses_what_is_not_a_zone(bad):
     with pytest.raises(ValueError):
         check_tz(bad)

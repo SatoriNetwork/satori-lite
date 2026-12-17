@@ -1,9 +1,34 @@
-"""Window boundaries in a person's zone (skeleton)."""
+"""Where a person's day starts and ends: window boundaries in the zone `tz`.
+
+A window is half open [start, end) in UTC epoch seconds, and its end is the next local midnight after the previous
+boundary, so a changed zone, a 23 or 25 hour DST day and a midnight that is skipped or repeated all leave the windows
+end to end, with no gap and no overlap.
+"""
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+
+def _zone(name):
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"tz {name!r} is not an IANA zone name")
+    try:
+        return ZoneInfo(name)
+    except (KeyError, ValueError, OSError):  # not found, a path or a bad name, a folder or a file that is no zone
+        raise ValueError(f"tz {name!r} is not an IANA zone name") from None
 
 
 def check_tz(name):
-    raise NotImplementedError
+    """`name` if it is an IANA zone, else ValueError."""
+    _zone(name)
+    return name
 
 
 def next_boundary(t, tz):
-    raise NotImplementedError
+    """The next local midnight in zone `tz` after the UTC epoch second `t`.
+
+    A midnight that happens twice is read as its first (fold 0). One the clocks skip (00:00 jumps to 01:00) is read
+    with the offset from before the jump, which is the jump itself: the first instant of that local date. That holds
+    for every zone in the tz database from 1970 to 2040, where a gap that skips midnight starts at it."""
+    zone = _zone(tz)
+    day = datetime.fromtimestamp(t, zone).date() + timedelta(days=1)
+    return int(datetime.combine(day, time.min, tzinfo=zone).timestamp())

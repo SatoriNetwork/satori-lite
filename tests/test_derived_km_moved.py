@@ -84,9 +84,18 @@ def test_haversine_a_quarter_of_the_equator():
 
 
 def test_haversine_antipodes_are_half_the_circumference_and_do_not_blow_up():
-    # rounding can push the haversine term a hair over 1; asin of that raises, so it must be clamped
+    # the haversine term can come out a hair over 1 (see the clamp test below); the answer must stay half the circle
     assert haversine_km(0.0, 0.0, 0.0, 180.0) == pytest.approx(math.pi * R_KM, abs=1e-6)
     assert haversine_km(37.0, 10.0, -37.0, -170.0) == pytest.approx(math.pi * R_KM, abs=1e-6)
+
+
+def test_haversine_clamps_a_term_whose_root_would_pass_one(monkeypatch):
+    """On this libm, sin^2 + cos*cos*sin^2 for these antipodes is 1.0000000000000002, whose root rounds to 1.0, which
+    asin takes. No input here makes the root pass 1, so a sin that rounds up stands for a libm that does: without
+    the clamp asin would raise, and a window that raises is never decided, so its stream's cursor would not move."""
+    assert haversine_km(-82.0, -180.0, 82.0, 0.0) == pytest.approx(math.pi * R_KM, abs=1e-6)
+    monkeypatch.setattr(math, "sin", lambda x: 1.0000000000000004)
+    assert haversine_km(0.0, 0.0, 0.0, 180.0) == pytest.approx(math.pi * R_KM, abs=1e-6)
 
 
 def test_haversine_is_zero_for_one_place_and_symmetric():
@@ -152,7 +161,7 @@ def test_a_counted_move_makes_its_point_the_new_anchor():
         pt(T(0, 8), HOME),
         pt(T(0, 9), north(1000)),  # counted, the anchor is now here
         pt(T(0, 10), north(1010)),  # 10 m from the new anchor: jitter
-        pt(T(0, 11), north(2010)),  # 1000 m from the anchor: counted
+        pt(T(0, 11), north(2000)),  # 1000 m from the anchor (990 m from the jitter point, which is not the anchor)
     ]
     assert run(pts, day(0)) == 2.0
 
@@ -209,6 +218,12 @@ def test_a_poor_fix_as_the_anchor_is_not_one():
     assert run(pts, day(0)) == 1.0
 
 
+def test_the_anchor_is_found_past_a_long_run_of_poor_fixes():
+    """The series is read 20 points at a time: 45 poor fixes in front of the day take three reads to get past."""
+    pts = [pt(T(-3, 12), HOME)] + [pt(T(-1, 0, i), north(9000), acc=900) for i in range(45)] + [pt(T(0, 8), north(1000))]
+    assert run(pts, day(0)) == 1.0
+
+
 BAD_VALUES = [
     pytest.param({"lon": -0.1}, id="no lat"),
     pytest.param({"lat": 51.5}, id="no lon"),
@@ -220,6 +235,7 @@ BAD_VALUES = [
     pytest.param({"lat": 10.0, "lon": 181.0}, id="lon out of range"),
     pytest.param({"lat": float("nan"), "lon": 0.0}, id="nan lat"),
     pytest.param({"lat": 10.0, "lon": float("inf")}, id="inf lon"),
+    pytest.param({"lat": 10**400, "lon": 0.0}, id="an integer too big for a float"),
     pytest.param("a string", id="not an object"),
     pytest.param(None, id="null value"),
     pytest.param([51.5, -0.1], id="a list"),
@@ -416,6 +432,13 @@ def test_a_poor_later_fix_is_not_a_later_fix():
     assert run([pt(T(-1, 21), HOME), poor, pt(T(4, 8), HOME)], day(0)) is None
     # a poor fix alone after the day does not end the wait
     assert run([pt(T(-1, 21), HOME), poor], day(0, known_until=T(1, 3))) is WAIT
+
+
+def test_the_later_fix_is_found_past_a_long_run_of_poor_fixes():
+    poor = [pt(T(1, 0, i), north(9000), acc=900) for i in range(45)]
+    pts = [pt(T(-1, 21), HOME)] + poor + [pt(T(1, 5), HOME)]  # the usable one is 32 h after the last: rest
+    assert run(pts, day(0)) == 0.0
+    assert run(pts[:-1], day(0, known_until=T(1, 3))) is WAIT  # the same without it: nothing usable yet
 
 
 def test_wait_is_not_a_number_and_not_none():

@@ -166,6 +166,19 @@ def test_register_adds_a_transform_by_name(total):
     assert "test_total" in names()
 
 
+def test_names_are_sorted_whatever_the_order_they_were_registered_in(total):
+    class First(Total):
+        name = "a_first"
+
+    first = First()
+    register(total)
+    register(first)
+    try:
+        assert names() == ["a_first", "km_moved", "test_total"]
+    finally:
+        REGISTRY.pop("a_first", None)
+
+
 def test_registering_a_name_twice_is_refused(total):
     register(total)
     with pytest.raises(ValueError, match="test_total"):
