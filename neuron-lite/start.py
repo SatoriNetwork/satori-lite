@@ -14,6 +14,7 @@ from satorilib.wallet import EvrmoreWallet
 from satorilib.server import SatoriServerClient
 from satorineuron import logging
 from satorineuron import config
+from satorineuron import ingest
 from satorineuron import VERSION
 from satorineuron.network_db import is_private
 from satorineuron.relay_manager import LocalRelayManager
@@ -271,8 +272,9 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
 
         Every hour:
         1. Reconcile subscriptions (connect, discover, subscribe)
-        2. Ensure relay connections exist for active publications
-        3. The paid-stream market's pass (settle daily, withdraw refunds)
+        2. Ask Ingest which private streams are ours (_networkIngestAsk)
+        3. Ensure relay connections exist for active publications
+        4. The paid-stream market's pass (settle daily, withdraw refunds)
 
         Each data source gets its own asyncio task (managed by
         _networkDataSourceManager) that fires at exactly its cadence.
@@ -328,6 +330,10 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                     await self._networkEnsureBaseStreams()
                 except Exception as e:
                     logging.error(f'Network base stream subscribe error: {e}')
+                try:
+                    await self._networkIngestAsk(SatoriNostrConfig)
+                except Exception as e:
+                    logging.error(f'Ingest ask error: {e}')
                 try:
                     await self._networkRefreshFollowed()
                 except Exception as e:
@@ -843,14 +849,21 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             return None
 
     async def _networkFollowed(self) -> list:
-        """The public events we need from a relay: the streams we subscribe
-        to, as (provider pubkey, stream name), so a relay sends those and
-        not every stream of their provider."""
+        """The events we need from a relay: the streams we subscribe to, as
+        (provider pubkey, stream name), so a relay sends those and not every
+        stream of their provider; Ingest's, as (Ingest's key, label)."""
         subs = await asyncio.to_thread(self.networkDB.get_active)
         # A private subscription is not asked for by name: the name would
         # tell the relay what this neuron reads.
         streams = {(s['provider_pubkey'], s['stream_name'])
                    for s in subs if not is_private(s)}
+        # Ingest's are private, and followed by the label its events carry
+        # for each stream (ingest.label): the label names nothing.
+        key = await asyncio.to_thread(ingest.ingest_pubkey, self.networkDB)
+        if key:
+            streams |= {
+                (key, ingest.label(self._networkSecretHex, key, s['stream_name']))
+                for s in subs if s['provider_pubkey'] == key}
         # And central's streams a model takes as an input (_networkExploreOnce).
         publisher = (self._networkPlan or {}).get('publisher')
         if publisher:
@@ -941,6 +954,76 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             return
         asyncio.run_coroutine_threadsafe(
             self._networkRefreshFollowed(), loop)
+
+    # ── Ingest: a person's phone, as private streams ─────────────────────
+    # Ingest (central ingest/SPEC.md) publishes what a person's phone posts
+    # to it as events only this neuron can read. The neuron asks it which
+    # streams are its own (satorineuron.ingest), subscribes to each as a
+    # private stream of Ingest's key, and follows them by label.
+
+    INGEST_URL = 'https://ingest.satorinet.io'  # the 'ingest url' setting
+    INGEST_FAST_EVERY = 60  # after a new code, an ask each minute ...
+    INGEST_FAST_FOR = 3600  # ... for an hour at most
+
+    async def _networkIngestAsk(self, ConfigClass) -> bool:
+        """Ask Ingest which streams are ours, connect to the relay of each
+        and follow them. True when a stream of Ingest's is known, asked or
+        not: an answer that is not valid, or none, leaves what is known."""
+        db = self.networkDB
+        url = config.get().get('ingest url') or self.INGEST_URL
+        try:
+            await asyncio.to_thread(
+                ingest.ask_directory, db, self._networkSecretHex, url)
+        except Exception as e:
+            logging.warning(f'Ingest: the directory was not read: {e}')
+        key = await asyncio.to_thread(ingest.ingest_pubkey, db)
+        rows = [s for s in await asyncio.to_thread(db.get_all)
+                if key and s['provider_pubkey'] == key]
+        relays = sorted({s['relay_url'] for s in rows if s['active']})
+        if relays:
+            # With the plan lock: _networkPrune lets go of a relay nothing
+            # needs, and a relay connected beside it could be let go.
+            async with self._networkPlanLock:
+                for relay_url in relays:
+                    await self._networkConnect(relay_url, ConfigClass)
+            # A relay already connected is not told of a new stream by
+            # connecting; the same follow again is not sent twice.
+            await self._networkRefreshFollowed()
+        return bool(rows)
+
+    async def _networkIngestFast(self, ConfigClass) -> None:
+        """After a new code: ask Ingest at once and each minute until a
+        stream is known, an hour at most. A person who has just scanned the
+        code sees their stream within a minute of their first point, not
+        at the next hourly pass."""
+        for attempt in range(self.INGEST_FAST_FOR // self.INGEST_FAST_EVERY):
+            if attempt:
+                await asyncio.sleep(self.INGEST_FAST_EVERY)
+            if await self._networkIngestAsk(ConfigClass):
+                return
+
+    def _networkIngestFollow(self, ConfigClass) -> None:
+        """On the network loop: the fast asks (_networkIngestFast) for the
+        code just made, in place of those of an earlier one."""
+        task = getattr(self, '_networkIngestTask', None)
+        if task is not None and not task.done():
+            task.cancel()
+        self._networkIngestTask = asyncio.ensure_future(
+            self._networkIngestFast(ConfigClass))
+
+    def ingestMakeCode(self) -> tuple:
+        """A new identity code for OwnTracks, (username, password), from the
+        web thread; the asks of the first hour follow it on the network loop.
+        Before the loop runs, the ask at its start is the first."""
+        from satorilib.satori_nostr import SatoriNostrConfig
+        if not hasattr(self, '_networkSecretHex'):
+            raise RuntimeError('The network is not running yet.')
+        made = ingest.make_code(self.networkDB, self._networkSecretHex)
+        loop = getattr(self, '_networkLoop', None)
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(
+                self._networkIngestFollow, SatoriNostrConfig)
+        return made
 
     def ensureBaseStreamsSync(self) -> None:
         """Non-blocking _networkEnsureBaseStreams from the web thread, so
@@ -1343,9 +1426,14 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                             continue
                         recent.append(obs.observation.seq_num)
                         del recent[:-8]
+                    # A private value is never written to the log.
+                    shown = '' if await asyncio.to_thread(
+                        self.networkDB.is_private_subscription,
+                        obs.stream_name, obs.nostr_pubkey) else (
+                        f' value={obs.observation.value if obs.observation else None}')
                     logging.info(
                         f'Network: received data from {relay_url} '
-                        f'stream={obs.stream_name} value={obs.observation.value if obs.observation else None}',
+                        f'stream={obs.stream_name}{shown}',
                         color='cyan')
                     await self._networkProcessObservation(obs)
                 except Exception as e:
