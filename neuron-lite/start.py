@@ -1541,6 +1541,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             return
         try:
             async for obs in client.observations():
+                recorded = False  # this copy put its seq in _networkRecentSeqs
                 # One value a relay sent that cannot be taken (a number no
                 # column holds, a database that is busy) is that value's loss,
                 # not the listener's: nothing starts a listener again while its
@@ -1582,6 +1583,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                         if obs.observation.seq_num in recent:
                             continue
                         recent.append(obs.observation.seq_num)
+                        recorded = True
                         del recent[:-8]
                     shown = '' if private else (
                         f' value={obs.observation.value if obs.observation else None}')
@@ -1594,10 +1596,12 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                     logging.warning(
                         f'Network: a value of {getattr(obs, "stream_name", "?")} '
                         f'from {relay_url} was not taken: {e}')
-                    # Another relay's copy of it may still be taken.
+                    # Another relay's copy of it may still be taken. Only the
+                    # copy that recorded the seq gives it back: one that failed
+                    # before its record did not take it.
                     seqs = self._networkRecentSeqs.get(
                         (obs.stream_name, obs.nostr_pubkey), [])
-                    if obs.observation is not None and obs.observation.seq_num in seqs:
+                    if recorded and obs.observation.seq_num in seqs:
                         seqs.remove(obs.observation.seq_num)
         except asyncio.CancelledError:
             return

@@ -1071,6 +1071,31 @@ class TestFollowedStreams:
         # and another relay's copy of the failed value is still tried
         assert 7 not in harness._networkRecentSeqs[('gold', 'pub123')]
 
+    def test_a_copy_that_fails_before_its_record_does_not_unrecord_a_value_another_relay_took(self, harness):
+        """Relay-a took 7. Relay-b's copy of it fails before it is recorded (the privacy lookup of
+        a busy database): only a copy that recorded a seq gives it back, so relay-c's copy is still
+        skipped, not processed twice."""
+        self._subscribe(harness, 'gold')
+        processed, asks = [], []
+
+        async def process(obs):
+            processed.append(obs.observation.seq_num)
+        harness._networkProcessObservation = process
+
+        def is_private(stream_name, pubkey):
+            asks.append(stream_name)
+            if len(asks) == 2:
+                raise ValueError('a database that is busy')
+            return False
+        harness.networkDB.is_private_subscription = is_private
+
+        for n in ('a', 'b', 'c'):
+            harness._networkClients[f'ws://relay-{n}'] = _RelayOf(
+                [make_observation(stream_name='gold', seq_num=7, event_id=f'evt7-{n}')])
+            asyncio.run(harness._networkListen(f'ws://relay-{n}'))
+        assert len(asks) == 3  # relay-b's copy did fail, in the lookup
+        assert processed == [7]
+
     def test_a_slower_relays_copy_of_an_older_value_is_not_taken_again(self, harness):
         self._subscribe(harness, 'gold')
         processed = []
