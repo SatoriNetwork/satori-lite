@@ -1218,6 +1218,16 @@ class NetworkDB:
             "AND provider_pubkey = ? AND round = ? LIMIT 1",
             (stream_name, provider_pubkey, round_num)).fetchone() is not None
 
+    def observed_extent(self, stream_name: str,
+                        provider_pubkey: str) -> tuple:
+        """(how many observations the stream holds, the newest observed_at or
+        None). Read from idx_obs_observed, never the rows."""
+        row = self._get_conn().execute(
+            "SELECT COUNT(*), MAX(observed_at) FROM observations "
+            "WHERE stream_name = ? AND provider_pubkey = ?",
+            (stream_name, provider_pubkey)).fetchone()
+        return row[0], row[1]
+
     def observed_range(self, stream_name: str, provider_pubkey: str,
                        lo: int = None, hi: int = None,
                        newest_first: bool = False,

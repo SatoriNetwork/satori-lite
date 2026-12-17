@@ -166,6 +166,29 @@ def _is_central_stream(startup, provider_pubkey: str) -> bool:
     return bool(publisher) and provider_pubkey == publisher
 
 
+def _tombstone_turned(startup, names, done=()):
+    """What a public stream put on the relays comes down once when it turns private. `names` are the publications
+    that were public and are private now (NetworkDB.cascade_privacy's list, or the ones a subscribe turned); each
+    that is still active and not in `done` (already tombstoned by the caller) is tombstoned, forced because its row
+    is private by now. A deleted one was tombstoned when it was deleted."""
+    active = {p['stream_name'] for p in startup.networkDB.get_active_publications()}
+    for name in dict.fromkeys(names):
+        if name in active and name not in done:
+            startup.tombstonePublicationSync(name, force=True)
+
+
+def _derived_annotation(row):
+    """What the publications list says of a derived stream (a NetworkDB.get_derived row): what it derives and the
+    zone its days are cut in. `tz_from` and `cursor` are for the drawer's line (days in X, through D)."""
+    from satorineuron import derived
+    try:
+        tz = derived.validate(row['transform'], len(row['inputs']), row['params']).get('tz')
+    except ValueError:
+        tz = None
+    return {'transform': row['transform'], 'inputs': row['inputs'], 'tz': tz,
+            'tz_from': row['tz_from'], 'cursor': row['cursor']}
+
+
 def _satori_network_summary(startup):
     """What the pages tell of the Satori Network's streams, the ones that
     earn rewards: `need`, how many of them central counts a day
@@ -2716,7 +2739,7 @@ def register_routes(app):
     def api_network_subscribe():
         """Subscribe to a datastream."""
         from satorineuron.network_db import (
-            getMaxTotalStreams, PRIVATE, PUBLIC)
+            getMaxTotalStreams, is_private, PRIVATE, PUBLIC)
         startup = get_startup()
         if not startup:
             return jsonify({'error': 'Startup not initialized'}), 503
@@ -2791,8 +2814,14 @@ def register_routes(app):
         if isinstance(stream['tags'], str):
             stream['tags'] = [t for t in stream['tags'].split(',') if t]
         relay_url = data.get('relay_url') or earlier.get('relay_url') or ''
+        public_before = {p['stream_name'] for p in startup.networkDB.get_active_publications()
+                         if not is_private(p)}
         startup.networkDB.subscribe(stream, relay_url)
         startup.refreshFollowedSync()
+        # A stream turning private makes private what predicts it and what is derived from it (and what reads
+        # that): what any of them put on the relays comes down, once each.
+        _tombstone_turned(startup, [p['stream_name'] for p in startup.networkDB.get_active_publications()
+                                    if is_private(p) and p['stream_name'] in public_before])
 
         return jsonify({'success': True})
 
@@ -2910,9 +2939,13 @@ def register_routes(app):
         if not data or 'stream_name' not in data:
             return jsonify({'error': 'Missing stream_name'}), 400
         stream_name = data['stream_name']
+        derived_row = startup.networkDB.get_derived(stream_name)
         startup.networkDB.remove_publication(stream_name)
         startup.networkDB.remove_publication(stream_name + '_pred')
         startup.networkDB.remove_data_source(stream_name)
+        startup.networkDB.remove_derived(stream_name)
+        if derived_row and derived_row['active']:
+            startup.derivedWakeSync()
         # Publish tombstone announcements so other nodes stop discovering these streams
         startup.tombstonePublicationSync(stream_name)
         startup.tombstonePublicationSync(stream_name + '_pred')
@@ -2940,9 +2973,9 @@ def register_routes(app):
             'satori_network': _satori_network_summary(startup),
         })
 
-    def _ingest_code_answer(method: str):
+    def _ingest_code_answer(method: str, more: dict = None):
         """What the 'Show my code' screen shows for the code the neuron's `method` gives: the code, the OwnTracks
-        configuration made of it, the link that opens it in the app and the QR of that link."""
+        configuration made of it, the link that opens it in the app and the QR of that link, and `more`."""
         from satorineuron import ingest
         startup = get_startup()
         if not startup:
@@ -2954,14 +2987,36 @@ def register_routes(app):
         config = ingest.owntracks_config(startup.ingestUrl, username, password)
         link = ingest.owntracks_link(config)
         return jsonify({'username': username, 'password': password, 'config': config,
-                        'link': link, 'qr_code': _qr_data_uri(link, box_size=6)})
+                        'link': link, 'qr_code': _qr_data_uri(link, box_size=6), **(more or {})})
 
     @app.route('/api/ingest/code', methods=['POST'])
     @login_required
     def api_ingest_code():
         """Show my code: the code made already, signed again, so showing it for a second phone does not cut off the
-        first. A first code when none was made."""
-        return _ingest_code_answer('ingestShowCode')
+        first. A first code when none was made.
+
+        The page sends the person's time zone (their browser's) as `tz`: the neuron keeps it, and a derived stream
+        that never knew a zone follows it from its next window (derived.set_owner_tz). None sent, or a body that is
+        no object, changes nothing. A value that is no zone never refuses the code, for a browser on an old system
+        can send a name this neuron's tzdata lacks: the code is made as always, the zone is ignored and logged, and
+        the answer says `tz_taken: false`."""
+        from satorineuron import derived
+        startup = get_startup()
+        if not startup:
+            return jsonify({'error': 'Startup not initialized'}), 503
+        body = request.get_json(silent=True)
+        tz = body.get('tz') if isinstance(body, dict) else None
+        more = {}
+        if tz is not None:
+            try:
+                moved = derived.set_owner_tz(startup.networkDB, tz)
+                more['tz_taken'] = True
+                if moved:
+                    startup.derivedWakeSync()
+            except ValueError:
+                more['tz_taken'] = False
+                logger.warning(f'Show my code: {str(tz)[:60]!r} is no time zone this neuron knows; it was ignored')
+        return _ingest_code_answer('ingestShowCode', more)
 
     @app.route('/api/ingest/code/new', methods=['POST'])
     @login_required
@@ -3001,6 +3056,14 @@ def register_routes(app):
             pubs = startup.networkDB.get_all_publications()
         else:
             pubs = startup.networkDB.get_active_publications()
+        # What a derived stream derives, as the subscriptions route annotates `ingest`, so the page needs no second
+        # call. A deleted one is annotated too (the page shows it with ?all=1), but not a name a person has taken
+        # by hand since: its publication is active while its derivation is deleted.
+        derived_rows = {d['stream_name']: d for d in startup.networkDB.get_all_derived()}
+        for pub in pubs:
+            row = derived_rows.get(pub['stream_name'])
+            if row and (row['active'] or not pub['active']):
+                pub['derived'] = _derived_annotation(row)
         return jsonify({'publications': pubs})
 
     @app.route('/api/network/data-source/test', methods=['POST'])
@@ -3220,8 +3283,10 @@ def register_routes(app):
             # Whatever predicts this stream has its privacy. A public source's
             # prediction stream is never removed: predicting it may be the
             # user's own choice.
-            startup.networkDB.cascade_privacy(
+            turned = startup.networkDB.cascade_privacy(
                 stream_name, startup.nostrPubkey, privacy)
+            # Beside the two tombstoned above: what is derived from this stream, and what reads that.
+            _tombstone_turned(startup, turned, done={stream_name, pred_name})
         if predicted:
             startup.networkDB.add_publication(
                 stream_name=pred_name,
@@ -3284,6 +3349,121 @@ def register_routes(app):
         except Exception:
             pass
         return jsonify({'success': True})
+
+    @app.route('/api/network/derived', methods=['GET'])
+    @login_required
+    def api_network_derived_get():
+        """The derived streams (docs/derived-streams.md, "Routes"). Pass ?all=1 to include deleted ones. Each row has
+        its inputs, params, cursor, `values` (how many observations the stream holds) and `last_window_end` (the end
+        of the window of its newest value, which is not the cursor when later windows had none)."""
+        startup = get_startup()
+        if not startup:
+            return jsonify({'error': 'Startup not initialized'}), 503
+        rows = (startup.networkDB.get_all_derived() if request.args.get('all')
+                else startup.networkDB.get_active_derived())
+        for row in rows:
+            row['values'], row['last_window_end'] = startup.networkDB.observed_extent(
+                row['stream_name'], row['provider_pubkey'])
+        return jsonify({'derived': rows})
+
+    @app.route('/api/network/derived', methods=['POST'])
+    @login_required
+    def api_network_derived_create():
+        """Make a derived stream: `{transform, inputs: [{stream_name, nostr_pubkey}], params?, name?, stream_name?}`.
+        The output is a publication of this neuron's, with its private `_pred`. A refusal writes nothing and wakes
+        nothing; a success wakes the derived loop."""
+        from satorineuron import derived
+        from satorineuron.network_db import getMaxTotalStreams
+        startup = get_startup()
+        if not startup:
+            return jsonify({'error': 'Startup not initialized'}), 503
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({'error': 'Missing transform and inputs'}), 400
+        transform = data.get('transform')
+        if not isinstance(transform, str):
+            return jsonify({'error': 'transform must be the name of a transform'}), 400
+        # An input is named as a subscription is (nostr_pubkey), or as the storage names it (provider_pubkey).
+        inputs = data.get('inputs')
+        if isinstance(inputs, list):
+            inputs = [{'stream_name': i.get('stream_name'),
+                       'provider_pubkey': i.get('nostr_pubkey') or i.get('provider_pubkey')}
+                      if isinstance(i, dict) else i for i in inputs]
+        try:
+            inputs = derived.check_inputs(inputs)
+        except ValueError as e:
+            return jsonify({'error': str(e)}), 400
+        if not inputs:
+            return jsonify({'error': 'A derived stream needs at least one input'}), 400
+        stream_name = data.get('stream_name')
+        if stream_name is None:
+            stream_name = f"{inputs[0]['stream_name']}-{transform.replace('_', '-')}"
+        elif not isinstance(stream_name, str) or not stream_name:
+            return jsonify({'error': 'stream_name must be a name'}), 400
+        name = data.get('name', '')
+        if not isinstance(name, str):
+            return jsonify({'error': 'name must be text'}), 400
+        pubkey = startup.nostrPubkey
+        if not pubkey:
+            return jsonify({'error': 'This neuron has no network key yet.'}), 400
+        if stream_name.endswith('_pred'):
+            return jsonify({'error': 'A prediction stream is no stream to derive: its name ends in _pred.'}), 400
+        db = startup.networkDB
+        row = db.get_derived(stream_name)
+        if row and row['active']:
+            return jsonify({'error': (
+                f'{stream_name} is a derived stream already: change its params with /api/network/derived/update, '
+                'or delete it first.')}), 400
+        held = {p['stream_name']: p for p in db.get_all_publications()}
+        # A name is not taken over from a publication made by hand, a deleted one included; a deleted derived
+        # stream's own publication is there to be made again, unless a person took its name by hand since.
+        if stream_name in held and (row is None or held[stream_name]['active']):
+            return jsonify({'error': f'A publication named {stream_name} is there already, not a derived stream.'}), 400
+        pred_name = stream_name + '_pred'
+        pred = held.get(pred_name)
+        if pred and pred['active'] and (pred['source_stream_name'], pred['source_provider_pubkey']) != (
+                stream_name, pubkey):
+            return jsonify({'error': (
+                f'{pred_name} is the prediction stream of something else already: one prediction stream per name.'
+            )}), 400
+        # Net-new or made again, so it counts as a new stream does (api_network_data_source_create).
+        cap = getMaxTotalStreams()
+        if db.count_active_user_publications() + db.count_active_subscriptions() >= cap:
+            return jsonify({
+                'error': f'Combined publication+subscription limit reached ({cap}). Remove an existing '
+                         f'publication or subscription before adding a new one.'}), 400
+        try:
+            made = derived.create(db, transform, inputs, pubkey, stream_name, params=data.get('params'), name=name)
+        except ValueError as e:
+            return jsonify({'error': str(e)}), 400
+        startup.derivedWakeSync()
+        return jsonify({'success': True, 'derived': made})
+
+    @app.route('/api/network/derived/update', methods=['POST'])
+    @login_required
+    def api_network_derived_update():
+        """Change the params of a derived stream for its windows to come: `{stream_name, params}`, the ones given
+        laid over the stored ones. What was published stays as it was."""
+        from satorineuron import derived
+        startup = get_startup()
+        if not startup:
+            return jsonify({'error': 'Startup not initialized'}), 503
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({'error': 'Missing stream_name and params'}), 400
+        stream_name, params = data.get('stream_name'), data.get('params')
+        if not isinstance(stream_name, str) or not stream_name:
+            return jsonify({'error': 'Missing stream_name'}), 400
+        if not isinstance(params, dict) or not params:
+            return jsonify({'error': 'params must be an object with something to change'}), 400
+        try:
+            row = derived.update(startup.networkDB, stream_name, params)
+        except LookupError as e:
+            return jsonify({'error': str(e)}), 404
+        except ValueError as e:
+            return jsonify({'error': str(e)}), 400
+        startup.derivedWakeSync()
+        return jsonify({'success': True, 'derived': row})
 
     @app.route('/api/network/publish', methods=['POST'])
     @login_required

@@ -105,7 +105,7 @@ class TestCreate:
 
     def test_it_makes_the_row_the_output_and_its_prediction_stream_and_wakes_the_loop(self, client, neuron):
         sub(neuron)
-        r = make(client, name='Km per day')
+        r = client.post('/api/network/derived', json={**body(), 'name': 'Km per day'})    # (make's name is the stream's)
         assert r.status_code == 200 and r.get_json()['success'] is True
         row = neuron.networkDB.get_derived(KM)
         assert (row['transform'], row['provider_pubkey'], row['active']) == ('km_moved', ME, 1)
@@ -406,6 +406,7 @@ class TestUpdate:
 
     @pytest.mark.parametrize('payload', [
         {}, {'stream_name': KM}, {'params': {'tz': 'UTC'}}, {'stream_name': KM, 'params': ['tz']},
+        {'stream_name': KM, 'params': {}},
         {'stream_name': KM, 'params': 'UTC'}, {'stream_name': 5, 'params': {}}])
     def test_a_request_with_no_stream_or_no_params_is_refused(self, client, made, payload):
         before = made.networkDB.get_derived(KM)
@@ -489,6 +490,11 @@ class TestPublicationsList:
         client.post('/api/network/publication/remove', json={'stream_name': KM})
         assert KM not in self._listed(client)
         assert self._listed(client, '?all=1')[KM]['derived']['transform'] == 'km_moved'
+
+    def test_a_name_a_person_took_by_hand_after_the_delete_is_no_derived_stream_any_more(self, client, made):
+        client.post('/api/network/publication/remove', json={'stream_name': KM})
+        client.post('/api/network/data-source', json={'stream_name': KM, 'name': 'mine'})
+        assert 'derived' not in self._listed(client)[KM]
 
 
 # ── Where a stream turns private: what a public output put on the relays comes down ──────────────────────
@@ -620,26 +626,33 @@ class TestOwnersZone:
         r = self._show(client, tz='Europe/London')
         assert r.status_code == 200 and (r.get_json()['username'], r.get_json()['password']) == (USER, PASSWORD)
         assert derived.owner_tz(neuron.networkDB) == 'Europe/London'
+        assert r.get_json()['tz_taken'] is True
 
     @pytest.mark.parametrize('bad', ['Mars/Olympus', '', '../etc/passwd', 5, ['UTC'], {'a': 1}, True])
-    def test_a_name_that_is_no_zone_is_a_400_and_changes_nothing_and_shows_no_code(self, client, neuron, bad):
+    def test_a_value_that_is_no_zone_never_refuses_the_code_it_is_ignored_logged_and_said_so(
+            self, client, neuron, bad, caplog):
+        """A browser on an old system can send a name this neuron's tzdata lacks: its person still gets the code."""
         sub(neuron)
         make(client)
         derived.set_owner_tz(neuron.networkDB, 'Asia/Kolkata')
         neuron.networkDB.set_derived_params(KM, {}, 'default')
         neuron.derivedWakeSync.reset_mock()
-        r = self._show(client, tz=bad)
-        assert r.status_code == 400 and 'zone' in r.get_json()['error']
+        with caplog.at_level('WARNING'):
+            r = self._show(client, tz=bad)
+        assert r.status_code == 200 and (r.get_json()['username'], r.get_json()['password']) == (USER, PASSWORD)
+        assert r.get_json()['tz_taken'] is False
+        assert 'no time zone' in caplog.text
+        neuron.ingestShowCode.assert_called_once_with()
         assert derived.owner_tz(neuron.networkDB) == 'Asia/Kolkata'
         row = neuron.networkDB.get_derived(KM)
         assert (row['params'], row['tz_from']) == ({}, 'default')
-        neuron.ingestShowCode.assert_not_called()
         neuron.derivedWakeSync.assert_not_called()
 
     @pytest.mark.parametrize('payload', [{}, {'tz': None}, {'other': 1}])
-    def test_none_given_changes_nothing(self, client, neuron, payload):
+    def test_none_given_changes_nothing_and_the_answer_says_nothing_of_a_zone(self, client, neuron, payload):
         derived.set_owner_tz(neuron.networkDB, 'Asia/Kolkata')
-        assert client.post('/api/ingest/code', json=payload).status_code == 200
+        r = client.post('/api/ingest/code', json=payload)
+        assert r.status_code == 200 and 'tz_taken' not in r.get_json()
         assert derived.owner_tz(neuron.networkDB) == 'Asia/Kolkata'
 
     def test_no_body_and_a_body_that_is_no_object_give_none(self, client, neuron):

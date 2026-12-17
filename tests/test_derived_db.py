@@ -5,6 +5,7 @@ The rules are in docs/derived-streams.md ("Tables", "Privacy", "Time zone").
 """
 import json
 import sqlite3
+from unittest import mock
 
 import pytest
 
@@ -394,6 +395,126 @@ class TestCreate:
 
 
 # ── Privacy ──────────────────────────────────────────────────────────────────
+
+
+class TestUpdate:
+    """derived.update: the params of a derived stream, for the windows to come."""
+
+    @pytest.fixture(autouse=True)
+    def _made(self, db):
+        subscribe(db)
+        derived.create(db, 'km_moved', [inp()], ME, KM)
+
+    def test_the_params_given_are_laid_over_the_stored_ones_and_the_cursor_stays(self, db):
+        db.set_derived_cursor(KM, 1765065600)
+        db.set_derived_params(KM, {'acc_max_m': 50}, 'default')
+        row = derived.update(db, KM, {'quiet_days': 5})
+        assert (row['params'], row['cursor']) == ({'acc_max_m': 50, 'quiet_days': 5}, 1765065600)
+        assert db.get_derived(KM) == row
+
+    def test_a_zone_given_is_the_persons_whatever_it_is(self, db):
+        assert derived.update(db, KM, {'tz': 'Asia/Kolkata'})['tz_from'] == 'set'
+        db.set_derived_params(KM, {}, 'default')
+        row = derived.update(db, KM, {'tz': 'UTC'})
+        assert (row['params'], row['tz_from']) == ({}, 'set'), 'UTC is the default, so it is not stored'
+
+    def test_another_param_leaves_where_the_zone_came_from(self, db):
+        assert derived.update(db, KM, {'acc_max_m': 50})['tz_from'] == 'default'
+        db.set_derived_params(KM, {'tz': 'Asia/Kolkata'}, 'set')
+        assert derived.update(db, KM, {'acc_max_m': 60})['tz_from'] == 'set'
+
+    def test_a_param_given_its_default_is_not_stored(self, db):
+        derived.update(db, KM, {'acc_max_m': 50})
+        assert derived.update(db, KM, {'acc_max_m': 100})['params'] == {}
+
+    def test_what_was_published_stays(self, db):
+        put(db, KM, 1764979200, 3.5, provider=ME)
+        before = (db.get_observations(KM, ME), db.get_all_publications())
+        derived.update(db, KM, {'tz': 'Europe/London'})
+        assert (db.get_observations(KM, ME), db.get_all_publications()) == before
+
+    @pytest.mark.parametrize('bad', [
+        {'tz': 'Mars/Olympus'}, {'tz': ''}, {'tz': 5}, {'tz': None}, {'nope': 1}, {'acc_max_m': -1},
+        {'acc_max_m': 'many'}, {'quiet_days': 0}, {'min_move_m': -1}])
+    def test_a_param_that_does_not_validate_is_a_value_error_and_nothing_changes(self, db, bad):
+        db.set_derived_params(KM, {'acc_max_m': 50}, 'default')
+        before = db.get_derived(KM)
+        with pytest.raises(ValueError):
+            derived.update(db, KM, bad)
+        assert db.get_derived(KM) == before
+
+    @pytest.mark.parametrize('bad', [None, [], ['tz'], 'UTC', 5])
+    def test_params_that_are_no_object_are_a_value_error(self, db, bad):
+        with pytest.raises(ValueError):
+            derived.update(db, KM, bad)
+
+    def test_a_stream_that_is_not_derived_or_was_deleted_is_a_lookup_error(self, db):
+        db.add_publication('by-hand')
+        for name in ('by-hand', 'nothing'):
+            with pytest.raises(LookupError):
+                derived.update(db, name, {'tz': 'UTC'})
+        db.remove_derived(KM)
+        with pytest.raises(LookupError):
+            derived.update(db, KM, {'tz': 'Asia/Kolkata'})
+        assert db.get_derived(KM)['params'] == {}
+
+
+class TestOwnerZoneFollows:
+    """derived.set_owner_tz also moves the streams that never knew a zone."""
+
+    @pytest.fixture(autouse=True)
+    def _subscribed(self, db):
+        subscribe(db)
+        subscribe(db, LOC2)
+
+    def test_a_stream_on_the_default_zone_takes_it_and_is_the_persons_from_then_on(self, db):
+        derived.create(db, 'km_moved', [inp()], ME, KM)
+        db.set_derived_cursor(KM, 1765065600)
+        assert derived.set_owner_tz(db, 'Asia/Kolkata') == [KM]
+        row = db.get_derived(KM)
+        assert (row['params'], row['tz_from'], row['cursor']) == ({'tz': 'Asia/Kolkata'}, 'set', 1765065600)
+        assert derived.set_owner_tz(db, 'Europe/London') == []
+        assert db.get_derived(KM)['params'] == {'tz': 'Asia/Kolkata'}
+
+    def test_a_zone_the_person_set_is_kept(self, db):
+        derived.create(db, 'km_moved', [inp()], ME, KM, params={'tz': 'Asia/Kolkata'})
+        assert derived.set_owner_tz(db, 'Europe/London') == []
+        assert db.get_derived(KM)['params'] == {'tz': 'Asia/Kolkata'}
+
+    def test_each_one_that_never_knew_it_is_moved_and_the_names_are_returned_in_order(self, db):
+        derived.create(db, 'km_moved', [inp()], ME, KM)
+        derived.create(db, 'km_moved', [inp(LOC2)], ME, 'owntracks-cd-km-per-day', params={'tz': 'UTC'})
+        derived.create(db, 'km_moved', [inp()], ME, 'third')
+        assert derived.set_owner_tz(db, 'Asia/Kolkata') == [KM, 'third']
+
+    def test_a_deleted_stream_is_left_as_it_was(self, db):
+        derived.create(db, 'km_moved', [inp()], ME, KM)
+        db.remove_derived(KM)
+        assert derived.set_owner_tz(db, 'Asia/Kolkata') == []
+        row = db.get_derived(KM)
+        assert (row['params'], row['tz_from']) == ({}, 'default')
+
+    def test_a_zone_that_is_none_changes_nothing_and_moves_nothing(self, db):
+        derived.create(db, 'km_moved', [inp()], ME, KM)
+        derived.set_owner_tz(db, 'Europe/London')
+        db.set_derived_params(KM, {}, 'default')
+        with pytest.raises(ValueError):
+            derived.set_owner_tz(db, 'Mars/Olympus')
+        assert (derived.owner_tz(db), db.get_derived(KM)['tz_from']) == ('Europe/London', 'default')
+
+    def test_one_that_cannot_be_moved_is_logged_and_left_and_the_others_go_on(self, db):
+        derived.create(db, 'km_moved', [inp()], ME, KM)
+        derived.create(db, 'km_moved', [inp(LOC2)], ME, 'owntracks-cd-km-per-day')
+        real = derived.update
+
+        def update(db_, name, params):
+            if name == KM:
+                raise ValueError('refused')
+            return real(db_, name, params)
+        with mock.patch('satorineuron.derived.create.update', update):
+            assert derived.set_owner_tz(db, 'Asia/Kolkata') == ['owntracks-cd-km-per-day']
+        assert derived.owner_tz(db) == 'Asia/Kolkata'
+        assert db.get_derived(KM)['tz_from'] == 'default'
 
 
 class TestDerivedPrivacy:

@@ -5,8 +5,9 @@ A stream computed from other streams, its output an ordinary publication of the 
 
 Status: windows, `km_moved`, the registry, the storage, the runner, the wiring into the neuron (the publish path, the
 loop, the auto-creation for Ingest) are built and tested (`satorineuron/derived/`, `NetworkDB`, `start.py`,
-`tests/test_derived_*.py`), and run live (below, "Run live"). Not built: the routes and the Pub/Sub page (sitting 4).
-Their sections say "Not built" and are the design that sitting builds.
+`tests/test_derived_*.py`), and run live (below, "Run live"). The routes are built and tested (sitting 4a:
+`web/routes.py`, `tests/unit/test_derived_routes.py`). Not built: the Pub/Sub page (sitting 4b); its section says "Not
+built" and is the design that sitting builds.
 
 ## The need
 
@@ -76,7 +77,9 @@ Window state is only `cursor`. Nothing about an open window is kept anywhere, so
 a publication nothing derives; a removed name is reactivated with its cursor, so its windows go on with no gap and no
 repeat), `get_derived`, `get_active_derived`, `get_all_derived` (rows with `params` parsed and `inputs` in position
 order), `set_derived_cursor`, `set_derived_params(name, params, tz_from=None)` (the cursor stays), `remove_derived`
-(soft), `derived_privacy`, `has_round`, `observed_range(stream, provider, lo, hi, newest_first, limit)`.
+(soft), `derived_privacy`, `has_round`, `observed_range(stream, provider, lo, hi, newest_first, limit)`,
+`observed_extent(stream, provider)` (how many observations, and the newest `observed_at`: the list route's `values` and
+`last_window_end`).
 
 `observed_range` is the one read of points, `(observed_at, value)` with `lo <= observed_at < hi`: `DbSeries.points`,
 `before` and `after` are it with different arguments. A point with no `observed_at` is not read; two points in one
@@ -178,14 +181,18 @@ points, in the end-to-end task.
 ## Time zone
 
 A param `tz` of the derived row, an IANA name, so a day is the person's calendar day. It comes from the person's
-browser (decided 2026-12-17): the "Show my code" page sends Intl's `timeZone` (sitting 4), and the neuron keeps it as
-its owner's zone: `derived.set_owner_tz(db, tz)` (ValueError for a name that is no zone, nothing changed) in the `meta`
-table under `owner_tz`, read by `derived.owner_tz(db)` (None until it is set). No `timezonefinder`: nothing is looked
-up from a point.
+browser (decided 2026-12-17): the "Show my code" page sends Intl's `timeZone` as `tz` (the page: sitting 4b; the route:
+4a), and the neuron keeps it as its owner's zone: `derived.set_owner_tz(db, tz)` (ValueError for a name that is no
+zone, nothing changed) in the `meta` table under `owner_tz`, read by `derived.owner_tz(db)` (None until it is set). No
+`timezonefinder`: nothing is looked up from a point.
 
 `derived.create` picks the zone: a `tz` given in the params wins; else the owner's zone; else `UTC` and `tz_from`
 `'default'`. A given or an owner's zone is `tz_from` `'set'`, even when it is `UTC`. The owner's zone is copied at
 creation: a later change of it does not move a stream already made (the update route does, from the next window).
+The one exception is a stream that never knew a zone (`tz_from` `'default'`, UTC): `set_owner_tz` moves each such
+active stream with `derived.update(db, name, {'tz': tz})`, so its next window is cut in the person's zone and from then
+on the zone is the person's (`'set'`; a later zone does not move it). It returns the names it moved; one that fails is
+logged and left, and the rest go on.
 Only the params that differ from the transform's defaults are stored, so a zone of `UTC` is not stored and `tz_from`
 says whether it was chosen.
 
@@ -247,7 +254,7 @@ derived_task is None or done()`) and cancelled in its `finally`. It is event-dri
   works) is not lost. A pass that raises is logged and counts as an hour, so it cannot spin.
 - `derivedWakeSync()` wakes it from any thread (`call_soon_threadsafe(wake.set)`; nothing when the loop or the event
   does not exist yet: the loop's first pass finds the stream). `_networkIngestAsk` calls it when it made a stream;
-  sitting 4's routes call it on a stream created, updated or deleted.
+  the routes call it on a stream created, updated or deleted, and when "Show my code" moved a stream to the zone.
 - `_networkDerivedOnce()` returns the seconds to sleep. In one worker thread (`asyncio.to_thread`: the transform's
   reads and the forecast must not hold the loop) it asks each active stream for `next_due`, runs `run_pass` for those
   due by the neuron's clock (`_utcNow()`, the seam the prediction timing already uses), and the pass's `publish` is
@@ -303,9 +310,7 @@ Cascade. `cascade_privacy` is already called from `subscribe` and the data-sourc
 and then what reads those, to any depth. It goes one way only: a stream turning public changes no derived output, for a
 person's km a day does not become public because a stream did; only the existing mirror (what predicts the stream
 takes its privacy) is as it always was. It returns the names it turned from public to private, so a caller can
-tombstone what a public output put on the relays. Not yet used by any caller: `subscribe` calls it inside NetworkDB
-and drops the list, and sitting 4's routes must tombstone what it names (compare the publications' privacy before and
-after for `subscribe`).
+tombstone what a public output put on the relays: the routes do, once each ("Routes").
 
 A private output is never announced, sent to a relay or Central, and never priced (the data-source route's rules,
 unchanged, since no new publish path is added).
@@ -333,23 +338,57 @@ any, the ask wakes the loop. The rules:
 Run on every ask rather than only when the stream is new: it is a few reads, it repairs a crash between subscribing and
 deriving, and `apply_answer`'s "changed" also names moved streams. It needs no tap and no key.
 
-## Routes (Not built: sitting 4; login_required, JSON, like the data-source ones)
+## Routes (login_required, JSON, like the data-source ones)
 
-- `GET /api/network/derived` (`?all=1` adds deleted): rows with `inputs`, `params`, `cursor`, `last_window_end`,
-  `values` (count of its observations).
-- `POST /api/network/derived` `{transform, inputs:[{stream_name, nostr_pubkey}], params?, name?, stream_name?}`:
-  `derived.create` (validates through the registry: arity, params, zone), plus the cap and the one-`_pred`-per-name
-  rule, wakes the loop. The auto-creation calls the same function. A delete then a create of the same name
-  reactivates the row with its cursor.
-- `POST /api/network/derived/update` `{stream_name, params}`: only validated params, only for the future windows (the
-  tz case: a person who moves, or a stream made before the neuron knew the zone); `set_derived_params` with `tz_from`.
-- Delete: the existing `POST /api/network/publication/remove` gets one line, `remove_derived(stream_name)`, next to
-  `remove_data_source`; the `_pred` and the tombstone it already handles. Observations and predictions stay, as for any
-  publication.
-- `GET /api/network/publications` annotates each row with `derived: {transform, inputs, tz}` (as the subscriptions
-  route annotates `ingest`), so the page needs no second call.
+All in `web/routes.py`; `tests/unit/test_derived_routes.py` runs them through the real routes on a real NetworkDB. A
+route that refuses writes nothing and wakes nothing.
 
-## Pub/Sub page (Not built: sitting 4; no new page)
+- `GET /api/network/derived` (`?all=1` adds deleted): `{'derived': [...]}`, the rows with `inputs`, `params`,
+  `tz_from`, `cursor`, `values` (how many observations the stream holds) and `last_window_end` (the end of the window
+  of its newest value, which is not the cursor when later windows had none). Both come from
+  `NetworkDB.observed_extent`.
+- `POST /api/network/derived` `{transform, inputs:[{stream_name, nostr_pubkey}], params?, name?, stream_name?}` (an
+  input may name its provider `provider_pubkey`, as the storage does): `derived.create`, which validates through the
+  registry (arity, params, zone), after the checks below; wakes the loop and returns `{'success', 'derived': row}`. The
+  auto-creation calls the same `create`. With no `stream_name` it is `<first input>-<transform, '_' as '-'>`. A delete
+  then a create of the same name reactivates the row with its cursor. A 400 for:
+  - no body, a transform that is no name, inputs that do not validate (`derived.check_inputs`), an empty input list, a
+    `stream_name` or `name` of the wrong type, a transform or params the registry refuses;
+  - this neuron has no network key yet;
+  - a `stream_name` ending `_pred` (the prediction stream of a stream is no stream to derive);
+  - an active derived stream of the name (the message points at the update route);
+  - a publication of the name that is no derived stream's, deleted or not (never taken over), and the publication of a
+    deleted derived stream that a person took by hand since (it is active while its derivation is deleted);
+  - `X_pred` held (active) by anything but `(X, this neuron's key)`: one prediction stream per name, and a `_pred` made
+    by hand is not taken over;
+  - no room: `count_active_user_publications() + count_active_subscriptions() >= cap`, the data-source route's
+    message. A deleted one made again counts as a new one.
+- `POST /api/network/derived/update` `{stream_name, params}`: `derived.update`, for the windows to come. `params` is
+  a non-empty object, laid over the stored ones and validated as at creation, only what differs from the defaults
+  stored; a `tz` given (also `UTC`) makes `tz_from` `'set'`, any other param leaves it. The cursor stays and what was
+  published stays. 404 for a stream that is no derived stream or was deleted, 400 for no body, a stream or params of the
+  wrong shape, or params that do not validate; a success wakes the loop and returns `{'success', 'derived': row}`.
+- Delete: the existing `POST /api/network/publication/remove` gets `remove_derived(stream_name)` next to
+  `remove_data_source`; the `_pred` and the tombstones it already handles. It wakes the loop only if an active derived
+  stream went. Observations and predictions stay, as for any publication.
+- `GET /api/network/publications` annotates each row that has a derived row with `derived: {transform, inputs, tz,
+  tz_from, cursor}` (as the subscriptions route annotates `ingest`), so the page needs no second call; `tz_from` and
+  `cursor` are for the drawer's line. A deleted one is annotated too (with `?all=1`), but not a name a person took by
+  hand since (an active publication over a deleted derivation).
+- A stream turning private takes down what it put on the relays: `_tombstone_turned(startup, names, done)` tombstones
+  each name that is an active publication and not in `done`, forced (its row is private by then), once each.
+  `subscribe` takes the active public publications before the subscribe and passes those that are private after it
+  (what predicts the stream, the outputs derived from it, and what reads those); the data-source route passes what
+  `cascade_privacy` returns, with the two it tombstones itself (the stream and its `_pred`) as `done`. Other paths that
+  flip a stream's privacy: none (`ingest.py` subscribes only streams that are already private).
+- `POST /api/ingest/code` takes the person's zone: the body's `tz` (`get_json(silent=True)`; none sent, or a body that
+  is no object, changes nothing). `derived.set_owner_tz` keeps it and moves the streams that never knew a zone (above);
+  the loop is woken if any moved; the answer carries `tz_taken: true`. A value that is no zone never refuses the code,
+  for a browser on an old system can send a name this neuron's tzdata lacks and that person would never get their
+  code: the code is made as always, the zone is ignored and logged, nothing is changed, and the answer says
+  `tz_taken: false`. With no `tz` sent the answer has no `tz_taken`. `POST /api/ingest/code/new` takes no zone.
+
+## Pub/Sub page (Not built: sitting 4b; no new page)
 
 The publications table's Source column shows `source_stream_name` for a `_pred` and a blue "Original" badge for
 anything else. For a derived row it shows `km_moved of owntracks-ab-location` instead; the "+ Add" class link and the
@@ -393,6 +432,10 @@ in Europe/London, through 16 Dec`, or `days in UTC: set your zone` while the zon
 4. `NetworkDB`: done (see Tables).
 5. `requirements.txt`: `tzdata` (done; zoneinfo needs a zone database, the slim images may not have one).
 
+6. Sitting 4a, `web/routes.py` (the routes above): `subscribe` and the data-source route tombstone what a stream turning
+   private takes down; `publication/remove` calls `remove_derived`; `publications` annotates; `ingest/code` takes `tz`.
+   `NetworkDB.observed_extent`.
+
 Everything else is in `satorineuron/derived/`: start.py gets about 125 added lines, almost all of them comments and the loop.
 `tests/test_ingest_e2e.py`'s two `get_all_publications() == []` now name the km stream and its `_pred`, since the ask
 makes them: the point of each, that the raw stream has no prediction stream of its own, still holds.
@@ -423,6 +466,11 @@ makes them: the point of each, that the raw stream has no prediction stream of i
 - The runner is `run_pass(db, stream_name, now, publish, pubkey, grace=GRACE)`, not `run_pass(db, row, now,
   publish)`: it re-reads the row, and returns the number of windows it passed.
 - `cascade_privacy` returns the names it turned from public to private (it returned nothing).
+- The routes' departures from the design above: the annotation carries `tz_from` and `cursor` as well; a stream that
+  never knew a zone follows the owner's zone when it is first reported (the design said a later change moves none); the
+  create route refuses a `_pred` name, one held by anything but this neuron's own prediction, and a name taken by hand
+  (deleted or not); `check_inputs` is public so the route and `create` have one validator; `derived.update` is the one
+  place that changes params.
 - The owner's zone lives in `derived/create.py` (`set_owner_tz`, `owner_tz`), over `meta`, so `network_db.py` still
   loads on its own (`test_network_db.py` needs that).
 
@@ -456,7 +504,7 @@ ten under the same key; they are no longer on either relay (the key's events fro
 
 The Pub/Sub page (`/p2p`) lists `Km per day of ab` (Original, 24h, Free, seq 12, Active) and `Predictions for Km per day
 of ab`. It does not say private: no publication row draws its privacy, and `GET /api/network/publications` says
-`"privacy": "private"` for both. Showing it, and the stream's source, is sitting 4's page.
+`"privacy": "private"` for both. Showing it, and the stream's source, is sitting 4b's page.
 
 ## Not verified, and why it is safe to build anyway
 
@@ -467,6 +515,6 @@ of ab`. It does not say private: no publication row draws its privacy, and `GET 
   `_relayPredict`, also across a 25 h day) and showed a forecast live, nothing more.
 - Not run live, only tested (`tests/test_derived_wiring.py`): a pass at a later window (the next, 12-18 03:00 UTC), the
   loop's wake from an ask answered by a real Ingest, a time-zone update, a DST day.
-- The routes and the page (sitting 4).
+- The page (sitting 4b), and the routes against a real browser: they are tested through Flask's test client.
 
-None changes a table: each is a constant, a test, or the sitting-4 routes and page over the tables as they are.
+None changes a table: each is a constant, a test, or the sitting-4b page over the tables as they are.

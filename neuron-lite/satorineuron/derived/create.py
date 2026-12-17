@@ -15,11 +15,28 @@ def owner_tz(db):
 
 
 def set_owner_tz(db, tz):
-    """Keep the person's zone. ValueError (and nothing changed) if it is no IANA zone."""
+    """Keep the person's zone. ValueError (and nothing changed) if it is no IANA zone.
+
+    A derived stream that never knew the zone (`tz_from` 'default': UTC) takes it from its next window, and from then
+    on it is the person's: a later zone does not move it. Returns the names it moved. One that cannot be moved is
+    logged and left, and the others go on."""
     db.set_meta(OWNER_TZ, check_tz(tz))
+    moved = []
+    for row in db.get_active_derived():
+        if row["tz_from"] != "default":
+            continue
+        try:
+            if "tz" not in get(row["transform"]).defaults:  # a transform that does not cut days has no zone
+                continue
+            update(db, row["stream_name"], {"tz": tz})
+        except Exception as e:
+            logging.warning(f"Derived: {row['stream_name']} did not follow the zone {tz}: {e}")
+            continue
+        moved.append(row["stream_name"])
+    return moved
 
 
-def _inputs(inputs):
+def check_inputs(inputs):
     """The inputs as the storage keeps them, or ValueError."""
     if not isinstance(inputs, (list, tuple)):
         raise ValueError("inputs must be a list")
@@ -42,7 +59,7 @@ def create(db, transform, inputs, pubkey, stream_name, params=None, name="", des
     from the transform's defaults are stored, so a default that changes later changes this stream's too."""
     if not isinstance(stream_name, str) or not stream_name:
         raise ValueError(f"a derived stream needs a name, not {stream_name!r}")
-    inputs = _inputs(inputs)
+    inputs = check_inputs(inputs)
     given = {} if params is None else params
     transform_ = get(transform)
     tz_from = "default"
@@ -52,10 +69,32 @@ def create(db, transform, inputs, pubkey, stream_name, params=None, name="", des
         elif owner_tz(db) is not None:
             given = {**given, "tz": owner_tz(db)}
             tz_from = "set"
-    whole = validate(transform, len(inputs), given)
-    stored = {k: v for k, v in whole.items() if k not in transform_.defaults or v != transform_.defaults[k]}
+    stored = _stored(transform_, validate(transform, len(inputs), given))
     db.add_derived(stream_name, transform, inputs, stored, tz_from, pubkey, trigger=transform_.trigger,
                    name=name, description=description)
+    return db.get_derived(stream_name)
+
+
+def _stored(transform, whole):
+    """The params a row keeps: only those that differ from the transform's defaults."""
+    return {k: v for k, v in whole.items() if k not in transform.defaults or v != transform.defaults[k]}
+
+
+def update(db, stream_name, params):
+    """Change the params of the active derived stream `stream_name`, for the windows to come: the ones given are laid
+    over the stored ones, the whole is validated as at creation, and only what differs from the defaults is stored.
+    The cursor stays, so the next window is cut from where the last one ended, in the new zone. Returns the row.
+
+    LookupError for a stream that is no derived stream or was deleted, ValueError (nothing changed) for params that
+    are not an object or do not validate. A `tz` given makes the zone the person's (`tz_from` 'set'), also `UTC`;
+    any other param leaves where the zone came from. What was published stays as it was."""
+    row = db.get_derived(stream_name)
+    if row is None or not row["active"]:
+        raise LookupError(f"no derived stream named {stream_name!r}")
+    if not isinstance(params, dict):
+        raise ValueError(f"params must be an object, not {type(params).__name__}")
+    whole = validate(row["transform"], len(row["inputs"]), {**row["params"], **params})
+    db.set_derived_params(stream_name, _stored(get(row["transform"]), whole), "set" if "tz" in params else None)
     return db.get_derived(stream_name)
 
 
