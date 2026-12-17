@@ -146,8 +146,11 @@ class Follower:
 
 
 async def publisher(net, strfry, **limits):
-    """The publisher b, which has `strfry` as its relay (`relay`), and an app a linked to it."""
+    """The publisher b, which has `strfry` as its relay (`relay`), and an app a linked to it. `pipeS` is long unless a test gives it:
+    a wait that ends within a test's own time ended by what the test is about (EOSE, CLOSED, a drop, the relay moving), not by the
+    timer, which a slow machine would let win the race."""
     a = net.party()
+    limits.setdefault('pipeS', 30)
     limits.setdefault('relay', lambda: strfry.url if strfry else None)
     b = net.party(**limits)
     ch = await a.dial(b.key.pubkey)
@@ -401,7 +404,7 @@ class TestRelayRuns:
         assert app.ids() == [e['id']]
 
     async def test_a_closed_from_the_relay_in_answer_to_the_req_ends_the_wait_for_its_eose(self, net, strfry):
-        b, app = await publisher(net, strfry, pipeS=30)  # so that only the CLOSED can end the wait in time, not the timer
+        b, app = await publisher(net, strfry)
         strfry.refuse = 'error: too many filters'
         r = own(b, 's1', 1, T0 + 1)
         b.record(r)
@@ -679,7 +682,7 @@ class TestRelayStoppedOrDropping:
         other = await FakeRelay().start()
         try:
             at = {'url': strfry.url}
-            b, app = await publisher(net, None, relay=lambda: at['url'], pipeS=30)  # only the move can end the wait in time
+            b, app = await publisher(net, None, relay=lambda: at['url'])
             strfry.delay = 30  # never answers the EOSE
             r = own(b, 's1', 1, T0 + 1)
             b.record(r)
