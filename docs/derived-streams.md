@@ -428,17 +428,45 @@ makes them: the point of each, that the raw stream has no prediction stream of i
 
 ## Run live
 
-A neuron started from the worktree (neuron-lite, worker mode, its own config, data and wallet; Ingest's directory
-unreachable, so the rows were seeded: a made-up Ingest key, its `owntracks-ab-location` subscription, 82 OwnTracks
-points over a partial first day, 12 whole days of which one silent, and today's morning). On its first reconcile it made
-`owntracks-ab-km-per-day` and its `_pred` (private) through `_networkIngestAsk`, the loop's first pass published 12
-values, one per whole day, each dated and rounded by its window end, the first partial day skipped, the silent day 0.0,
-and made one forecast (the last window's, in the predictions table, kept here). The 12 stored values equal a second
-computation of the same days made apart from the transform (consecutive-fix distances, haversine and equirectangular).
-That run's engine could not open its database (`/Satori`: the run's setting, not the code), so the forecast was the
-echo fallback, not the engine's. The check of what the neuron sent to a relay, from the relay's side, is not made yet.
+A neuron started from the worktree by `scripts/users-neuron.sh` (neuron-lite, worker mode, its own config, data and
+wallet; the engine's database and models in its own `data` and `models`; live Central and the two live relays; Ingest's
+directory unreachable on purpose, so the rows were seeded: a made-up Ingest key, its `owntracks-ab-location`
+subscription, 82 OwnTracks points over a partial first day, 12 whole days of which one silent, and today's morning). On
+its first reconcile it made `owntracks-ab-km-per-day` and its `_pred` (private) through `_networkIngestAsk`, the loop's
+first pass published 12 values, one per whole day, each dated and rounded by its window end, the first partial day
+skipped, the silent day 0.0, and made one forecast: the engine's (log `prediction #8 for owntracks-ab-km-per-day
+(engine)`; the stable model was the StarterAdapter, which is the last value, while the pilot, upgraded to XgbAdapter,
+waited in the training queue), 14.09, the last window's value, kept in the predictions table and unpublished. The 12 stored values equal a second computation
+of the same days made apart from the transform (consecutive-fix distances, haversine and equirectangular).
+
+Stopped and started again on the same data: still 12 values (seq 1 to 12), the same single forecast, the same cursor;
+no value, no prediction line, nothing published but the neuron's relay list (`next_due` is 2026-12-18 03:00 UTC, so
+nothing was due). The loop logs only a skip or a failure, so a pass that finds nothing due leaves no line; no Derived
+warning or error was logged in either run.
+
+From the relays' side (`REQ {"authors": [the neuron's key], "limit": 500}` to both, since the start of the run and from
+the beginning of time, the secret read in code and not printed): each holds 11 events by the neuron's key, ten kind
+34601 (the `<name>_pred` of Central's ten predicted streams, seq 1, the engine's forecasts) and one kind 10002 (its
+relay list). The raw JSON of each of the 22 holds none of `owntracks`, `km-per-day`, `km_per_day`, `Km per day`, the
+plain names of the phone's two streams and their `_pred`s, the labels `ingest.label` gives for the four, or the Ingest
+key; the control, `temp_beijing` (a Central stream it does publish a `_pred` of), is found in one event of each relay.
+The log agrees: 22 `published` lines over both runs (ten `_pred`s and the relay list, each to two relays), none names
+the phone's streams. The first launch of this worktree, which ran with no engine, had published echo forecasts of those
+ten under the same key; they are no longer on either relay (the key's events from the beginning of time are these 11).
+
+The Pub/Sub page (`/p2p`) lists `Km per day of ab` (Original, 24h, Free, seq 12, Active) and `Predictions for Km per day
+of ab`. It does not say private: no publication row draws its privacy, and `GET /api/network/publications` says
+`"privacy": "private"` for both. Showing it, and the stream's source, is sitting 4's page.
 
 ## Not verified, and why it is safe to build anyway
 
-How many points a stationary day gives, and how StreamModel reads cadence from timestamps. Each is one constant or one
-test in sitting 3, and none changes a table.
+- A real phone's points: how many a stationary day gives, and a real day's gaps against `quiet_days`. The seeded points
+  are made up (about seven a day).
+- The engine's forecast once it has trained on more days: the live stream had 12 values, so the forecast was the
+  StarterAdapter's (the last value); the cadence from the timestamps is pinned by test (ten daily values through the real
+  `_relayPredict`, also across a 25 h day) and showed a forecast live, nothing more.
+- Not run live, only tested (`tests/test_derived_wiring.py`): a pass at a later window (the next, 12-18 03:00 UTC), the
+  loop's wake from an ask answered by a real Ingest, a time-zone update, a DST day.
+- The routes and the page (sitting 4).
+
+None changes a table: each is a constant, a test, or the sitting-4 routes and page over the tables as they are.
