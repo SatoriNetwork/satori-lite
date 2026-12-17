@@ -2707,7 +2707,8 @@ def register_routes(app):
     @login_required
     def api_network_subscribe():
         """Subscribe to a datastream."""
-        from satorineuron.network_db import getMaxTotalStreams
+        from satorineuron.network_db import (
+            getMaxTotalStreams, PRIVATE, PUBLIC)
         startup = get_startup()
         if not startup:
             return jsonify({'error': 'Startup not initialized'}), 503
@@ -2716,6 +2717,9 @@ def register_routes(app):
             return jsonify({'error': 'Missing stream_name or nostr_pubkey'}), 400
         stream_name = data['stream_name']
         nostr_pubkey = data['nostr_pubkey']
+        privacy = data.get('privacy')
+        if privacy is not None and privacy not in (PUBLIC, PRIVATE):
+            return jsonify({'error': "privacy must be 'public' or 'private'"}), 400
         # Combined per-neuron cap on active publications + subscriptions.
         # Re-subscribing to an already active subscription is a no-op.
         if not startup.networkDB.is_subscribed(stream_name, nostr_pubkey):
@@ -2734,6 +2738,20 @@ def register_routes(app):
              if s.get('stream_name') == stream_name and s.get('nostr_pubkey') == nostr_pubkey),
             None)
         price_per_obs = int((server_stream or {}).get('price_per_obs') or 0)
+        # What is kept of the stream: what discovery lists for it, else what
+        # the page sent, else what an earlier subscription holds. A
+        # Resubscribe sends the keys only, and must not blank the rest: with
+        # no cadence the stream would never be seen as stale again.
+        earlier = next(
+            (s for s in startup.networkDB.get_all()
+             if s['stream_name'] == stream_name and s['provider_pubkey'] == nostr_pubkey),
+            None) or {}
+        # A paid channel names the stream, which a private one never does.
+        # A resubscribe that names no privacy is as private as it was.
+        if price_per_obs > 0 and (privacy or earlier.get('privacy', PUBLIC)) != PUBLIC:
+            return jsonify({'error': (
+                'A stream with a price cannot be subscribed to privately: a '
+                'paid channel names the stream. Subscribe to it as public.')}), 400
         if price_per_obs > 0:
             # Buy: the wallet opens a channel on Base (Unlock, gas), then the
             # subscription names it (satorineuron.market).
@@ -2746,14 +2764,6 @@ def register_routes(app):
                 startup.marketBuySync(server_stream, wallet_key)
             except Exception as e:
                 return jsonify({'error': str(e)}), 400
-        # What is kept of the stream: what discovery lists for it, else what
-        # the page sent, else what an earlier subscription holds. A
-        # Resubscribe sends the keys only, and must not blank the rest: with
-        # no cadence the stream would never be seen as stale again.
-        earlier = next(
-            (s for s in startup.networkDB.get_all()
-             if s['stream_name'] == stream_name and s['provider_pubkey'] == nostr_pubkey),
-            None) or {}
         given = lambda d: {k: v for k, v in (d or {}).items() if v not in (None, '')}
         stream = {
             'name': earlier.get('name') or '',
@@ -2766,6 +2776,9 @@ def register_routes(app):
             **given(server_stream),
             'stream_name': stream_name,
             'nostr_pubkey': nostr_pubkey,
+            # Set after the merges: a listing cannot make a stream public.
+            # None keeps what an earlier subscription holds.
+            'privacy': privacy,
         }
         if isinstance(stream['tags'], str):
             stream['tags'] = [t for t in stream['tags'].split(',') if t]
@@ -3017,6 +3030,7 @@ def register_routes(app):
     @login_required
     def api_network_data_source_get():
         """Return a single data source by stream_name."""
+        from satorineuron.network_db import PUBLIC
         startup = get_startup()
         if not startup:
             return jsonify({'error': 'Startup not initialized'}), 503
@@ -3030,6 +3044,7 @@ def register_routes(app):
         pubs = startup.networkDB.get_all_publications()
         pub = next((p for p in pubs if p['stream_name'] == stream_name), None)
         ds['price_per_obs'] = pub['price_per_obs'] if pub else 0
+        ds['privacy'] = pub['privacy'] if pub else PUBLIC
         tag_str = (pub or {}).get('tags') or ''
         ds['tags'] = [t for t in tag_str.split(',') if t]
         return jsonify({'data_source': ds})
@@ -3040,7 +3055,8 @@ def register_routes(app):
         """Create a new data source and its corresponding publication."""
         from satorineuron.classifications import (
             CLASSIFICATIONS, CLASSIFICATION_VALUES)
-        from satorineuron.network_db import getMaxTotalStreams
+        from satorineuron.network_db import (
+            getMaxTotalStreams, is_private, PRIVATE, PUBLIC)
         startup = get_startup()
         if not startup:
             return jsonify({'error': 'Startup not initialized'}), 503
@@ -3048,15 +3064,43 @@ def register_routes(app):
         if not data or not data.get('stream_name'):
             return jsonify({'error': 'Missing stream_name'}), 400
         stream_name = data['stream_name']
+        # Privacy: 'public' or 'private', and none given keeps the stream's
+        # own. A private stream is predicted here and published nowhere, so it
+        # has no price (a buyer is a path out), and it is always predicted.
+        privacy = data.get('privacy')
+        if privacy is not None and privacy not in (PUBLIC, PRIVATE):
+            return jsonify({'error': "privacy must be 'public' or 'private'"}), 400
+        pubs = {p['stream_name']: p
+                for p in startup.networkDB.get_all_publications()}
+        pred_name = stream_name + '_pred'
+        existing = pubs.get(stream_name)
+        was_private = existing is not None and is_private(existing)
+        now_private = was_private if privacy is None else privacy == PRIVATE
+        try:
+            price_per_obs = int(data.get('price_per_obs', 0) or 0)
+        except (ValueError, TypeError):
+            price_per_obs = 0
+        if now_private and price_per_obs > 0:
+            return jsonify({'error': (
+                'A private stream has no price: it is kept on this neuron '
+                'and sold to no one.')}), 400
+        # A prediction stream of a prediction stream is no stream to make.
+        predicted = now_private and not stream_name.endswith('_pred')
+        if predicted:
+            # One prediction stream per name: taking it over would end the
+            # prediction of another provider's stream (api_network_predict).
+            if not startup.nostrPubkey:
+                return jsonify({'error': 'This neuron has no network key yet.'}), 400
+            if startup.networkDB.prediction_source(pred_name) not in (
+                    startup.nostrPubkey, None):
+                return jsonify({'error': (
+                    f'This neuron already predicts a stream named {stream_name} '
+                    'from another provider. Stop predicting that one first.')}), 400
         # Combined per-neuron cap on active publications + subscriptions.
         # Editing an already-active publication is allowed; net-new or
         # reactivated publications count toward the cap.
         # `_pred` streams are auto-generated by predictions and exempt.
         if not stream_name.endswith('_pred'):
-            existing = next(
-                (p for p in startup.networkDB.get_all_publications()
-                 if p['stream_name'] == stream_name),
-                None)
             is_new_or_reactivated = (
                 existing is None or not existing.get('active'))
             if is_new_or_reactivated:
@@ -3106,14 +3150,18 @@ def register_routes(app):
             headers=data.get('headers'),
             offset_seconds=offset)
         # Create corresponding publication
-        try:
-            price_per_obs = int(data.get('price_per_obs', 0) or 0)
-        except (ValueError, TypeError):
-            price_per_obs = 0
         # Paid streams are always encrypted on the wire (publish path encrypts
         # per-subscriber when price > 0, regardless of this flag), so persist
         # the truth in the announce metadata to keep readers from being misled.
         encrypted = bool(data.get('encrypted', False)) or price_per_obs > 0
+        if now_private and not was_private:
+            # What a public stream put on the relays comes down once: this one
+            # tombstone, forced because the stream is private by the time it
+            # runs. A deleted one was tombstoned when it was deleted.
+            for turning in (stream_name, pred_name):
+                row = pubs.get(turning)
+                if row and row['active'] and not is_private(row):
+                    startup.tombstonePublicationSync(turning, force=True)
         startup.networkDB.add_publication(
             stream_name=data['stream_name'],
             name=data.get('name', ''),
@@ -3121,7 +3169,22 @@ def register_routes(app):
             cadence_seconds=cadence or None,
             price_per_obs=price_per_obs,
             encrypted=encrypted,
-            tags=all_tags)
+            tags=all_tags,
+            privacy=privacy)
+        if privacy is not None:
+            # Whatever predicts this stream has its privacy. A public source's
+            # prediction stream is never removed: predicting it may be the
+            # user's own choice.
+            startup.networkDB.cascade_privacy(
+                stream_name, startup.nostrPubkey, privacy)
+        if predicted:
+            startup.networkDB.add_publication(
+                stream_name=pred_name,
+                name=f"Predictions for {data.get('name') or stream_name}",
+                cadence_seconds=cadence or None,
+                source_stream_name=stream_name,
+                source_provider_pubkey=startup.nostrPubkey,
+                privacy=PRIVATE)
         # If a URL is configured, immediately fetch and publish so the stream
         # is visible on relays without waiting for the next cadence cycle
         if url and parser_config:

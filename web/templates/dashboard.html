@@ -889,7 +889,21 @@
         cursor: not-allowed;
     }
     .ds-price-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.6rem;
         margin-bottom: 0.85rem;
+    }
+    .ds-price-row > .ds-price-inner { flex: 2 1 22rem; min-width: 0; flex-wrap: wrap; }
+    .ds-price-row > .ds-private { flex: 1 1 14rem; flex-wrap: nowrap; cursor: pointer; margin: 0; }
+    .ds-private .form-check-input { margin: 0; flex: none; }
+    .ds-private-text { display: flex; flex-direction: column; gap: 0.1rem; }
+    .ds-private-sub {
+        font-size: 0.68rem;
+        font-weight: 400;
+        text-transform: none;
+        letter-spacing: 0;
+        color: var(--text-muted);
     }
     .ds-price-inner {
         display: flex;
@@ -957,6 +971,7 @@
     }
     .ds-price-input-wrap {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
         gap: 0.45rem;
     }
@@ -2097,6 +2112,13 @@
                                         </div>
                                     </div>
                                 </div>
+                                <label class="ds-price-inner ds-private" for="dsPrivate">
+                                    <input type="checkbox" id="dsPrivate" class="form-check-input">
+                                    <span class="ds-private-text">
+                                        <span class="ds-price-label"><i class="material-icons">lock</i>Private</span>
+                                        <span class="ds-private-sub">Kept on this neuron, predicted, never published.</span>
+                                    </span>
+                                </label>
                             </div>
 
                             <!-- Classification -->
@@ -3883,6 +3905,7 @@
         document.getElementById('dsOffsetSeconds').value = '';
         resetPriceUnit();
         document.getElementById('dsPricePerObs').value = '0';
+        document.getElementById('dsPrivate').checked = false;
         document.getElementById('dsMethod').value = 'GET';
         document.getElementById('dsParserType').value = 'json_path';
         switchCadenceUnit('min');
@@ -3947,6 +3970,7 @@
             document.getElementById('dsOffsetSeconds').value = ds.offset_seconds != null ? ds.offset_seconds : '';
             resetPriceUnit();
             document.getElementById('dsPricePerObs').value = ds.price_per_obs || 0;
+            document.getElementById('dsPrivate').checked = (ds.privacy || 'public') !== 'public';
             const tags = ds.tags || [];
             const classValues = new Set(CLASSIFICATIONS.map(c => c.value));
             const classFromTags = tags.find(t => classValues.has(t)) || '';
@@ -4245,6 +4269,7 @@
                 parser_type: parserType,
                 parser_config: parserConfig,
                 price_per_obs: getPriceInSats(),
+                privacy: document.getElementById('dsPrivate').checked ? 'private' : 'public',
                 classification: classification,
                 tags: extraTags,
             })
