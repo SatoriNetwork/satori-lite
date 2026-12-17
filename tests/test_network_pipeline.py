@@ -1509,7 +1509,7 @@ class TestTombstone:
         ran_on = []
         done = threading.Event()
 
-        async def tombstone(stream_name, ConfigClass):
+        async def tombstone(stream_name, ConfigClass, force=False):
             ran_on.append(asyncio.get_running_loop())
             done.set()
         harness._tombstoneNow = tombstone
@@ -1943,3 +1943,382 @@ class TestOncePerDay:
             assert 0 <= hour < 24 and hour == start.StartupDag._networkPredictHour(harness)
             hours.add(hour)
         assert len(hours) == 24
+
+
+# ── Private streams ──────────────────────────────────────────────────
+# A private stream is predicted here and its values and predictions are never
+# published to a relay, announced, sent to a buyer or to Central. Each test
+# below shuts one path out (the paths: own-data.md, the neuron's side).
+
+@pytest.fixture
+def quiet(harness):
+    """The harness with every way out a mock that records its calls."""
+    harness.market = mock.MagicMock()
+    harness.market.deliver = mock.AsyncMock()
+    harness.market.listing.return_value = None
+    harness.server = mock.MagicMock()
+    harness.relay = mock.AsyncMock()
+    harness._networkClients['wss://r1'] = harness.relay
+    return harness
+
+
+def _nothing_left(h):
+    """No relay, buyer or Central was told anything."""
+    assert h.relay.method_calls == []
+    assert h.market.method_calls == []
+    assert h.server.method_calls == []
+
+
+def _subscribe_and_predict(h, name='gold', provider='pub123', privacy=None):
+    h.networkDB.subscribe({
+        'stream_name': name, 'nostr_pubkey': provider, 'cadence_seconds': 3600,
+        **({'privacy': privacy} if privacy else {})}, 'wss://r1')
+    h.networkDB.add_publication(
+        name + '_pred', source_stream_name=name, source_provider_pubkey=provider)
+
+
+def _own_and_predict(h, name='gold', privacy='private', **kw):
+    h.networkDB.add_publication(name, privacy=privacy, cadence_seconds=60, **kw)
+    h.networkDB.add_publication(
+        name + '_pred', source_stream_name=name,
+        source_provider_pubkey=h.nostrPubkey, privacy=privacy)
+
+
+def _pub(h, name):
+    return next(p for p in h.networkDB.get_all_publications()
+                if p['stream_name'] == name)
+
+
+class TestPrivateSubscription:
+
+    def test_a_value_is_saved_and_predicted_and_nothing_is_sent(self, quiet):
+        _subscribe_and_predict(quiet, privacy='private')
+        asyncio.run(quiet._networkProcessObservation(
+            make_observation('gold', 'pub123', '41.5')))
+        assert len(quiet.networkDB.get_observations('gold', 'pub123')) == 1
+        preds = quiet.networkDB.get_predictions('gold', 'pub123')
+        assert len(preds) == 1 and preds[0]['published'] == 0
+        assert _pub(quiet, 'gold_pred')['last_seq_num'] == 0
+        assert quiet._networkUnsent == {}
+        _nothing_left(quiet)
+
+    def test_a_public_one_beside_it_still_publishes(self, quiet):
+        _subscribe_and_predict(quiet, 'gold', privacy='private')
+        _subscribe_and_predict(quiet, 'silver')
+        asyncio.run(quiet._networkProcessObservation(
+            make_observation('gold', 'pub123', '41.5')))
+        asyncio.run(quiet._networkProcessObservation(
+            make_observation('silver', 'pub123', '23.5', event_id='e2')))
+        sent = [c.args[0].stream_name
+                for c in quiet.relay.publish_observation.call_args_list]
+        assert sent == ['silver_pred']
+        assert quiet.networkDB.get_predictions('silver', 'pub123')[0]['published'] == 1
+
+    def test_the_engine_keeps_its_prediction_and_does_not_publish_it(self, quiet):
+        _subscribe_and_predict(quiet, privacy='private')
+        asyncio.run(quiet._networkRunEngine('gold', 'pub123', DatastreamObservation(
+            stream_name='gold', timestamp=int(time.time()), value='42', seq_num=1)))
+        preds = quiet.networkDB.get_predictions('gold', 'pub123')
+        assert len(preds) == 1 and preds[0]['published'] == 0
+        _nothing_left(quiet)
+
+    def test_it_is_not_asked_for_by_name_on_a_relay(self, harness):
+        for name, privacy in (('gold', 'private'), ('bitcoin', 'public')):
+            harness.networkDB.subscribe({
+                'stream_name': name, 'nostr_pubkey': 'pub123',
+                'privacy': privacy}, 'ws://relay-a')
+        assert asyncio.run(harness._networkFollowed()) == [('pub123', 'bitcoin')]
+
+    def test_unsubscribing_tells_no_relay(self, quiet):
+        _subscribe_and_predict(quiet, privacy='private')
+        quiet.networkDB.unsubscribe('gold', 'pub123')   # the route does this first
+        asyncio.run(quiet._publishUnsubscribeNow('gold', 'pub123'))
+        _nothing_left(quiet)
+
+    def test_unsubscribing_from_a_public_one_still_tells_the_relays(self, quiet):
+        _subscribe_and_predict(quiet)
+        quiet.networkDB.unsubscribe('gold', 'pub123')
+        asyncio.run(quiet._publishUnsubscribeNow('gold', 'pub123'))
+        quiet.relay.unsubscribe_datastream.assert_called_once_with('gold', 'pub123')
+
+    def test_another_providers_stream_of_the_name_is_not_held_back(self, quiet):
+        _subscribe_and_predict(quiet, privacy='private')
+        quiet.networkDB.subscribe({
+            'stream_name': 'gold', 'nostr_pubkey': 'other'}, 'wss://r1')
+        asyncio.run(quiet._publishUnsubscribeNow('gold', 'other'))
+        quiet.relay.unsubscribe_datastream.assert_called_once_with('gold', 'other')
+
+
+class TestPrivateOwnStream:
+
+    def _publish(self, h, value='1.5', name='gold'):
+        return asyncio.run(h._networkPublishObservation(name, value))
+
+    def test_a_value_is_saved_and_predicted_and_sent_to_no_one(self, quiet):
+        _own_and_predict(quiet)
+        assert self._publish(quiet) == 0
+        rows = quiet.networkDB.get_observations('gold', quiet.nostrPubkey)
+        assert len(rows) == 1 and json.loads(rows[0]['value'])['value'] == '1.5'
+        preds = quiet.networkDB.get_predictions('gold', quiet.nostrPubkey)
+        assert len(preds) == 1 and preds[0]['published'] == 0
+        assert _pub(quiet, 'gold')['last_seq_num'] == 1
+        assert _pub(quiet, 'gold_pred')['last_seq_num'] == 0
+        assert quiet._networkUnsent == {}
+        _nothing_left(quiet)
+
+    def test_each_value_is_a_new_one(self, quiet):
+        _own_and_predict(quiet)
+        self._publish(quiet, '1.5')
+        self._publish(quiet, '1.6')
+        assert len(quiet.networkDB.get_observations('gold', quiet.nostrPubkey)) == 2
+
+    def test_a_buyer_is_never_delivered_to(self, quiet):
+        """A private stream has no price (the route refuses one), but a row
+        that did would still not reach the market."""
+        _own_and_predict(quiet, price_per_obs=5)
+        self._publish(quiet)
+        quiet.market.deliver.assert_not_called()
+
+    def test_a_public_one_beside_it_is_published_as_before(self, quiet):
+        _own_and_predict(quiet)
+        quiet.networkDB.add_publication('silver')
+        assert self._publish(quiet, '2', 'silver') == 1
+        assert _pub(quiet, 'silver')['last_seq_num'] == 1
+        quiet.relay.publish_observation.assert_called_once()
+
+    def test_a_data_source_fetch_keeps_it_and_counts_as_done(self, quiet):
+        _own_and_predict(quiet)
+        quiet.networkDB.add_data_source(
+            stream_name='gold', url='https://api.example.com/p',
+            cadence_seconds=60, parser_type='json_path', parser_config='price')
+        src = quiet.networkDB.get_active_data_sources()[0]
+        requests = mock.MagicMock()
+        requests.get.return_value = TestFetchDataSources._mock_response('{"price": "99"}')
+        with mock.patch.dict(sys.modules, {'requests': requests}):
+            assert asyncio.run(quiet._networkFetchOneDataSource(src)) is True
+        rows = quiet.networkDB.get_observations('gold', quiet.nostrPubkey)
+        assert json.loads(rows[0]['value'])['value'] == '99'
+        assert len(quiet.networkDB.get_predictions('gold', quiet.nostrPubkey)) == 1
+        _nothing_left(quiet)
+
+    def test_a_public_data_source_with_no_relay_is_still_not_done(self, harness):
+        harness.networkDB.add_publication('gold', cadence_seconds=60)
+        harness.networkDB.add_data_source(
+            stream_name='gold', url='https://api.example.com/p',
+            cadence_seconds=60, parser_type='json_path', parser_config='price')
+        src = harness.networkDB.get_active_data_sources()[0]
+        requests = mock.MagicMock()
+        requests.get.return_value = TestFetchDataSources._mock_response('{"price": "99"}')
+        with mock.patch.dict(sys.modules, {'requests': requests}):
+            assert asyncio.run(harness._networkFetchOneDataSource(src)) is False
+
+    def test_a_value_made_while_it_was_public_is_not_sent_again_after_it_flips(self, quiet):
+        quiet.market = None
+        quiet.networkDB.add_publication('gold')
+        down = quiet._networkClients['wss://r1'] = _Publishes(takes=False)
+        self._publish(quiet)
+        assert list(quiet._networkUnsent) == ['gold']
+        quiet.networkDB.add_publication('gold', privacy='private')
+        down.takes = True
+        down.sent.clear()
+        asyncio.run(quiet._networkResendUnsent())
+        assert down.sent == [] and quiet._networkUnsent == {}
+
+    def test_a_public_value_is_still_sent_again(self, quiet):
+        quiet.market = None
+        quiet.networkDB.add_publication('gold')
+        down = quiet._networkClients['wss://r1'] = _Publishes(takes=False)
+        self._publish(quiet)
+        down.takes = True
+        asyncio.run(quiet._networkResendUnsent())
+        assert down.sent == [1, 1] and quiet._networkUnsent == {}
+
+    def test_sending_stops_by_name_whatever_asks(self, quiet):
+        _own_and_predict(quiet)
+        obs = DatastreamObservation(
+            stream_name='gold', timestamp=1, value='1', seq_num=1)
+        assert asyncio.run(quiet._networkSend(obs, make_metadata('gold'))) == 0
+        quiet.networkDB.remove_publication('gold')     # a deleted one too
+        assert asyncio.run(quiet._networkSend(obs, make_metadata('gold'))) == 0
+        _nothing_left(quiet)
+
+    def test_it_is_not_announced_and_has_no_listing(self, quiet):
+        _own_and_predict(quiet)
+        quiet.networkDB.add_publication('silver')
+        asyncio.run(quiet._networkAnnouncePublications('wss://r1'))
+        announced = [c.args[0].stream_name
+                     for c in quiet.relay.announce_datastream.call_args_list]
+        assert announced == ['silver']
+        assert [c.args[0] for c in quiet.market.listing.call_args_list] == ['silver']
+
+    def test_its_prediction_is_not_announced_either(self, quiet):
+        _own_and_predict(quiet)
+        asyncio.run(quiet._networkAnnouncePublications('wss://r1'))
+        _nothing_left(quiet)
+
+
+class TestPrivateTombstone:
+
+    def _tombstone(self, h, name, **kw):
+        client = mock.AsyncMock()
+        h._networkConnect = mock.AsyncMock(return_value=client)
+        h._networkDisconnect = mock.AsyncMock()
+        h._neededRelays = lambda: set()
+        h.server = mock.MagicMock()
+        h.server.getRelays.return_value = []
+        h.networkDB.upsert_relay('wss://relay1')
+        asyncio.run(h._tombstoneNow(name, mock.MagicMock(), **kw))
+        return h._networkConnect, client
+
+    def test_a_public_stream_is_tombstoned_on_the_relays(self, harness):
+        harness.networkDB.add_publication('gold')
+        connect, client = self._tombstone(harness, 'gold')
+        connect.assert_called_once()
+        assert client.announce_datastream.call_args.kwargs == {'deleted': True}
+
+    def test_a_private_one_connects_to_nothing(self, harness):
+        harness.networkDB.add_publication('gold', privacy='private')
+        connect, client = self._tombstone(harness, 'gold')
+        connect.assert_not_called()
+        assert client.method_calls == []
+
+    def test_a_deleted_private_one_connects_to_nothing_either(self, harness):
+        """The routes soft-delete the row before they tombstone."""
+        harness.networkDB.add_publication('gold', privacy='private')
+        harness.networkDB.remove_publication('gold')
+        connect, client = self._tombstone(harness, 'gold')
+        connect.assert_not_called()
+
+    def test_the_flip_to_private_is_tombstoned_once_by_force(self, harness):
+        harness.networkDB.add_publication('gold', privacy='private')
+        connect, client = self._tombstone(harness, 'gold', force=True)
+        connect.assert_called_once()
+        assert client.announce_datastream.call_args.kwargs == {'deleted': True}
+
+    def test_the_sync_call_hands_force_on(self, harness):
+        import threading
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        got, done = [], threading.Event()
+
+        async def tombstone(stream_name, ConfigClass, force=False):
+            got.append(force)
+            done.set()
+        harness._tombstoneNow = tombstone
+        harness._networkSecretHex = 'aa' * 32
+        harness._networkLoop = loop
+        try:
+            harness.tombstonePublicationSync('gold')
+            assert done.wait(5)
+            done.clear()
+            harness.tombstonePublicationSync('gold', force=True)
+            assert done.wait(5)
+            assert got == [False, True]
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(5)
+            loop.close()
+
+
+class TestPrivateBasePredict:
+    """The daily on-chain direction of a satori-<chain>-<id> stream: a private
+    stream's is not sent."""
+
+    def _predict(self, h, monkeypatch, streams):
+        """Run submitBasePredictions with the chain stubbed; returns the
+        (game, direction, named) requests it submitted."""
+        import re
+        for stream_id, privacy in streams:
+            name = f'satori-8453-{stream_id}'
+            h.networkDB.subscribe({
+                'stream_name': name, 'nostr_pubkey': 'bridge',
+                **({'privacy': privacy} if privacy else {})}, 'wss://r1')
+            h.networkDB.add_publication(
+                name + '_pred', source_stream_name=name,
+                source_provider_pubkey='bridge')
+            h.networkDB.save_observation(
+                name, 'bridge', DatastreamObservation(
+                    stream_name=name, timestamp=int(time.time()),
+                    value='10', seq_num=1).to_json(), 'e' + name, 1, int(time.time()))
+            h.networkDB.save_prediction(name, 'bridge', value='11')
+        submitted = []
+
+        class Predictor:
+            def __init__(self, **kw): pass
+            def incoming_delegated_power(self, address): return 1
+            def already_predicted(self, address): return False
+            def game_for_stream(self, stream_id): return f'game{stream_id}'
+            def is_named(self, stream_id): return False
+
+        def parse(name):
+            m = re.match(r'satori-(\d+)-(\d+)$', name or '')
+            return (int(m.group(1)), int(m.group(2))) if m else None
+        chain = types.ModuleType('satorineuron.base_predict')
+        chain.BasePredictor = Predictor
+        chain.parse_base_stream = parse
+        chain.chain_direction = lambda *a, **k: 1
+        chain.named_allowed = lambda *a: True
+        chain.submit_batch = lambda predictor, key, requests, named: (
+            submitted.extend(requests) or '0xtx')
+        chain.evm_address_from_pubkey = lambda pubkey: '0x1'
+        chain.no_power_reason = lambda *a: ''
+        config = types.ModuleType('satorineuron.base_config')
+        config.base_config = lambda: {
+            'chainId': 8453, 'rpcUrl': 'r', 'engine': 'e', 'games': 'g',
+            'rewards': 'w'}
+        monkeypatch.setitem(sys.modules, 'satorineuron.base_predict', chain)
+        monkeypatch.setitem(sys.modules, 'satorineuron.base_config', config)
+        h._basePredictEnabled = lambda: True
+        h.walletManager = types.SimpleNamespace(
+            onchainAlias=types.SimpleNamespace(
+                ethAddress='0x1', account=types.SimpleNamespace(
+                    key=types.SimpleNamespace(to_0x_hex=lambda: '0xkey'))))
+        h.submitBasePredictions()
+        return submitted
+
+    def test_a_private_streams_direction_is_not_sent(self, harness, monkeypatch):
+        sent = self._predict(harness, monkeypatch, [(1, None), (2, 'private')])
+        assert [game for game, _, _ in sent] == ['game1']
+
+    def test_with_only_private_streams_nothing_is_submitted(self, harness, monkeypatch):
+        assert self._predict(harness, monkeypatch, [(2, 'private')]) == []
+
+
+class TestPrivateStreamAndCentral:
+    """A private stream's model predicts for here: its sink is 'relay', and
+    collectAndSubmitPredictions sends Central only the models whose sink is
+    Central."""
+
+    def test_its_prediction_is_never_queued_for_central(self, quiet):
+        import threading
+        from tests.test_relay_path import FakeStorage
+        engine = types.SimpleNamespace(
+            streamModels={}, storage=FakeStorage(),
+            pause=lambda *a, **k: None, resume=lambda *a, **k: None)
+        quiet.aiengine = engine
+        quiet._engineLock = threading.RLock()
+        quiet.ensureEngine = lambda: engine
+        quiet._centralStreamUuids = {}
+        quiet.walletManager = types.SimpleNamespace(wallet=None, alias=None)
+        _own_and_predict(quiet)
+        now = int(time.time())
+        for seq in range(1, 9):     # the history the model starts from
+            quiet.networkDB.save_observation(
+                'gold', quiet.nostrPubkey, DatastreamObservation(
+                    stream_name='gold', timestamp=now - 3600 * (9 - seq),
+                    value=100.0 + seq, seq_num=seq).to_json(),
+                None, seq, now - 3600 * (9 - seq))
+        asyncio.run(quiet._networkPublishObservation('gold', '109.0'))
+        assert len(engine.streamModels) == 1
+        model = next(iter(engine.streamModels.values()))
+        assert model.sink == 'relay'
+        model._pending_prediction = {
+            'stream_uuid': 'u', 'stream_name': 'gold', 'value': '110',
+            't1_value': None, 'observed_at': '0', 'hash': 'h'}
+        queued, flushed = [], []
+        engine.queuePrediction = lambda **kw: queued.append(kw['stream_uuid'])
+        engine.flushPredictionQueue = lambda: flushed.append(1)
+        quiet.collectAndSubmitPredictions()
+        assert queued == [] and flushed == []
+        _nothing_left(quiet)

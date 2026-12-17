@@ -910,3 +910,43 @@ class TestObservationSaving:
         # Observation should be saved from the freshness check
         rows = harness.networkDB.get_observations('btc-price', 'pub123')
         assert len(rows) == 1
+
+
+# ── Private subscriptions ────────────────────────────────────────────
+
+class TestPrivateSubscriptions:
+    """A hunt names each wanted stream to a relay (find_datastreams) and
+    subscribes by name (subscribe_datastream): neither is done for a private
+    subscription."""
+
+    @staticmethod
+    def _hunt(harness, names_and_privacy):
+        for name, privacy in names_and_privacy:
+            harness.networkDB.subscribe({
+                'stream_name': name, 'nostr_pubkey': 'pub123',
+                'cadence_seconds': 3600, 'privacy': privacy}, 'wss://relay1')
+        harness.server.getRelays.return_value = [{'relay_url': 'wss://relay1'}]
+        now = int(time.time())
+        client = make_mock_client(
+            streams=[make_metadata(n) for n, _ in names_and_privacy],
+            observations={n: make_observation(n, timestamp=now - 60)
+                          for n, _ in names_and_privacy})
+        connect = mock.AsyncMock(return_value=client)
+        harness._networkConnect = connect
+        harness._networkEnsureListener = mock.MagicMock()
+        harness._networkAnnouncePublications = mock.AsyncMock()
+        asyncio.run(harness._networkReconcile(mock_config_class()))
+        return connect, client
+
+    def test_only_a_private_subscription_connects_to_nothing(self, harness):
+        connect, client = self._hunt(harness, [('gold', 'private')])
+        connect.assert_not_called()
+        client.find_datastreams.assert_not_called()
+        client.subscribe_datastream.assert_not_called()
+
+    def test_a_public_one_beside_it_is_hunted_alone(self, harness):
+        connect, client = self._hunt(
+            harness, [('gold', 'private'), ('silver', 'public')])
+        assert client.find_datastreams.call_args.args[0] == [('pub123', 'silver')]
+        client.subscribe_datastream.assert_called_once_with(
+            'silver', 'pub123', payment_channel=None)

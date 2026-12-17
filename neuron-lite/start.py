@@ -15,6 +15,7 @@ from satorilib.server import SatoriServerClient
 from satorineuron import logging
 from satorineuron import config
 from satorineuron import VERSION
+from satorineuron.network_db import is_private
 from satorineuron.relay_manager import LocalRelayManager
 from satorineuron.relay_watch import RelayWatch
 from satorineuron.init.wallet import WalletManager, readWalletLink
@@ -846,7 +847,10 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         to, as (provider pubkey, stream name), so a relay sends those and
         not every stream of their provider."""
         subs = await asyncio.to_thread(self.networkDB.get_active)
-        streams = {(s['provider_pubkey'], s['stream_name']) for s in subs}
+        # A private subscription is not asked for by name: the name would
+        # tell the relay what this neuron reads.
+        streams = {(s['provider_pubkey'], s['stream_name'])
+                   for s in subs if not is_private(s)}
         # And central's streams a model takes as an input (_networkExploreOnce).
         publisher = (self._networkPlan or {}).get('publisher')
         if publisher:
@@ -1428,7 +1432,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             for pub in self.networkDB.get_active_publications():
                 source = pub.get('source_stream_name')
                 provider = pub.get('source_provider_pubkey')
-                if not source or not provider:
+                if not source or not provider or is_private(pub):
                     continue
                 parsed = parse_base_stream(source)
                 if not parsed:
@@ -1561,8 +1565,12 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             logging.info(
                 f'Network: prediction #{pred_id} for {stream_name} '
                 f'({method})', color='cyan')
-            # Publish prediction to all connected relays
             pred_stream = stream_name + '_pred'
+            # A private stream's prediction stays here, unpublished.
+            if await asyncio.to_thread(
+                    self.networkDB.is_private_publication, pred_stream):
+                return
+            # Publish prediction to all connected relays
             # One of central's streams: the prediction names the game it was
             # made by, so central counts it in that game's contests.
             game = (self._networkGame(stream_name)[0]
@@ -2053,6 +2061,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         publisher = self._networkPlan.get('publisher')
         pubs = [p for p in pubs
                 if not (publisher and p.get('source_provider_pubkey') == publisher)]
+        # A private stream is not announced, nor listed on the market.
+        pubs = [p for p in pubs if not is_private(p)]
         if not pubs:
             return
         for pub in pubs:
@@ -2106,7 +2116,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         caller should surface that as a warning rather than a success.
         """
         from satorilib.satori_nostr.models import (
-            DatastreamObservation, DatastreamMetadata)
+            DatastreamObservation, DatastreamMetadata, InboundObservation)
         pub = await asyncio.to_thread(
             lambda: next(
                 (p for p in self.networkDB.get_active_publications()
@@ -2117,6 +2127,21 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             return 0
         seq_num = await asyncio.to_thread(
             self.networkDB.mark_published, stream_name)
+        if is_private(pub):
+            # Kept here: saved and predicted as a stream read from a relay is,
+            # and sent to no relay, no buyer and not to central. Nothing is
+            # held for sending again.
+            await self._networkProcessObservation(InboundObservation(
+                stream_name=stream_name,
+                nostr_pubkey=self.nostrPubkey,
+                observation=DatastreamObservation(
+                    stream_name=stream_name,
+                    timestamp=int(time.time()),
+                    value=value,
+                    seq_num=seq_num),
+                event_id=None))
+            self._networkUnsent.pop(stream_name, None)
+            return 0
         ts = int(time.time())
         await asyncio.to_thread(
             self.networkDB.save_observation,
@@ -2165,7 +2190,14 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
     async def _networkSend(self, observation, metadata) -> int:
         """Send an observation to every connected relay at the same time, so
         a relay that hangs does not hold back the others. Returns how many
-        took it."""
+        took it.
+
+        A private stream goes to none, whatever asks (a value made while it
+        was public, sent again): the name is looked up here, a deleted row
+        included."""
+        if await asyncio.to_thread(
+                self.networkDB.is_private_publication, observation.stream_name):
+            return 0
         async def send(relay_url, client) -> int:
             try:
                 if await client.publish_observation(observation, metadata):
@@ -2188,6 +2220,11 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
     async def _networkResendUnsent(self) -> None:
         """Send again the values no relay took when they were published."""
         for stream_name, (observation, metadata) in list(self._networkUnsent.items()):
+            # One that turned private since is not sent, and not kept.
+            if await asyncio.to_thread(
+                    self.networkDB.is_private_publication, stream_name):
+                self._networkUnsent.pop(stream_name, None)
+                continue
             if await self._networkSend(observation, metadata):
                 if self._networkUnsent.get(stream_name, (None,))[0] is observation:
                     del self._networkUnsent[stream_name]
@@ -2229,7 +2266,13 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
     async def _publishUnsubscribeNow(
         self, stream_name: str, provider_pubkey: str
     ) -> None:
-        """Publish unsubscribe to all connected relays."""
+        """Publish unsubscribe to all connected relays. Not for a private
+        subscription: it would name the stream and its provider (a row
+        unsubscribed first reads private as well)."""
+        if await asyncio.to_thread(
+                self.networkDB.is_private_subscription,
+                stream_name, provider_pubkey):
+            return
         # A copy: relays come and go while this waits on each of them, and a
         # dictionary that changes under the loop would end it half way.
         for relay_url, client in list(self._networkClients.items()):
@@ -2243,9 +2286,13 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 logging.warning(
                     f'Network: unsubscribe publish failed on {relay_url}: {e}')
 
-    def tombstonePublicationSync(self, stream_name: str):
+    def tombstonePublicationSync(self, stream_name: str, force: bool = False):
         """Publish a tombstone (deleted) Kind 34600 announcement for a removed
         publication to all known relays. Does not wait for it.
+
+        force: for a publication turning private, which is tombstoned once,
+        as a delete would, though its row is private by the time this runs.
+        A private publication is not tombstoned otherwise (_tombstoneNow).
 
         Replaces the original announcement so other nodes stop discovering the stream.
         It runs on the network loop, as publishNowSync does: it connects and
@@ -2258,20 +2305,26 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         loop = getattr(self, '_networkLoop', None)
         if loop and not loop.is_closed():
             asyncio.run_coroutine_threadsafe(
-                self._tombstoneNow(stream_name, SatoriNostrConfig), loop)
+                self._tombstoneNow(stream_name, SatoriNostrConfig, force), loop)
             return
         def run():
             new_loop = asyncio.new_event_loop()
             try:
                 new_loop.run_until_complete(
-                    self._tombstoneNow(stream_name, SatoriNostrConfig))
+                    self._tombstoneNow(stream_name, SatoriNostrConfig, force))
             finally:
                 new_loop.close()
         threading.Thread(target=run, daemon=True).start()
 
-    async def _tombstoneNow(self, stream_name: str, ConfigClass):
-        """Connect to all known relays and publish a tombstone for stream_name."""
+    async def _tombstoneNow(self, stream_name: str, ConfigClass,
+                            force: bool = False):
+        """Connect to all known relays and publish a tombstone for stream_name.
+        A private publication never reached a relay, so it has none to
+        replace and no relay is connected to (a deleted row included)."""
         from satorilib.satori_nostr.models import DatastreamMetadata
+        if not force and await asyncio.to_thread(
+                self.networkDB.is_private_publication, stream_name):
+            return
         relay_urls = []
         try:
             server_relays = await asyncio.to_thread(self.server.getRelays)
@@ -2599,6 +2652,12 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         try:
             delivered = await self._networkPublishObservation(
                 stream_name, value)
+            if delivered == 0 and await asyncio.to_thread(
+                    self.networkDB.is_private_publication, stream_name):
+                logging.info(
+                    f'Network: data source {stream_name} kept locally '
+                    f'(private)', color='green')
+                return True
             if delivered > 0:
                 logging.info(
                     f'Network: data source {stream_name} published '
@@ -2884,6 +2943,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             for p in await asyncio.to_thread(self.networkDB.get_active_publications)
         }
         desired = [s for s in desired if s['stream_name'] not in my_pub_names]
+        # A private subscription is not hunted: a hunt names it to each relay.
+        desired = [s for s in desired if not is_private(s)]
         # With central's relay plan its streams arrive on the held relays,
         # so they are not hunted relay by relay.
         if self._networkPlanRelays() and self._networkPlan.get('publisher'):
