@@ -262,6 +262,56 @@ class TestLoopback:
         await until(lambda: [pc.connectionState for pc in peers.pcs] == ['closed'])
 
 
+DTLS_1_2 = 0xFEFD  # OpenSSL's DTLS1_2_VERSION (pyOpenSSL has no name for it)
+
+
+@pytest.fixture
+def caps(monkeypatch):
+    """Every maximum protocol version set on an OpenSSL context while the test runs, in a list."""
+    from OpenSSL import SSL
+    seen = []
+    real = SSL.Context.set_max_proto_version
+
+    def spy(self, version):
+        seen.append(version)
+        return real(self, version)
+    monkeypatch.setattr(SSL.Context, 'set_max_proto_version', spy)
+    return seen
+
+
+class TestDtls:
+    """cryptography 51 bundles OpenSSL 4.1, which offers DTLS 1.3 with a ClientHello of 1656 bytes; aiortc 1.15 reads each datagram
+    out of its BIO with bio_read(1500), so the hello is cut, the peer never answers and no link opens. Our peers cap DTLS at 1.2,
+    which every browser speaks for WebRTC. On cryptography 50 (OpenSSL 4.0) DTLS 1.2 is all there is, so only 51's run can fail
+    for the missing cap (test_a_link_of_two_plain_peers_opens_at_dtls_1_2); the cap itself is pinned on any version (the other two)."""
+
+    async def test_a_link_of_two_plain_peers_opens_at_dtls_1_2(self, stunPort):
+        a, b = RtcPeerConnection({'iceServers': []}), RtcPeerConnection({'iceServers': []})
+        try:
+            opened = asyncio.get_running_loop().create_future()
+            a.createDataChannel('x').on('open', lambda: opened.done() or opened.set_result(True))
+            await a.setLocalDescription(await a.createOffer())
+            await b.setRemoteDescription(a.localDescription)
+            await b.setLocalDescription(await b.createAnswer())
+            await a.setRemoteDescription(b.localDescription)
+            await asyncio.wait_for(opened, 10)  # aiortc's own two-peer link, as the core's tests make it, with no servers
+            assert [pc._pc.sctp.transport._ssl.get_protocol_version_name() for pc in (a, b)] == ['DTLSv1.2', 'DTLSv1.2']
+        finally:
+            a.close()
+            b.close()
+            await until(lambda: a.connectionState == b.connectionState == 'closed', 10)
+
+    async def test_each_peer_of_ours_caps_its_dtls_context_at_1_2(self, peers, caps):
+        follower, publisher = peers.party(), peers.party()
+        await follower.dial(publisher.key.pubkey)
+        assert caps == [DTLS_1_2, DTLS_1_2]  # one context a side, made when its DTLS starts
+
+    def test_the_cap_is_ours_alone_aiortcs_own_certificate_makes_an_uncapped_context(self, caps):
+        from aiortc.rtcdtlstransport import SRTP_AES128_CM_SHA1_80, RTCCertificate
+        RTCCertificate.generateCertificate()._create_ssl_context(srtp_profiles=[SRTP_AES128_CM_SHA1_80])
+        assert caps == []  # nothing patched on aiortc's classes: a plain RTCPeerConnection beside ours is as it was
+
+
 class TestRelayOnly:
     @staticmethod
     async def offer(pc):

@@ -18,6 +18,14 @@ answers it and carries nothing) could make none. So the wrapper always gives aio
 (the one that dials and the one that answers are the same class). It costs a direct path nothing: host and server-reflexive
 candidates are udp whatever the TURN url, and only the client-to-TURN leg rides tcp, for small Nostr messages.
 
+DTLS capped at 1.2. aiortc 1.15 reads each outgoing DTLS datagram out of its BIO with `bio_read(1500)`. cryptography 51's
+OpenSSL (4.1) offers DTLS 1.3, whose ClientHello is 1656 bytes (DTLS 1.2's is 173): the hello is cut, the peer never answers and
+no link opens, on any Python. So each connection of ours gets an aiortc certificate whose SSL context sets the maximum protocol
+version to DTLS 1.2, which every browser speaks for WebRTC. It is on our connections alone; aiortc's own classes are not patched.
+The one thing it rides is aiortc's `RTCPeerConnection.__certificates` (one RTCCertificate, which RTCDtlsTransport asks for the SSL
+context in `start()` through `RTCCertificate._create_ssl_context`): both are private to aiortc, which requirements.txt bounds
+below 1.16, and the tests (TestDtls) go red if either moves. Lift the cap when aiortc reads whole datagrams.
+
 Relay-only (`seam(relayOnly=True)`): aiortc has no ICE transport policy, aioice does. It is set on each connection's ICE
 connection before gathering starts, so only relayed candidates are made. aioice 0.10 (the image's Python 3.10) still gathers
 a server-reflexive candidate under that policy while aioice 0.15 does not, so a strict proof also gives an ICE list that
@@ -28,8 +36,11 @@ import logging
 from types import SimpleNamespace
 
 from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
+from aiortc.rtcdtlstransport import RTCCertificate
 
 log = logging.getLogger(__name__)
+
+DTLS_1_2 = 0xFEFD  # OpenSSL's DTLS1_2_VERSION: pyOpenSSL has no name for it
 
 _closing = set()  # the close tasks, held so that the loop's weak reference does not drop one half done
 
@@ -51,6 +62,15 @@ def tcpFirst(servers):
     return out
 
 
+class _Certificate(RTCCertificate):
+    """aiortc's certificate, whose SSL context (the one RTCDtlsTransport.start() asks it for) goes no higher than DTLS 1.2."""
+
+    def _create_ssl_context(self, *args, **kwargs):
+        ctx = super()._create_ssl_context(*args, **kwargs)
+        ctx.set_max_proto_version(DTLS_1_2)
+        return ctx
+
+
 def _servers(config):
     """aiortc's RTCIceServer list from a config {'iceServers': [...]}, each TURN server's tcp url first."""
     return [RTCIceServer(urls=s['urls'], username=s.get('username'), credential=s.get('credential'))
@@ -63,6 +83,7 @@ class RtcPeerConnection:
     def __init__(self, config, relayOnly=False):
         self.iceServers = _servers(config)  # what aiortc was given
         self._pc = RTCPeerConnection(RTCConfiguration(iceServers=self.iceServers))
+        self._pc._RTCPeerConnection__certificates[0] = _Certificate.generateCertificate()  # the DTLS cap (module docstring)
         self._loop = asyncio.get_running_loop()
         self._relayOnly = relayOnly
         self._closed = False
