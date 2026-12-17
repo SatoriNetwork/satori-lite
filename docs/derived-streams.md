@@ -1,0 +1,389 @@
+# Derived streams: raw data into what the engine predicts
+
+A stream computed from other streams, its output an ordinary publication of the neuron's. The first transform is
+`km_moved`: the kilometres a phone moved in a day, from its OwnTracks location points.
+
+Status: windows, `km_moved`, the registry, the storage and the runner are built and tested (`satorineuron/derived/`,
+`NetworkDB`, `tests/test_derived_*.py`). Not built: the wiring and the loop (sitting 3), the routes and the Pub/Sub
+page (sitting 4). Their sections below say "Not built" and are the design those sittings build.
+
+## The need
+
+A person who runs a neuron has streams that are not numbers (a phone's raw OwnTracks points). The engine predicts only
+numbers, one per time step. The neuron needs one structured way to turn the values of one or more streams into a
+number per time step, as a new stream of its own that then saves, predicts and stays private as every stream already
+does. Not a parser per source.
+
+## What shaped it
+
+1. A publication's `source_stream_name`/`source_provider_pubkey` means "this publication PREDICTS that stream".
+   `is_predicting`, `cascade_privacy`, `prediction_source`, the `_pred` announce metadata and the Pub/Sub "Original"
+   badge all read it. A derived stream must not use those columns: `is_predicting(raw_points, ...)` would turn true and
+   the engine would be fed raw JSON objects (it echoes them). Derivation gets its own tables.
+2. The private publish path (`_networkPublishObservation`, private branch) already does what a derived value needs:
+   `mark_published` for seq, `_networkProcessObservation` to save and predict, no relay. But it stamps the value
+   `timestamp=int(time.time())`. A backfilled value must carry its window's end, or the engine sees 200 values at one
+   instant. So three small parameters are added to existing functions (see Wiring).
+3. `observations.round` already exists as an idempotency key that `save_observation` checks first (made for the
+   bridge's on-chain rounds). A window is exactly that kind of key. No new idempotency mechanism.
+4. `observations` was indexed on `received_at`, not `observed_at` (a point's `tst`). A window is a range of
+   `observed_at`, so a backfill of N days would scan the stream N times. `idx_obs_observed` fixes it.
+5. Ingest's point: stream `owntracks-<device>-location`, value the whole OwnTracks object (`lat`, `lon`, `tst`, `acc`,
+   `batt`, ...), `seq_num = tst`, `observed_at = tst`. The relay keeps only the newest event per stream, so a neuron
+   that was down has lost those points for good (Ingest SPEC 3). A point lacks nothing else we need.
+
+## Tables
+
+```
+derived_streams
+  id              INTEGER PRIMARY KEY
+  stream_name     TEXT NOT NULL UNIQUE   -- the output publication's name
+  provider_pubkey TEXT NOT NULL          -- this neuron's key, the output's provider (see below)
+  transform       TEXT NOT NULL          -- registry name, 'km_moved'
+  params          TEXT NOT NULL          -- JSON, only what differs from the transform's defaults
+  tz_from         TEXT NOT NULL          -- 'set' (the zone is the person's) or 'default' (never known: UTC)
+  "trigger"       TEXT NOT NULL          -- 'day' now; 'value' and 'week' name the others
+  cursor          INTEGER                -- UTC end of the last window looked at; NULL before the first
+  active          INTEGER NOT NULL DEFAULT 1   -- soft delete, as publications and data_sources
+  created_at      INTEGER NOT NULL
+
+derived_inputs
+  derived_id      INTEGER NOT NULL REFERENCES derived_streams(id)
+  position        INTEGER NOT NULL       -- a transform may care which input is which
+  stream_name     TEXT NOT NULL
+  provider_pubkey TEXT NOT NULL
+  PRIMARY KEY (derived_id, position);  INDEX (stream_name, provider_pubkey)
+
+observations: + INDEX idx_obs_observed (stream_name, provider_pubkey, observed_at)
+```
+
+- `tz_from` is a column and not a param: params are validated against the transform's defaults, and "was this zone
+  ever the person's" is not one of them.
+- `provider_pubkey` is the key the output is published under. A derived stream can read another's output (an input is
+  a stream and a provider), so the privacy cascade needs to know which `(stream, provider)` an output is.
+- The index is made after the migration that adds `observed_at`, so a database from before that column opens.
+- The output also has a row in `publications` (no source columns, `cadence_seconds` 86400 as its label) and its `X_pred`
+  publication (source = the output, provider = this neuron's key, always private), as the data-source route makes one
+  for a private stream. So saving, `_pred`, `_networkRunEngine` and the private gates are the existing ones.
+- Inputs are a child table, not JSON, so "which derived streams read this stream" and the privacy rule are one query.
+
+Window state is only `cursor`. Nothing about an open window is kept anywhere, so a restart loses nothing.
+
+### NetworkDB
+
+`add_derived` (the output publication, then its `_pred`, then the row and its inputs: a crash in between leaves only
+a publication nothing derives; a removed name is reactivated with its cursor, so its windows go on with no gap and no
+repeat), `get_derived`, `get_active_derived`, `get_all_derived` (rows with `params` parsed and `inputs` in position
+order), `set_derived_cursor`, `set_derived_params(name, params, tz_from=None)` (the cursor stays), `remove_derived`
+(soft), `derived_privacy`, `has_round`, `observed_range(stream, provider, lo, hi, newest_first, limit)`.
+
+`observed_range` is the one read of points, `(observed_at, value)` with `lo <= observed_at < hi`: `DbSeries.points`,
+`before` and `after` are it with different arguments. A point with no `observed_at` is not read; two points in one
+second come in the order they were stored. Every shape of it goes through `idx_obs_observed` (a test reads the query
+plan of each).
+
+## The transform registry
+
+`satorineuron/derived/`: `base.py` (`Window`, `WAIT`, `Series`, `Transform` with its `validate`), `windows.py`
+(`check_tz`, `next_boundary`: the zone's day boundaries), `__init__.py` (the registry), `series.py` (`DbSeries`),
+`create.py`, `runner.py`, `km_moved.py`. Plain dict, no plugin machinery.
+
+```python
+@dataclass(frozen=True)
+class Window:            # half open [start, end), UTC epoch seconds
+    start: int; end: int; tz: str
+    known_until: int     # stored points up to here are final (the runner: now - grace); a silent day needs it
+
+class Series:            # what a transform may read; DbSeries backs it with networkDB
+    def points(self, start, end) -> list[tuple[int, Any]]   # (observed_at, value), by observed_at
+    def before(self, t, n=20)    -> list[tuple[int, Any]]   # newest n strictly before t, newest first
+    def after(self, t, n=1)      -> list[tuple[int, Any]]   # oldest n at or after t
+
+class Transform:
+    name: str; arity: int | None      # number of inputs; None: any
+    trigger: str                      # 'day'
+    defaults: dict                    # every param and its default
+    def validate(self, params: dict) -> dict          # ValueError on a bad one; returns the params whole
+    def window(self, win: Window, inputs: list[Series], params: dict) -> float | None | WAIT
+```
+
+A transform is a pure function of stored points and params: no clock, no DB, no network, so a recompute gives the same
+number, and a test is a list of tuples. `None` means no value for this window; `WAIT` means not decidable yet (later
+points could change it), the runner holds the cursor. The runner owns windows, the cursor, backfill, publishing and
+privacy. A transform owns only its number. Adding a transform = one file and one `register` line. A transform whose
+trigger is 'day' has a `tz` param.
+
+`DbSeries` returns the `value` of the envelope the neuron saved (`{"stream_name", "timestamp", "value", "seq_num"}`).
+A point that cannot be read (not JSON, no `value`, a NULL value) is still a point, with the value `None`: a page of
+the series stays a page, and a transform ignores it.
+
+## km_moved (the first)
+
+Input: one location stream. Param defaults: `tz` (see below), `acc_max_m` 100, `quiet_days` 3, `min_move_m` 20.
+
+For a window, take its points ordered by `tst`, preceded by the newest earlier point with a usable fix as the anchor.
+Usable: has `lat`/`lon` (finite, in range), and `acc` absent or a number from 0 to `acc_max_m` inclusive. Walk the
+usable points keeping an anchor and `last_seen`, the time of the newest usable fix, jitter included:
+
+- A point whose distance from the anchor is at most `max(anchor acc, its acc, min_move_m)` is jitter: it moves
+  nothing, the anchor stays (so a slow drift never sums up), and `last_seen` moves to it.
+- Otherwise, if the silence (its time minus `last_seen`) is at most `quiet_days` add the haversine distance (textbook,
+  mean radius 6371.0088 km); if longer the movement is unknown, add nothing. Either way it is the new anchor.
+- A segment belongs to the window of its later point, so a day's number needs no splitting at midnight, and a day with
+  one point has one segment (from the earlier day's last point).
+- The window's value is the sum of its segments, if at least one was known (jitter, or counted); a window with usable
+  points but no known segment (one point and no anchor, or only unknown movement) has no value, `None`: a day that
+  cannot be known is missing and not a 0.0. Rounded once, to 3 decimals.
+
+## What a silence is (the overnight case)
+
+Found in OwnTracks' own source and booklet (2026-12-17). Both apps' default mode is Significant changes, and in it a
+resting phone posts nothing new:
+
+- iOS: `monitoring_preference` is 1 (Significant) in the app's MQTT.plist. The booklet: reports on "significant
+  location changes only (>500m and at most once every 5 minutes)", and "if you don't move, no new location is
+  published - even if you don't move for hours". The one exception is the `p` ping, which the app's background refresh
+  task fires when iOS decides (`BGAppRefreshTaskRequest` with no `earliestBeginDate`; the booklet: "once in a while",
+  "issued randomly"). It is not a schedule: some nights give none.
+- Android: `DefaultsProvider` sets `monitoring` Significant, `locatorInterval` 60 s, `locatorDisplacement` 500 m, `ping`
+  15 min (WorkManager's floor). The ping worker re-publishes the last published location unchanged: its `tst` is the
+  old fix's time (`created_at` is the new one). Ingest keys a point by `tst`, so these repeats are dropped and a
+  resting Android stores nothing new either.
+
+So the silence is the normal signature of a phone at rest, and the move appears in the first point after it. A bound
+on how long a phone reports (the earlier `gap_seconds`, 12 h) is wrong for a phone that never reports at rest. What the
+bound must be is the longest silence that rest explains, past which "the phone was off or its data lost" is the likelier
+reading. That is `quiet_days`, the bound the silent-day rule also uses; two bounds for one belief would disagree. It is
+one constant, 3 days (259200 s): a quiet weekend in is Friday evening to Monday morning, about 60 h, and a long
+weekend still passes the next silent-day check; a week dark does not.
+
+The rule: a segment whose silence is at most `quiet_days` is a move that happened and counts (the 21:30 at home to
+10:00 at work 6 km away is 6 km); a longer silence makes the segment unknown, adds nothing and becomes the new anchor (a
+phone off for a week and on 3000 km away gives no spike). Edges are inclusive: exactly `quiet_days` counts, one second
+more does not. The silence is measured from the last usable fix, jitter included, not from the anchor: a phone that
+keeps posting from one place for five days is not "silent for five days", and its first real move counts. Unusable
+fixes (bad accuracy) do not break a silence: they are ignored whole.
+
+Silent days follow from the same belief and use the same bound. A window with no point: no usable fix before it means
+no value; with a later usable fix, 0.0 if the silence (that fix's time minus the last one before the window) is at most
+`quiet_days`, else no value; with no later fix known: no value once the silence known so far already exceeds
+`quiet_days` (`Window.known_until`, set by the runner to now minus grace), else `WAIT`. A window with points of which
+none is usable has no value. How many points a stationary day gives on a real phone, and whether `acc_max_m` 100 keeps
+them (significant-mode fixes are often cell or Wi-Fi based, with accuracies of hundreds of metres), is the one thing
+real data must set: both are constants. `acc_max_m` stays 100 (decided 2026-12-17: a dropped coarse fix loses no
+distance, since the anchor carries over it, while a kept one adds false km); it is set from the first week of real
+points, in the end-to-end task.
+
+## Time zone
+
+A param `tz` of the derived row, an IANA name, so a day is the person's calendar day. It comes from the person's
+browser (decided 2026-12-17): the "Show my code" page sends Intl's `timeZone` (sitting 4), and the neuron keeps it as
+its owner's zone: `derived.set_owner_tz(db, tz)` (ValueError for a name that is no zone, nothing changed) in the `meta`
+table under `owner_tz`, read by `derived.owner_tz(db)` (None until it is set). No `timezonefinder`: nothing is looked
+up from a point.
+
+`derived.create` picks the zone: a `tz` given in the params wins; else the owner's zone; else `UTC` and `tz_from`
+`'default'`. A given or an owner's zone is `tz_from` `'set'`, even when it is `UTC`. The owner's zone is copied at
+creation: a later change of it does not move a stream already made (the update route does, from the next window).
+Only the params that differ from the transform's defaults are stored, so a zone of `UTC` is not stored and `tz_from`
+says whether it was chosen.
+
+No stored point carries a zone. OwnTracks' booklet lists no `tzname` on a location, and neither app's source writes
+one (iOS `waypointAsJSON`, Android `MessageLocation`); the OwnTracks Recorder adds that field to its own records, and
+Ingest takes the phone's message, not the Recorder's. The neuron's own zone is not used (a container is UTC; the box
+may be elsewhere).
+
+It is the home zone, not followed while travelling: a flight does not recut days. Boundaries are "the next local
+midnight after the previous boundary in zone `tz`", so a changed `tz` takes effect from the next window, which is
+longer than 0 and at most 25 hours (the next midnight in the new zone is under a day away, a DST day adds an hour),
+with no gap and no overlap (the cursor is the previous boundary). A DST day is a 23 or 25 hour window the same way. A
+zone whose midnight does not exist that day (Havana, Beirut) uses the first instant of the local date; a midnight that
+happens twice (Havana's November) uses the first; a test pins each.
+
+## When it runs, and what a value costs
+
+`derived.run_pass(db, stream_name, now, publish, pubkey, grace=GRACE)` is one pass over one stream, and returns how
+many windows it went past (looked at and final). It re-reads the row, so a delete or a zone update that happens
+meanwhile is seen, and does nothing for a name that is not an active derived stream.
+
+1. The windows. From the cursor (NULL: from the next local midnight after the earliest stored point of any input),
+   each window is due when `end + grace <= now` (`GRACE` 3 h, so a phone's queued points that post on landing are in).
+   The transform is asked for each in order; `WAIT` stops the list.
+2. Computed first. All due windows are computed before one is published: only the last valued window is predicted, so
+   the pass has to know which that is, and a transform that raises then changes nothing (no value, no cursor move).
+3. Published in order. A window with a value goes through `publish(stream_name, value, *, timestamp, round_num,
+   predict)`, a sync callable (the neuron's private publish path: `mark_published`, save, ingest, forecast). Every
+   window but the last valued one has `predict=False` (the engine ingests it for training with no forecast), so a week
+   back costs one forecast.
+4. The cursor moves per window, so a failure keeps what was done. A window with no value (`None`) publishes nothing,
+   is final and moves the cursor. `WAIT` holds the cursor before it.
+5. The saved round is the proof. After each publish the runner asks `has_round`; if the round was not saved (the
+   real publish returns 0 for a private stream and for "not registered" alike) the pass stops with the cursor where
+   it was. A publish that raises propagates, cursor unmoved.
+6. The round guard. A window whose round is already saved (a crash between the save and the cursor) is skipped without
+   publishing, so seq is not bumped and nothing is forecast twice; the cursor moves past it.
+
+A stream held by `WAIT` or by a publish that saved nothing stays "due now": its cursor is still behind
+`next_boundary(cursor) + grace <= now` after the pass. The loop (sitting 3) must not spin on it.
+
+Cost of one value: one indexed range read of the window's points (a day of OwnTracks is 100 to 2000 rows), the
+transform, one `mark_published`, one save, one engine ingest and forecast through the private path. Once a day per
+stream, in `asyncio.to_thread`, no LLM, no network.
+
+### The loop (Not built: sitting 3)
+
+One task, `_networkDerivedLoop`, started in the network loop next to `fetch_task` and `explore_task` (`if
+derived_task is None or done()`). It is event-driven, not polling: it computes the earliest instant any active derived
+stream is due (`next boundary after cursor + grace`), sleeps until then (at most an hour), and an `asyncio.Event`
+wakes it early when a stream is created, updated or deleted (the web thread sets it with `run_coroutine_threadsafe`,
+as `announceNowSync` does). Nothing runs per point: the raw path (`_networkProcessObservation`) is unchanged, no
+hook, no lookup. The "each new value" trigger is a name in the `trigger` column and an interface slot, not built: none
+of the planned transforms (hours at home, left and back, km, sleep, spending, steps) needs it, they are all per day.
+
+## Timing and numbering
+
+- `timestamp` = `observed_at` = the window's END (UTC epoch). The value is dated when it became knowable, so the
+  engine's time order is the order it was learned; the value computed at 03:00 on the 17th for the 16th is dated 00:00
+  on the 17th (local). The forecast it returns is for the next value, the 17th. Spacing is 24 h (23 or 25 across DST),
+  so the engine's cadence comes from the data; the publication's `cadence_seconds` 86400 is the label only. How
+  StreamModel infers cadence from timestamps is not read: the first wiring test (sitting 3) feeds ten daily values
+  through `_relayPredict` and asserts a forecast, which pins it.
+- `seq` = the publication's own counter (`mark_published`), contiguous, as every publication. Windows are written only
+  in order and the cursor never goes back, so seq is monotonic with time.
+- Identity of a window = `round` column = the window end. `save_observation` already refuses a second row with the
+  same round, so a crash between the save and the cursor update re-computes that window and the save is a no-op; the
+  runner checks the round first so seq is not bumped for it.
+
+## Backfill
+
+Same code as the live pass. Cursor NULL: the first window starts at the next local midnight after the stream's FIRST
+stored point (the first, partial day is skipped: its number would be wrong, a window cannot be amended, and a wrong
+first value trains the model). Then every window whose `end + grace <= now` in order, from stored points. On
+creation, after the neuron was down, after a restart and after a long silence it is the same loop, so "missing" means
+after the cursor. A window looked at and found without a value (silent beyond `quiet_days`, unusable fixes) is final:
+points arriving later than its grace are not counted for it. The raw points stay whole. Counting starts at what the
+neuron stored: it cannot reach for points the relay already replaced.
+
+## Privacy
+
+The output publication is private if any input is private, or unknown (no subscription row for it, or for this
+neuron's own streams no publication row): fail closed. `NetworkDB.derived_privacy(inputs, pubkey)` returns `'public'`
+or `'private'`: private for any private input, any unknown input, no inputs, or a level it does not recognise. An
+input counts only with its own provider: a stream of another provider with a known name is unknown. An unsubscribed
+stream keeps the privacy it had.
+
+`add_derived` applies it at creation, and an output that was private never becomes public by a create: a delete then a
+create with public inputs keeps it private (only the user's own act on the output makes it public). The `_pred` is
+always private.
+
+Cascade. `cascade_privacy` is already called from `subscribe` and the data-source route. When a stream turns private
+(any level but `public`) it makes private every derived output reading it, soft-deleted ones included, and its `_pred`,
+and then what reads those, to any depth. It goes one way only: a stream turning public changes no derived output, for a
+person's km a day does not become public because a stream did; only the existing mirror (what predicts the stream
+takes its privacy) is as it always was. It returns the names it turned from public to private, so a caller can
+tombstone what a public output put on the relays. Not yet used by any caller: `subscribe` calls it inside NetworkDB
+and drops the list, and sitting 4's routes must tombstone what it names (compare the publications' privacy before and
+after for `subscribe`).
+
+A private output is never announced, sent to a relay or Central, and never priced (the data-source route's rules,
+unchanged, since no new publish path is added).
+
+## Auto-creation for Ingest (Not built: sitting 3)
+
+`_networkIngestAsk` already holds the rows of Ingest's key after every ask (hourly, and each minute after a new code).
+After it, for each active subscription of Ingest's key named `owntracks-<device>-location`, call `derived.ensure(...)`:
+if no `derived_streams` row exists at all for that (transform, input), create `owntracks-<device>-km-per-day` (the
+Ingest naming family) with its `_pred`, private, and wake the loop. If a row exists, active or deleted, do nothing: a
+deleted one stays deleted ("deletable as any publication"). Run on every ask rather than only when the stream is new:
+it is one query, it repairs a crash between subscribing and deriving, and `apply_answer`'s "changed" also names moved
+streams. It respects the 100 stream cap (skips and logs when full; at most 32 Ingest streams, so at most 32 of these).
+It needs no tap and no key.
+
+## Routes (Not built: sitting 4; login_required, JSON, like the data-source ones)
+
+- `GET /api/network/derived` (`?all=1` adds deleted): rows with `inputs`, `params`, `cursor`, `last_window_end`,
+  `values` (count of its observations).
+- `POST /api/network/derived` `{transform, inputs:[{stream_name, nostr_pubkey}], params?, name?, stream_name?}`:
+  `derived.create` (validates through the registry: arity, params, zone), plus the cap and the one-`_pred`-per-name
+  rule, wakes the loop. The auto-creation calls the same function. A delete then a create of the same name
+  reactivates the row with its cursor.
+- `POST /api/network/derived/update` `{stream_name, params}`: only validated params, only for the future windows (the
+  tz case: a person who moves, or a stream made before the neuron knew the zone); `set_derived_params` with `tz_from`.
+- Delete: the existing `POST /api/network/publication/remove` gets one line, `remove_derived(stream_name)`, next to
+  `remove_data_source`; the `_pred` and the tombstone it already handles. Observations and predictions stay, as for any
+  publication.
+- `GET /api/network/publications` annotates each row with `derived: {transform, inputs, tz}` (as the subscriptions
+  route annotates `ingest`), so the page needs no second call.
+
+## Pub/Sub page (Not built: sitting 4; no new page)
+
+The publications table's Source column shows `source_stream_name` for a `_pred` and a blue "Original" badge for
+anything else. For a derived row it shows `km_moved of owntracks-ab-location` instead; the "+ Add" class link and the
+drawer's Edit button (both for data sources) are hidden for it; Delete works as it is. The drawer gains one line: `days
+in Europe/London, through 16 Dec`, or `days in UTC: set your zone` while the zone was never known (`tz_from`:
+`default` or `set`). Its values table is the existing one (Observed At is the window end). "My life" comes later.
+
+## Edges
+
+| Case | What happens |
+|---|---|
+| No points in a day | The silent rule (What a silence is): with a later fix, 0.0 if the silence is at most `quiet_days`, else no value; with none yet, no value once the silence known so far exceeds `quiet_days`, else WAIT. |
+| One point in a day | One segment, from the last usable point before the day: counted if its silence is at most `quiet_days` and it is beyond jitter. |
+| A resting night (the overnight case) | Last point at home 21:30, next at 10:00 at work 6 km away: 12.5 h of silence, at most `quiet_days`, so the 6 km count on the day of the 10:00 point. |
+| Phone off for a week | Seven silent windows: no values (over `quiet_days`). The first point after: its silence is longer than `quiet_days`, so the segment is unknown, adds nothing and the point becomes the anchor; the day has a value only if it holds a known segment too, else none. No spike of thousands of km. |
+| Neuron down | Windows after the cursor are computed on the next pass from what was stored. Points the relay replaced while it was down are gone, so a half-down day undercounts. Not detectable from the points, accepted. |
+| Time zone change | Travel: nothing. A move: the update route, from the next window, which is up to 25 h; no gap, no overlap. A window that waited (WAIT) is cut again from the cursor in the zone it has now. |
+| DST day | A 23 or 25 hour window; the next local midnight rule. |
+| Two phones | Two location streams (`owntracks-<device>-...`, Ingest never interleaves them), two km streams, two predictions. A person's total is a later transform with two inputs; the registry's `arity` and `derived_inputs.position` already allow it. |
+| Duplicates | A repeated `tst` is dropped by `save_observation` already (seq = tst). Two points in one second keep one (the SPEC's known loss). A repeated position is jitter, 0 km. A window written twice: the `round` guard. |
+| Restart mid-window | Nothing is held for an open window; the cursor is on disk. A crash between save and cursor: the same window is recomputed and its save is refused by the round. |
+| Points arrive late | Within `grace` (3 h): counted. After: not counted for a window already looked at; the raw stream keeps them. |
+| A point with a bad time or fix | `_safeEpoch`'s bounds; no `lat`/`lon` or `acc` over `acc_max_m`: ignored by the transform. A stored value that is not readable is a point with no value. |
+| An input unsubscribed | The loop finds no new points, the silent rule holds the cursor then moves it: no new values. The derived row, its history and `_pred` stay until deleted. |
+| A deleted stream | Does not run. Created again with the same name, it goes on from its cursor: no gap, no repeat. |
+| Raw JSON in `_pred` | Not possible: `_pred` of a derived stream is made from the derived output, which is a float. |
+
+## Wiring (Not built: sitting 3; the only edits to existing code)
+
+1. `_networkPublishObservation(stream, value, game=None, *, timestamp=None, round_num=None, predict=True)`: the private
+   branch stamps `timestamp or now`, passes `round_num` and `predict` on; the public branch uses `timestamp` in its
+   `save_observation`. Today's callers pass none: unchanged. `run_pass`'s `publish` is this wrapped in a sync callable.
+2. `_networkProcessObservation(obs, *, round_num=None, predict=True)`: `round_num` wins over the one it reads from a
+   dict value; `predict=False` takes the branch that ingests with no forecast.
+3. `_networkIngestAsk`: the `ensure` call after the rows. The network loop: the task.
+4. `NetworkDB`: done (see Tables).
+5. `requirements.txt`: `tzdata` (done; zoneinfo needs a zone database, the slim images may not have one).
+
+Everything else is in `satorineuron/derived/`: start.py gets about 40 lines, not logic.
+
+## Departures from the first decision, and why
+
+- **Not in `publications.source_*`** (finding 1): own tables. The decision said "an ordinary publication"; the output
+  still is one, only its derivation is kept apart.
+- **Only the day trigger is built.** The "each new value" trigger stays a name and an interface slot until a transform
+  needs it; every planned one is per day, and an unused hook on the hot raw path is debt.
+- **One-way privacy.** The decision said the existing cascade where it fits. It mirrors (an input turning public makes
+  the output public). For a derived value (a person's km a day) that never happens by a cascade: it ratchets private,
+  and only the user's own act on the output makes it public.
+- **"Every missing window" means after the cursor.** A window looked at without a value, or already written, is final;
+  a point later than its grace is not counted. Re-deriving old windows needs a recompute the user asks for, which is
+  not built.
+- **First partial day skipped, silent days by the rule above.** Both exist so a day that cannot be known is missing and
+  not a wrong number.
+- **Auto-creation on every ingest ask,** not only on a new stream (repairs itself).
+
+### Where the build differs from the design it began with
+
+- `derived_streams` has `tz_from` and `provider_pubkey` columns; the design's table list had neither.
+- There is no `derived_inputs_of`: `get_derived` carries the inputs. `observed_range` is one parameterized read behind
+  `points`, `before` and `after`.
+- The runner is `run_pass(db, stream_name, now, publish, pubkey, grace=GRACE)`, not `run_pass(db, row, now,
+  publish)`: it re-reads the row, and returns the number of windows it passed.
+- `cascade_privacy` returns the names it turned from public to private (it returned nothing).
+- The owner's zone lives in `derived/create.py` (`set_owner_tz`, `owner_tz`), over `meta`, so `network_db.py` still
+  loads on its own (`test_network_db.py` needs that).
+
+## Not verified, and why it is safe to build anyway
+
+How many points a stationary day gives, and how StreamModel reads cadence from timestamps. Each is one constant or one
+test in sitting 3, and none changes a table.
