@@ -14,9 +14,10 @@ from satorilib.wallet import EvrmoreWallet
 from satorilib.server import SatoriServerClient
 from satorineuron import logging
 from satorineuron import config
+from satorineuron import derived
 from satorineuron import ingest
 from satorineuron import VERSION
-from satorineuron.network_db import is_private
+from satorineuron.network_db import is_private, getMaxTotalStreams
 from satorineuron.relay_manager import LocalRelayManager
 from satorineuron.relay_watch import RelayWatch
 from satorineuron.init.wallet import WalletManager, readWalletLink
@@ -292,6 +293,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self._networkHeld = []
         self._networkWatch = RelayWatch()
         self._networkPlanLock = asyncio.Lock()
+        self._derivedWake = None  # the derived loop's (below) was bound to the previous loop
         self._networkListeners.clear()
         self._accessRequestListeners.clear()
         self._marketListeners.clear()
@@ -311,6 +313,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         fetch_task = None
         watch_task = None
         explore_task = None
+        derived_task = None
         next_relay_publish_at = 0.0
         published_relays = None
         try:
@@ -352,6 +355,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                         self._networkWatchLoop(SatoriNostrConfig))
                 if explore_task is None or explore_task.done():
                     explore_task = asyncio.create_task(self._networkExploreLoop())
+                if derived_task is None or derived_task.done():
+                    derived_task = asyncio.create_task(self._networkDerivedLoop())
                 if self.market is not None:
                     await self.market.pass_()
                 # Start the data source manager after the first reconcile
@@ -375,7 +380,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 # apart, so they do not all return to a relay in one moment.
                 await asyncio.sleep(3600 + random.uniform(0, 300))
         finally:
-            for task in (fetch_task, watch_task, explore_task):
+            for task in (fetch_task, watch_task, explore_task, derived_task):
                 if task is not None and not task.done():
                     task.cancel()
                     try:
@@ -986,6 +991,16 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             # The private relay lets Ingest's events in by its key, and
             # strfry reads its write policy only at start.
             self.localRelay.ensure_state_async()
+        try:
+            # The streams made of a phone's points (docs/derived-streams.md):
+            # on every ask, so a crash between subscribing and deriving is
+            # repaired, in the thread the database work belongs in.
+            if await asyncio.to_thread(
+                    derived.ensure, db, key, self.nostrPubkey,
+                    getMaxTotalStreams()):
+                self.derivedWakeSync()
+        except Exception as e:
+            logging.warning(f'Derived: streams of the phone not made: {e}')
         rows = [s for s in await asyncio.to_thread(db.get_all)
                 if key and s['provider_pubkey'] == key]
         relays = sorted({s['relay_url'] for s in rows if s['active']})
@@ -1059,6 +1074,86 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 self._networkIngestFollow, SatoriNostrConfig)
         return made
 
+    # ── Derived streams: private streams computed from others ────────────
+    # satorineuron.derived (docs/derived-streams.md). One task, started with
+    # the other network tasks: it asks the runner for each stream whose next
+    # window is due, sleeps till the soonest that is not (an hour at most),
+    # and is woken early when a stream is made.
+
+    DERIVED_HOUR = 3600
+
+    def derivedWakeSync(self) -> None:
+        """Wake the derived loop from any thread (a stream was made), so a
+        new stream's first values do not wait for the hour. Nothing when the
+        loop is not running: its first pass finds the stream."""
+        loop = getattr(self, '_networkLoop', None)
+        wake = getattr(self, '_derivedWake', None)
+        if loop is None or wake is None or loop.is_closed():
+            return
+        loop.call_soon_threadsafe(wake.set)
+
+    async def _networkDerivedLoop(self) -> None:
+        """A pass at once, then after each the time it says, or sooner when
+        woken. The wake is cleared before a pass, so one that comes during it
+        is not lost; a pass that fails is logged and waits the hour."""
+        wake = self._derivedWake = asyncio.Event()
+        while True:
+            wake.clear()
+            try:
+                delay = await self._networkDerivedOnce()
+            except Exception as e:
+                logging.error(f'Derived streams pass failed: {e}')
+                delay = self.DERIVED_HOUR
+            try:
+                await asyncio.wait_for(wake.wait(), delay)
+            except asyncio.TimeoutError:
+                pass
+
+    async def _networkDerivedOnce(self) -> float:
+        """One pass over the active derived streams: each whose next window is
+        due is run (derived.run_pass, in a worker thread: its reads and the
+        engine's forecast must not hold the loop), publishing through the
+        private path of _networkPublishObservation. Returns how long to sleep:
+        till the soonest window of any stream not due now, an hour at most. A
+        stream still due after the pass (held by a transform that must wait
+        for later points, a publish that saved nothing, one that raised) is
+        no reason to come back at once: it is asked again at the next wake or
+        hour."""
+        db = self.networkDB
+        loop = asyncio.get_running_loop()
+
+        def publish(stream_name, value, *, timestamp, round_num, predict):
+            return asyncio.run_coroutine_threadsafe(
+                self._networkPublishObservation(
+                    stream_name, value, timestamp=timestamp,
+                    round_num=round_num, predict=predict),
+                loop).result(timeout=600)
+
+        def due(name):
+            try:
+                return derived.next_due(db, name)
+            except Exception as e:
+                logging.warning(f'Derived: {name} is not scheduled: {e}')
+                return None
+
+        def work() -> float:
+            names = [r['stream_name'] for r in db.get_active_derived()]
+            now = int(self._utcNow().timestamp())
+            for name in names:
+                at = due(name)
+                if at is None or at > now:
+                    continue
+                try:
+                    derived.run_pass(db, name, now, publish, self.nostrPubkey)
+                except Exception as e:
+                    logging.warning(f'Derived: pass over {name} failed: {e}')
+            now = int(self._utcNow().timestamp())
+            later = [at - now for at in map(due, names)
+                     if at is not None and at > now]
+            return min([self.DERIVED_HOUR] + later)
+
+        return await asyncio.to_thread(work)
+
     def ensureBaseStreamsSync(self) -> None:
         """Non-blocking _networkEnsureBaseStreams from the web thread, so
         turning on 'predict base on-chain' subscribes right away instead of
@@ -1095,11 +1190,16 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             self._networkSubscribed.pop(relay_url, None)
             logging.info(f'Network: disconnected from {relay_url}', color='yellow')
 
-    async def _networkProcessObservation(self, obs):
+    async def _networkProcessObservation(
+            self, obs, *, round_num: Optional[int] = None,
+            predict: bool = True):
         """Save an observation to DB and run engine if predicting.
 
         This is the single processing path for all observations, whether
         received live from a relay listener or fetched during discovery.
+        `round_num` is the round it is saved under, in place of the one its
+        value carries; `predict=False` feeds the engine and makes no forecast
+        (a derived stream's earlier values, when a pass has several).
         """
         obs_json = (obs.observation.to_json()
                     if obs.observation else None)
@@ -1107,8 +1207,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         # is the idempotency key that survives republishes (see
         # save_observation). Ordinary scalar streams have none, so this stays
         # None for them.
-        round_num = None
-        if obs.observation and isinstance(obs.observation.value, dict):
+        if round_num is None and obs.observation and isinstance(
+                obs.observation.value, dict):
             candidate = obs.observation.value.get('round')
             if isinstance(candidate, int) and not isinstance(candidate, bool):
                 round_num = candidate
@@ -1126,10 +1226,11 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             predicting = await asyncio.to_thread(
                 self.networkDB.is_predicting,
                 obs.stream_name, obs.nostr_pubkey)
-            if predicting and not await asyncio.to_thread(
-                    self._networkPredictionDue, obs.stream_name, obs.nostr_pubkey):
-                # One of central's streams predicted today already: the value
-                # still feeds the model, with no forecast.
+            if predicting and not (predict and await asyncio.to_thread(
+                    self._networkPredictionDue, obs.stream_name, obs.nostr_pubkey)):
+                # One of central's streams predicted today already, or the
+                # caller asked for none: the value still feeds the model, with
+                # no forecast.
                 numeric_value = self._numericObservationValue(obs.observation.value)
                 if numeric_value is not None:
                     await asyncio.to_thread(
@@ -2229,9 +2330,16 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                     f'Network: announce failed {pub["stream_name"]}: {e}')
 
     async def _networkPublishObservation(self, stream_name: str, value,
-                                         game: Union[str, None] = None) -> int:
+                                         game: Union[str, None] = None, *,
+                                         timestamp: Optional[int] = None,
+                                         round_num: Optional[int] = None,
+                                         predict: bool = True) -> int:
         """Publish an observation to all connected relays. `game` is the
         game a prediction of one of central's streams is for (_networkGame).
+        A derived stream's value (satorineuron.derived) is dated `timestamp`
+        (the end of its window, not now), saved under `round_num` (the
+        window's identity), and forecast only if `predict`; a caller that
+        says none of these is as before.
 
         Returns the number of relays that accepted the publish. Zero means
         the seq_num advanced locally but nothing reached the network — the
@@ -2249,6 +2357,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             return 0
         seq_num = await asyncio.to_thread(
             self.networkDB.mark_published, stream_name)
+        ts = int(time.time()) if timestamp is None else timestamp
         if is_private(pub):
             # Kept here: saved and predicted as a stream read from a relay is,
             # and sent to no relay, no buyer and not to central. Nothing is
@@ -2258,19 +2367,19 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 nostr_pubkey=self.nostrPubkey,
                 observation=DatastreamObservation(
                     stream_name=stream_name,
-                    timestamp=int(time.time()),
+                    timestamp=ts,
                     value=value,
                     seq_num=seq_num),
-                event_id=None))
+                event_id=None), round_num=round_num, predict=predict)
             self._networkUnsent.pop(stream_name, None)
             return 0
-        ts = int(time.time())
         await asyncio.to_thread(
             self.networkDB.save_observation,
-            stream_name, self.nostrPubkey, str(value), None, seq_num, ts)
+            stream_name, self.nostrPubkey, str(value), None, seq_num, ts,
+            round_num)
         observation = DatastreamObservation(
             stream_name=stream_name,
-            timestamp=int(time.time()),
+            timestamp=ts,
             value=value,
             seq_num=seq_num,
             **({'game': game} if game else {}))

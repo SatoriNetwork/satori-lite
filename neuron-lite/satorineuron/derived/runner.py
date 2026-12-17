@@ -17,6 +17,26 @@ def _first_point(db, inputs):
     return min(firsts) if firsts else None
 
 
+def _start(db, row, tz):
+    """Where the next window of `row` begins: its cursor, else the first whole day after its first point (the first day
+    is partial: its number would be wrong, and cannot be amended). None while there is no point."""
+    if row["cursor"] is not None:
+        return row["cursor"]
+    first = _first_point(db, row["inputs"])
+    return None if first is None else next_boundary(first, tz)
+
+
+def next_due(db, stream_name, grace=GRACE):
+    """The UTC second at which the next window of `stream_name` is due (the end of the window plus `grace`, the test
+    `run_pass` makes), or None for a stream with no points yet, one that was removed and one that is unknown."""
+    row = db.get_derived(stream_name)
+    if row is None or not row["active"]:
+        return None
+    tz = validate(row["transform"], len(row["inputs"]), row["params"])["tz"]
+    start = _start(db, row, tz)
+    return None if start is None else next_boundary(start, tz) + grace
+
+
 def run_pass(db, stream_name, now, publish, pubkey, grace=GRACE):
     """Look at every window of `stream_name` due at `now` (its end + `grace` has passed), in order from the cursor, and
     publish the values. Returns how many windows it went past (looked at and final).
@@ -36,12 +56,9 @@ def run_pass(db, stream_name, now, publish, pubkey, grace=GRACE):
     params = validate(row["transform"], len(row["inputs"]), row["params"])
     tz = params["tz"]
     inputs = [DbSeries(db, i["stream_name"], i["provider_pubkey"]) for i in row["inputs"]]
-    start = row["cursor"]
+    start = _start(db, row, tz)
     if start is None:
-        first = _first_point(db, row["inputs"])
-        if first is None:
-            return 0
-        start = next_boundary(first, tz)  # the first day is partial: its number would be wrong, and cannot be amended
+        return 0
 
     windows = []  # (window, number or None)
     while True:
