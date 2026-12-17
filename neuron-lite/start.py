@@ -950,8 +950,16 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 keys=self._networkSecretHex,
                 relay_urls=[link.bridge.url],
                 follow_public=False))
+            # The bridge can give up, and so end the link, at either await below. A
+            # client's start() is running only once it returns, so the end made during
+            # it could not stop it: end the link again with the client now running (the
+            # loop's finally walks only the table), and start no listener on it.
             await link.client.start()
+            if self._networkLinks.get(provider) is not link:
+                return await self._networkLinkEnd(provider, link)
             await link.client.set_followed_streams(followed)
+            if self._networkLinks.get(provider) is not link:
+                return await self._networkLinkEnd(provider, link)
             link.task = asyncio.ensure_future(
                 self._networkListen(link.label, link.client))
             logging.info(f'Network: direct link to {link.label}', color='cyan')

@@ -535,13 +535,15 @@ async def dialer(neuron, rtc, monkeypatch):
     """The neuron with a Direct whose ICE servers answer, and a fake in place of the SatoriNostr a link makes (what it was made
     with, started, followed, stopped; `hears[provider]` is what it delivers). Links are closed after the test."""
     neuron._direct = ours(neuron, rtc)
-    world = SimpleNamespace(made=[], hears={}, failing=set(), starting={})  # starting[provider]: awaited with the client while start() runs
+    # starting[provider], following[provider]: awaited with the client while its start(), its set_followed_streams() runs
+    world = SimpleNamespace(made=[], hears={}, failing=set(), starting={}, following={})
 
     class Client:
         def __init__(self, config):
             self.config = config
             self.provider = config.relay_urls[0].rsplit('/', 1)[1]
-            self.started = self.stopped = False
+            self.started = self.stopped = self.running = False  # satorilib's: running only once start() has returned
+            self.listened = self.listening = 0  # listeners that began reading, and that are reading now
             self.follows = []
             world.made.append(self)
 
@@ -550,18 +552,28 @@ async def dialer(neuron, rtc, monkeypatch):
                 await world.starting[self.provider](self)
             if self.provider in world.failing:
                 raise RuntimeError('cannot start')
-            self.started = True
+            self.started = self.running = True
 
         async def stop(self):
+            if not self.running:
+                raise RuntimeError('Client is not running')  # as satorilib's, also while its start() has not returned
+            self.running = False
             self.stopped = True
 
         async def set_followed_streams(self, streams):
             self.follows.append(list(streams))
+            if self.provider in world.following:
+                await world.following[self.provider](self)
 
         async def observations(self):
-            for obs in world.hears.get(self.provider, []):
-                yield obs
-            await asyncio.Event().wait()
+            self.listened += 1
+            self.listening += 1
+            try:
+                for obs in world.hears.get(self.provider, []):
+                    yield obs
+                await asyncio.Event().wait()
+            finally:
+                self.listening -= 1
     monkeypatch.setattr(satorilib.satori_nostr, 'SatoriNostr', Client)
     world.of = lambda provider: next(c for c in world.made if c.provider == provider)
     yield world
@@ -899,20 +911,29 @@ class TestBackoff:
         drops, not_before = neuron._networkDirectBackoff[pub(1)]
         assert drops == 1 and 3590 <= not_before - time.monotonic() <= 3600
 
-    async def test_a_bridge_that_gives_up_while_its_client_is_still_starting_ends_the_link_all_the_same(self, neuron, dialer):
+    @pytest.mark.parametrize('during', ['start', 'follow'])
+    async def test_a_bridge_that_gives_up_while_its_client_is_still_starting_or_following_ends_the_link_all_the_same(
+            self, neuron, dialer, during):
         """The link is in the table before its client starts (nostr-sdk dials the bridge from start(), and the bridge can give up
-        on it from then on): a drop then finds the link to end."""
+        on it from then on): a drop then finds the link to end. satorilib's start() is running only when it returns, so the
+        stop the drop makes during it raises and is of no use: the client comes up running after it, and a link that is gone
+        from the table (the loop's finally walks only the table) must not be left with a client retrying a dead port and a
+        listener reading it."""
         self.failing(neuron)
         follow(neuron, pub(1), 'a')
         neuron._networkClients = {'ws://a': relay(pub(1))}
 
         async def refused_three_times(client):
             await knock(SimpleNamespace(bridge=SimpleNamespace(url=client.config.relay_urls[0])), 3)
-        dialer.starting[pub(1)] = refused_three_times
+        getattr(dialer, {'start': 'starting', 'follow': 'following'}[during])[pub(1)] = refused_three_times
         await dial_pass(neuron)
         client = dialer.of(pub(1))
         await until(lambda: neuron._networkLinks == {} and client.stopped)
+        await asyncio.sleep(0.05)  # a listener made after the drop would be reading by now
+        assert not client.running and client.listened == 0 and client.listening == 0
+        assert len(client.follows) == (0 if during == 'start' else 1)  # a link gone before its follow asks for nothing
         assert neuron._networkDirectBackoff[pub(1)][0] == 1
+        await refused(SimpleNamespace(bridge=SimpleNamespace(url=client.config.relay_urls[0])))
 
     async def test_two_failed_dials_do_not_end_it(self, neuron, dialer):
         self.failing(neuron)
