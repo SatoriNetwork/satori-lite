@@ -1547,13 +1547,23 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                             and obs.nostr_pubkey == self._networkPlan.get('publisher')):
                         self._networkWatch.delivered(
                             relay_url, obs.stream_name, obs.observation.timestamp)
-                    # The same value comes from every relay we hold. This check
-                    # and its record run with no await between them, so one copy
-                    # gets through; save_observation's own check runs in a thread,
-                    # where two copies arriving together could both look new and
-                    # the engine would predict twice. The last few seqs are
-                    # remembered, not only the last: a slower relay's copy of an
-                    # older value can arrive after a newer one was taken.
+                    # A private value is never written to the log, so whether
+                    # the stream is private is asked here, before the record
+                    # below and not after it: a copy waiting on this thread let
+                    # a newer value, recorded by another relay meanwhile, be
+                    # processed first.
+                    private = await asyncio.to_thread(
+                        self.networkDB.is_private_subscription,
+                        obs.stream_name, obs.nostr_pubkey)
+                    # The same value comes from every relay we hold. This check,
+                    # its record and the processing's start run with no await
+                    # between them, so one copy gets through and values are
+                    # processed in the order they get here; save_observation's
+                    # own check runs in a thread, where two copies arriving
+                    # together could both look new and the engine would predict
+                    # twice. The last few seqs are remembered, not only the last:
+                    # a slower relay's copy of an older value can arrive after a
+                    # newer one was taken.
                     if obs.observation is not None:
                         recent = self._networkRecentSeqs.setdefault(
                             (obs.stream_name, obs.nostr_pubkey), [])
@@ -1561,10 +1571,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                             continue
                         recent.append(obs.observation.seq_num)
                         del recent[:-8]
-                    # A private value is never written to the log.
-                    shown = '' if await asyncio.to_thread(
-                        self.networkDB.is_private_subscription,
-                        obs.stream_name, obs.nostr_pubkey) else (
+                    shown = '' if private else (
                         f' value={obs.observation.value if obs.observation else None}')
                     logging.info(
                         f'Network: received data from {relay_url} '

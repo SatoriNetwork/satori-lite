@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest.mock as mock
@@ -975,6 +976,40 @@ class TestFollowedStreams:
             await asyncio.gather(*(harness._networkListen(url) for url in harness._networkClients))
         asyncio.run(listen_on_all())
         assert processed == [('gold', 7), ('gold', 8)]
+
+    def test_a_slow_privacy_lookup_does_not_let_a_newer_value_be_processed_first(self, harness):
+        """The log line asks whether the stream is private, in a thread. That ask must not sit
+        between a value's record and its processing: the relay that recorded 7 waits on it while
+        the other relay, which skipped 7 as taken, records and processes 8. The first ask here
+        waits until a value has been processed, so a listener that records before it asks
+        processes 8 first, every time."""
+        self._subscribe(harness, 'gold')
+        processed = []
+        a_value_was_processed = threading.Event()
+        asks = []
+
+        async def process(obs):
+            processed.append(obs.observation.seq_num)
+            a_value_was_processed.set()
+            await asyncio.sleep(0.01)
+        harness._networkProcessObservation = process
+
+        def is_private(stream_name, pubkey):
+            asks.append(stream_name)
+            if len(asks) == 1:
+                assert a_value_was_processed.wait(5), 'no value was processed while the first ask waited'
+            return False
+        harness.networkDB.is_private_subscription = is_private
+
+        def copy(seq, relay):
+            return make_observation(stream_name='gold', seq_num=seq, event_id=f'evt{seq}-{relay}')
+        for n in ('a', 'b'):
+            harness._networkClients[f'ws://relay-{n}'] = _RelayOf([copy(7, n), copy(8, n)])
+
+        async def listen_on_all():
+            await asyncio.gather(*(harness._networkListen(url) for url in harness._networkClients))
+        asyncio.run(listen_on_all())
+        assert processed == [7, 8]
 
     def test_a_value_that_cannot_be_taken_does_not_end_the_listener(self, harness):
         """Nothing starts a listener again while its relay stays connected, so
