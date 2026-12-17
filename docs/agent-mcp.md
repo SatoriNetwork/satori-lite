@@ -1,8 +1,10 @@
 # An agent's access to the neuron
 
 A person's agent (Claude Code, through an MCP server) reads this neuron's own streams: which there are, what a stream
-holds, what the engine predicted and how those predictions have scored. This file is the neuron's side, as built
-(sitting 1 of the MCP server). The tests are `tests/unit/test_own_routes.py`.
+holds, what the engine predicted and how those predictions have scored; and logs a value to a private stream of the
+person's. This file is the neuron's side, as built (sittings 1 and 2 of the MCP server). The tests are
+`tests/unit/test_own_routes.py`, and `tests/test_network_db.py` for the two refusals the log shares with the routes that
+add a stream.
 
 ## The need
 
@@ -29,7 +31,31 @@ Panel routes (the usual `login_required`: the unlocked browser, no token):
 | `POST /api/agent-token` | `{token}` with `Cache-Control: no-store`; replaces any token before it |
 | `DELETE /api/agent-token` | `{issued: false}` (200 when there was none) |
 
-The panel itself (the "Connect my agent" button in the page) is sitting 2.
+## The panel
+
+The Pub/Sub page's Publications card has a "Connect my agent" button after "Show my code" (`web/templates/dashboard.html`,
+`#agentPanel`). It opens a panel that:
+
+- asks `GET /api/agent-token` on open and says whether a token is made ("No token yet: no agent can reach this neuron."
+  or "A token is made."); it is never shown the token, only the state;
+- makes one with the button (`POST`, "Make a token", "Make a new token" when one is made, with a note that a new token
+  cuts off the agent holding the old one) and shows, once, the token in a box and the line to type in a terminal on this
+  computer (below), each with a Copy button;
+- revokes with "Revoke the token" (`DELETE`), which empties the boxes;
+- holds the token only while it is open: closing the panel empties the token and the line off the page, and a reopened
+  panel asks again and shows no token. A failed request shows its words in red (`#agentError`).
+
+The line it gives, with the page's own address and the token it was just given:
+
+```
+claude mcp add satori -e SATORI_NEURON_URL=<page origin> -e SATORI_AGENT_TOKEN=<token> -- python /path/to/satori_mcp_server.py
+```
+
+`SATORI_NEURON_URL` and `SATORI_AGENT_TOKEN` are the two environment names the MCP server reads (sitting 3): the neuron's
+address and the token it sends as `Authorization: Bearer`. The panel is the one place that gives them; the server reads
+them from here. The path to the server is a placeholder the person fills in: sitting 3 fixes the server's file name.
+Seen at 1280 wide (dark) and 390 wide (light) in a neuron started from the worktree: the token and the line wrap in their
+boxes, the Copy buttons stay beside them, and the page does not scroll sideways.
 
 ## The wall
 
@@ -101,9 +127,53 @@ the open one. `error` is `value - actual` when both are numbers, else `null` (a 
 - `forecasts_with`: the engine's adapter for this stream (`XgbAdapter`, ...); `'last value'` when its model did not beat
   the last value (the forecast is the last value); `null` when that is not known (no engine yet, no model of this stream).
 
+## `POST /api/own/log`
+
+An agent's value into a private stream of the person's: `{"stream": "lunch", "value": "a burrito"}`, and `at` when it
+did not happen now. Behind the token like the reads. The first log to a name makes the stream and, with it, its `_pred`
+("Predictions for lunch", private, predicting the stream); every log after goes to the stream already there. The neuron
+saves the value and forecasts the next (echo until the engine has a model); the stream is private, so nothing leaves the
+neuron: no relay, no buyer, not Central. Code: `own_log` in `web/own.py`.
+
+Answer, 200, after the save (so a read after it sees the value): `{stream, seq, observed_at, created, private: true}`.
+`created` is true on the log that made the stream. A save that landed is a 200 whatever the engine did after it.
+
+**The body.** `stream`: the neuron's own rule, a text stripped of its edges, not empty, not ending `_pred`; no other rule
+on characters or length. `value`: a finite number, or text with something in it (not a list, an object, true/false, NaN,
+infinity or blank text). `at`: whole seconds since 1970 (`time.time()`'s), a number and not a bool, 0 or more, and at
+most 60 s ahead of the neuron's clock (`LOG_AHEAD`); left out, it is now. Milliseconds are refused as the future, with a
+sentence that asks "is it in milliseconds?".
+
+**What is refused.** Each is a 400 with a sentence an agent can act on, and writes nothing. In this order: the body is
+not a JSON object; no `stream`; a `_pred` name; no `value`; a bad `at`; then, for a name the neuron has a publication of:
+
+| the name is | refused because |
+|---|---|
+| deleted | the person chose that, so it is not made again: "Pick another name, or the person makes it again on the Pub/Sub page" |
+| a derived stream's | the neuron computes it (the derived check runs before the public one, so a derived stream is told it is derived) |
+| public | a value logged would go to the network |
+| a prediction of another stream | the neuron makes its values |
+| a data source with an address (`url`) | the neuron fetches its values from it; a data source with no `url` is a manual stream, and is logged to |
+
+then, for any name, one the neuron is subscribed to (it fills it); then, for a name with no publication, the two sentences
+the routes that add a stream say, from `network_db.stream_cap_refusal` (the combined publication and subscription cap) and
+`foreign_prediction_refusal` (the `_pred` already predicts another provider's stream of that name). Those two live in
+`satorineuron/network_db.py` and the subscribe, predict, data-source and derived routes say them through the same
+functions, so the words are one.
+
+**Other answers.** 503 "the neuron's network is not running" when it has no nostr key, or no network loop (`_networkLoop`
+is None), or the loop is closed or not running: it says so after the refusals above, and writes nothing. The wait for the
+save is `LOG_WAIT` 120 s (the engine may be training): past it, 504 "may still land: look at `/api/own/history`" before
+logging again. 500 "not saved" when nothing was saved and the wait did not run out. One log at a time (`_log_lock`): the
+sequence number read back after the save is the log's own.
+
+**No wallet.** The private publish needs the database, the neuron's key and the network loop, not the wallet, so it
+answers on a neuron no browser has unlocked (the test proves it, as for the reads). The loop is set at the top of its
+reconcile, before any call to Central, so a log works with Central unreachable: it was run so, with nothing reaching a
+relay.
+
 ## What is not built
 
-- `POST /api/own/log` (a value written by an agent) and the panel's button: sitting 2.
 - The MCP server itself, on the host (`mcp-server/`): sitting 3.
 - A confidence interval. The TimesFM adapter compiles with the continuous quantile head on, and `predictMany` keeps only
   the point forecast (`point, _ = model.forecast(...)`: the quantile forecast is dropped on that line). A quantile would be
