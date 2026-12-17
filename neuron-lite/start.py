@@ -148,6 +148,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self._networkClients: dict = {}  # relay_url -> SatoriNostr client
         self._networkSubscribed: dict = {}  # relay_url -> set of (stream_name, provider_pubkey)
         self._networkRecentSeqs: dict = {}  # (stream_name, provider_pubkey) -> seqs of the values last taken
+        self._networkProcessLocks: dict = {}  # (stream_name, provider_pubkey) -> the lock its values are processed under
         self._networkPlan: dict = {}  # central's relay plan for this neuron: relays (in order), keep, publisher
         self._centralStreamUuids: dict = {}  # stream name -> central's uuid of it (_backfillCentralHistory)
         self._networkExplored: Optional[dict] = None  # what is known of central's streams as inputs (_networkExploreOnce)
@@ -293,6 +294,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self._networkHeld = []
         self._networkWatch = RelayWatch()
         self._networkPlanLock = asyncio.Lock()
+        self._networkProcessLocks = {}  # a lock a value waited on was bound to the previous loop
         self._derivedWake = None  # the derived loop's (below) was bound to the previous loop
         self._networkListeners.clear()
         self._accessRequestListeners.clear()
@@ -1201,54 +1203,64 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         value carries; `predict=False` feeds the engine and makes no forecast
         (a derived stream's earlier values, when a pass has several).
         """
-        obs_json = (obs.observation.to_json()
-                    if obs.observation else None)
-        # Bridge streams carry the on-chain round inside the value object; it
-        # is the idempotency key that survives republishes (see
-        # save_observation). Ordinary scalar streams have none, so this stays
-        # None for them.
-        if round_num is None and obs.observation and isinstance(
-                obs.observation.value, dict):
-            candidate = obs.observation.value.get('round')
-            if isinstance(candidate, int) and not isinstance(candidate, bool):
-                round_num = candidate
-        is_new = await asyncio.to_thread(
-            self.networkDB.save_observation,
-            obs.stream_name,
-            obs.nostr_pubkey,
-            obs_json,
-            obs.event_id,
-            obs.observation.seq_num if obs.observation else None,
-            obs.observation.timestamp if obs.observation else None,
-            round_num)
-        # Run engine only if this is a new observation (not a duplicate)
-        if is_new and obs.observation:
-            predicting = await asyncio.to_thread(
-                self.networkDB.is_predicting,
-                obs.stream_name, obs.nostr_pubkey)
-            if predicting and not (predict and await asyncio.to_thread(
-                    self._networkPredictionDue, obs.stream_name, obs.nostr_pubkey)):
-                # One of central's streams predicted today already, or the
-                # caller asked for none: the value still feeds the model, with
-                # no forecast.
-                numeric_value = self._numericObservationValue(obs.observation.value)
-                if numeric_value is not None:
-                    await asyncio.to_thread(
-                        self._relayPredict, obs.stream_name, obs.nostr_pubkey,
-                        obs.observation, numeric_value, predict=False)
-            elif predicting:
-                await self._networkRunEngine(
-                    obs.stream_name,
-                    obs.nostr_pubkey,
-                    obs.observation)
-            # A paid delivery of a stream we buy: the alias's next voucher
-            if obs.paid and self.market is not None:
-                try:
-                    await self.market.received(
-                        obs.nostr_pubkey, obs.stream_name,
-                        obs.observation.seq_num)
-                except Exception as e:
-                    logging.warning(f'Market: paying for {obs.stream_name} failed: {e}')
+        # One value of a stream at a time: another relay's copy of the next
+        # value (the dedup took it) can arrive while this one is saved and
+        # predicted, and their saves and feeds to the model would race.
+        # Taken with no await before it, so the lock's queue is the order the
+        # values were recorded in.
+        key = (obs.stream_name, obs.nostr_pubkey)
+        lock = self._networkProcessLocks.get(key)
+        if lock is None:
+            lock = self._networkProcessLocks[key] = asyncio.Lock()
+        async with lock:
+            obs_json = (obs.observation.to_json()
+                        if obs.observation else None)
+            # Bridge streams carry the on-chain round inside the value object; it
+            # is the idempotency key that survives republishes (see
+            # save_observation). Ordinary scalar streams have none, so this stays
+            # None for them.
+            if round_num is None and obs.observation and isinstance(
+                    obs.observation.value, dict):
+                candidate = obs.observation.value.get('round')
+                if isinstance(candidate, int) and not isinstance(candidate, bool):
+                    round_num = candidate
+            is_new = await asyncio.to_thread(
+                self.networkDB.save_observation,
+                obs.stream_name,
+                obs.nostr_pubkey,
+                obs_json,
+                obs.event_id,
+                obs.observation.seq_num if obs.observation else None,
+                obs.observation.timestamp if obs.observation else None,
+                round_num)
+            # Run engine only if this is a new observation (not a duplicate)
+            if is_new and obs.observation:
+                predicting = await asyncio.to_thread(
+                    self.networkDB.is_predicting,
+                    obs.stream_name, obs.nostr_pubkey)
+                if predicting and not (predict and await asyncio.to_thread(
+                        self._networkPredictionDue, obs.stream_name, obs.nostr_pubkey)):
+                    # One of central's streams predicted today already, or the
+                    # caller asked for none: the value still feeds the model, with
+                    # no forecast.
+                    numeric_value = self._numericObservationValue(obs.observation.value)
+                    if numeric_value is not None:
+                        await asyncio.to_thread(
+                            self._relayPredict, obs.stream_name, obs.nostr_pubkey,
+                            obs.observation, numeric_value, predict=False)
+                elif predicting:
+                    await self._networkRunEngine(
+                        obs.stream_name,
+                        obs.nostr_pubkey,
+                        obs.observation)
+                # A paid delivery of a stream we buy: the alias's next voucher
+                if obs.paid and self.market is not None:
+                    try:
+                        await self.market.received(
+                            obs.nostr_pubkey, obs.stream_name,
+                            obs.observation.seq_num)
+                    except Exception as e:
+                        logging.warning(f'Market: paying for {obs.stream_name} failed: {e}')
 
     async def _networkCheckFreshnessBatch(self, client, streams) -> dict:
         """Whether each of a relay's streams is publishing, by its latest

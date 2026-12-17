@@ -50,6 +50,7 @@ def harness(monkeypatch):
         h._networkSubscribed = {}
         h._networkListeners = {}
         h._networkRecentSeqs = {}
+        h._networkProcessLocks = {}
         h._networkPlan = {}
         h._networkInputs = set()
         h._networkHeld = []
@@ -140,6 +141,45 @@ class TestProcessObservation:
         preds = harness.networkDB.get_predictions('btc-price', 'pub123')
         assert len(preds) == 1
         assert preds[0]['value'] == '42000'
+
+    def test_two_values_of_a_stream_are_processed_one_after_the_other(self, harness):
+        """Relay-a is on 7 when relay-b, which recorded 8 meanwhile, starts on it. The save of 7 is
+        slow, and waits here until 8 is saved: unserialized, 8 is saved and fed to the
+        model first. Serialized, 8 is not started until 7 is done, so the wait runs out."""
+        harness.networkDB.subscribe({
+            'stream_name': 'btc-price',
+            'nostr_pubkey': 'pub123',
+        }, 'wss://relay1')
+        harness.networkDB.add_publication(
+            'btc-price_pred',
+            source_stream_name='btc-price',
+            source_provider_pubkey='pub123')
+        saved, fed = [], []
+        eight_was_saved = threading.Event()
+        save_observation = harness.networkDB.save_observation
+
+        def slow_save(*args):
+            if args[0] != 'btc-price':   # the forecast's own save
+                return save_observation(*args)
+            seq = args[4]
+            if seq == 7:
+                eight_was_saved.wait(0.3)
+            is_new = save_observation(*args)
+            saved.append(seq)
+            if seq == 8:
+                eight_was_saved.set()
+            return is_new
+        harness.networkDB.save_observation = slow_save
+        harness._relayPredict = lambda name, pubkey, observation, value, predict=True: (
+            fed.append(observation.seq_num) or str(value))
+
+        async def both():
+            await asyncio.gather(
+                harness._networkProcessObservation(make_observation(seq_num=7, event_id='evt7')),
+                harness._networkProcessObservation(make_observation(seq_num=8, event_id='evt8')))
+        asyncio.run(both())
+        assert saved == [7, 8]
+        assert fed == [7, 8]
 
     def test_null_observation(self, harness):
         """Observation with None body still gets saved (as null value)."""

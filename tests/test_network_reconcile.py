@@ -51,6 +51,7 @@ def harness(monkeypatch):
         h._networkWatch = start.RelayWatch()
         h._networkUnsent = {}
         h._networkListeners = {}
+        h._networkProcessLocks = {}
         h._accessRequestListeners = {}
         h._marketListeners = {}
         h.market = None
