@@ -78,7 +78,9 @@ container listens on, which the `satori` command also publishes on the same port
 and the agent is told what to set. It tells the agent the container, the image, the restart policy and whether each of the
 neuron's code folders is baked into the image (an edit survives `docker restart` and is lost when the container is
 made again, by `satori restart`, `satori stop` or an update) or mounted from a folder on your computer (an edit
-lasts). It never prints the host folders of your wallet and config.
+lasts). It also tells the agent that a restarted neuron may take up to 10 minutes to answer (it waits out its last
+connection to the Satori Service first, and until then the tools say they could not reach it) and that `docker logs`
+shows it waiting. It never prints the host folders of your wallet and config.
 
 What it is, and is not: it gives the agent a permission in words. It changes nothing itself, and the neuron's keys
 (`/Satori/Neuron/wallet`, `/Satori/Neuron/config`) are named to the agent as never to be read. An agent that is

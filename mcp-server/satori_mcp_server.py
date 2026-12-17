@@ -270,7 +270,10 @@ def _instructions(container: str, image: str, policy: str, code: list) -> str:
     lines += ["",
               f"Read a file: docker exec {name} cat <file>. Change baked code: docker cp {name}:<file> out of the "
               f"container, edit it, docker cp it back. Mounted code is edited in its host folder. Then docker "
-              f"restart {name}, and call list_streams to see the neuron answer on the new code.", ""]
+              f"restart {name}, and call list_streams to see the neuron answer on the new code. Straight after a "
+              "restart the neuron may take up to 10 minutes to answer: it waits out its last connection to the Satori "
+              "Service first, and until then list_streams says it could not reach the neuron, which is not a break. "
+              f"docker logs {name} shows \"Server connected recently, waiting N minutes\" while it waits.", ""]
     if any(part["where"] == "baked" for part in code):
         lines.append(f"What lasts: an edit to baked code survives docker restart {name} and is lost when the "
                      "container is made again, which satori restart, satori stop and an update all do. Tell the "

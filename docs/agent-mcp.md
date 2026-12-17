@@ -230,7 +230,10 @@ only those two commands, as a list of arguments, never a shell. It returns `{ins
 container, image, restart policy and, for `/Satori/Neuron`, `/Satori/Engine`, `/Satori/web` and `/Satori/Lib/satorilib`,
 whether each is `baked` or `mounted` (a mount whose destination is the path or above it; one inside it, like config in
 `/Satori/Neuron`, does not count) with the host folder of a mounted one. `instructions` (under 3000 characters) says the
-agent may change the code, how to read, edit and restart it, what lasts (an edit to baked code survives `docker restart`
+agent may change the code, how to read, edit and restart it, that a restarted neuron may take up to 10 minutes to answer
+(a prod neuron waits out 10 minutes since its last connection to the Satori Service before its web page opens,
+`neuron-lite/start.py`, so until then `list_streams` says it could not reach the neuron; `docker logs` shows "Server
+connected recently, waiting N minutes" while it waits, and the wait stays: it protects the Service), what lasts (an edit to baked code survives `docker restart`
 and is lost by `satori restart`, `satori stop` and an update, so the agent tells the person; an edit to mounted code
 lasts), and never to read, copy or print `/Satori/Neuron/wallet` and `/Satori/Neuron/config`. The host folders of those two
 are never named. With no docker, no container, several, or a docker that errs, `facts.found` is false with a `reason` and

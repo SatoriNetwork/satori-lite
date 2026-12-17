@@ -58,6 +58,19 @@ def test_the_text_says_how_to_read_edit_and_restart_with_the_containers_name(run
     assert 'list_streams' in text                       # the way to see it back
 
 
+def test_the_text_says_a_restarted_neuron_may_take_up_to_ten_minutes_and_how_to_see_it_waiting(running):
+    """A prod neuron waits out 10 minutes since its last connection to the Satori Service before its web page answers
+    (neuron-lite/start.py: "Server connected recently, waiting N minutes"); until then list_streams cannot reach it."""
+    text = call('change_neuron_code').data['instructions']
+    assert 'up to 10 minutes' in text
+    wait = text[text.index('up to 10 minutes') - 200:text.index('up to 10 minutes') + 400]
+    assert 'docker restart satori-1' in text[:text.index('up to 10 minutes')]      # said after the restart it follows
+    assert 'could not reach' in wait.lower() and 'list_streams' in wait             # what the agent will see meanwhile
+    assert 'not a break' in wait.lower()                                            # and that it is not one
+    assert 'docker logs satori-1' in wait and 'waiting' in wait                     # how to see it wait
+    assert 'central' not in text.lower()                                            # the person's word is the Satori Service
+
+
 def test_the_text_says_exactly_what_lasts_an_edit_to_baked_code_survives_docker_restart_and_not_satori_restart(running):
     text = call('change_neuron_code').data['instructions']
     assert 'docker restart satori-1' in text
