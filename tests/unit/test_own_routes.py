@@ -11,9 +11,12 @@ import itertools
 import json
 import os
 import re
+import shutil
 import stat
+import subprocess
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -23,6 +26,7 @@ from satorineuron import ingest
 from satorineuron.network_db import NetworkDB
 from satorineuron.relay_ids import relay_uuid
 from tests.test_network_pipeline import harness  # noqa: F401  (a fixture: StartupDag's real methods, no wallet)
+from tests.unit.test_derived_page import function_source
 
 ME = 'pub_me'
 INGEST = 'pub_ingest'
@@ -942,3 +946,51 @@ def test_closing_the_panel_takes_the_token_off_the_page(page):
     body = page[page.index('function toggleAgentPanel'):]
     body = body[:body.index('\n    }\n')]
     assert "getElementById('agentToken').value = ''" in body and "getElementById('agentLine').value = ''" in body
+
+
+# ── The line the panel gives, and the note beside it ────────────────
+
+REPO = Path(__file__).resolve().parents[2]
+needs_node = pytest.mark.skipif(shutil.which('node') is None, reason="no node here to run the page's function")
+
+
+def panel_line(page, origin, token):
+    """The line the panel builds: the page's own agentLineFor, run in node with this page address and token."""
+    script = '\n'.join([f'const location = {{origin: {json.dumps(origin)}}};', function_source(page, 'agentLineFor'),
+                        f'console.log(JSON.stringify(agentLineFor({json.dumps(token)})));'])
+    done = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def repo_file(*path):
+    file = REPO.joinpath(*path)
+    if not file.exists():
+        pytest.skip(f'{file.name} is not in this checkout (the image has the code, not the docs)')
+    return file.read_text()
+
+
+@needs_node
+def test_the_line_runs_the_mcp_server_from_the_repo_with_uvx_and_has_nothing_to_edit(page):
+    line = panel_line(page, 'https://localhost:24601', 'satori-agent-abc')
+    assert line.startswith('claude mcp add satori -e SATORI_NEURON_URL=https://localhost:24601 '
+                           '-e SATORI_AGENT_TOKEN=satori-agent-abc -- uvx --from ')
+    assert 'git+https://github.com/SatoriNetwork/satori-lite#subdirectory=mcp-server' in line
+    assert line.endswith(' satori-mcp')
+    assert '/path/to' not in line and 'python ' not in line and 'satori_mcp_server' not in line
+
+
+def test_the_note_beside_the_line_says_it_needs_uv_and_git_and_has_nothing_to_edit(page):
+    shown = page[page.index('id="agentShown"'):page.index('id="agentToken"')]
+    note = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', shown))
+    assert re.search(r'\buv\b', note) and re.search(r'\bgit\b', note) and 'nothing to edit' in note
+    assert 'put the path' not in page
+
+
+@needs_node
+def test_the_doc_quotes_the_panels_line_once_and_the_readme_the_same_command(page):
+    line = panel_line(page, '<page origin>', '<token>')
+    doc = repo_file('docs', 'agent-mcp.md')
+    assert [l for l in doc.splitlines() if l.startswith('claude mcp add')] == [line]
+    command = line.split(' -- ', 1)[1]
+    assert command in repo_file('mcp-server', 'README.md')

@@ -2,9 +2,9 @@
 
 A person's agent (Claude Code, through an MCP server) reads this neuron's own streams: which there are, what a stream
 holds, what the engine predicted and how those predictions have scored; and logs a value to a private stream of the
-person's. This file is the neuron's side, as built (sittings 1 and 2 of the MCP server). The tests are
-`tests/unit/test_own_routes.py`, and `tests/test_network_db.py` for the two refusals the log shares with the routes that
-add a stream.
+person's. This file is the neuron's side (sittings 1 and 2 of the MCP server) and the server itself (sitting 3, "The MCP
+server" below). The neuron's tests are `tests/unit/test_own_routes.py`, and `tests/test_network_db.py` for the two refusals
+the log shares with the routes that add a stream; the server's are in `mcp-server/tests`.
 
 ## The need
 
@@ -48,12 +48,20 @@ The Pub/Sub page's Publications card has a "Connect my agent" button after "Show
 The line it gives, with the page's own address and the token it was just given:
 
 ```
-claude mcp add satori -e SATORI_NEURON_URL=<page origin> -e SATORI_AGENT_TOKEN=<token> -- python /path/to/satori_mcp_server.py
+claude mcp add satori -e SATORI_NEURON_URL=<page origin> -e SATORI_AGENT_TOKEN=<token> -- uvx --from "git+https://github.com/SatoriNetwork/satori-lite#subdirectory=mcp-server" satori-mcp
 ```
 
-`SATORI_NEURON_URL` and `SATORI_AGENT_TOKEN` are the two environment names the MCP server reads (sitting 3): the neuron's
-address and the token it sends as `Authorization: Bearer`. The panel is the one place that gives them; the server reads
-them from here. The path to the server is a placeholder the person fills in: sitting 3 fixes the server's file name.
+`SATORI_NEURON_URL` and `SATORI_AGENT_TOKEN` are the two environment names the MCP server reads: the neuron's address and
+the token it sends as `Authorization: Bearer`. The panel is the one place that gives them. The rest of the line is the same
+for everyone, so there is nothing in it to edit: `uvx` fetches `mcp-server/` from the repo's main branch, installs its two
+dependencies in an isolated environment and starts it. The person needs `uv` and `git` on the computer (Python comes with
+uv), and the panel's note says so.
+
+Why `uvx` and not a file on the host: the host has only the `satori` wrapper (`install.sh` curls that one file; the wrapper
+pulls the image), so there is no folder there to hold a server file and the line could not name one. Copying it out of the
+image takes three steps and leaves a stale copy; a `satori mcp` command edits the one file every person runs and bootstraps
+a venv inside it. `uvx` is one line, works with the image as it is, and always runs the repo's server. The page's own
+function builds the line and a test runs it in node and holds it equal to this one (and its command to the README's).
 Seen at 1280 wide (dark) and 390 wide (light) in a neuron started from the worktree: the token and the line wrap in their
 boxes, the Copy buttons stay beside them, and the page does not scroll sideways.
 
@@ -172,9 +180,63 @@ answers on a neuron no browser has unlocked (the test proves it, as for the read
 reconcile, before any call to Central, so a log works with Central unreachable: it was run so, with nothing reaching a
 relay.
 
+## The MCP server
+
+`mcp-server/satori_mcp_server.py`: runs on the person's computer, not in the neuron, over stdio only (the old server's HTTP
+mode, bound to every address with no password, is gone). FastMCP from `mcp` 1.30.0, pinned in `requirements.txt` (the 2.x
+line has no `mcp.server.fastmcp`), and `requests`. `pyproject.toml` makes it the package `satori-mcp` with one script, which
+is what `uvx` runs; its version is the module's `__version__` and its dependencies are `requirements.txt` (one source for
+each). The Dockerfile copies the folder to `/Satori/mcp-server`. The manual way to install it (clone, venv, `pip install`)
+and its tests are `mcp-server/README.md`. Its tests run against a stub neuron (plain and over TLS) and a stand-in
+`docker`, and `tests/unit/test_mcp_server_files.py` holds the Dockerfile's lines.
+
+**Five tools.** No tool takes a path, an address, a method or a file, and an argument a tool does not have is ignored, so
+nothing an agent passes reaches a route but the four.
+
+| Tool | Request | Arguments |
+|---|---|---|
+| `list_streams` | `GET /api/own/streams` | `kind` |
+| `stream_history` | `GET /api/own/history` | `stream`, `provider`, `limit`, `before` |
+| `stream_predictions` | `GET /api/own/predictions` | `stream`, `provider`, `limit` |
+| `log_value` | `POST /api/own/log` | `stream`, `value` (a number or text; a bool is refused by the schema, nothing sent), `at` |
+| `change_neuron_code` | none: `docker ps` and `docker inspect` | none |
+
+Each of the four makes one request with `Authorization: Bearer <token>` and gives the agent the neuron's answer whole.
+A refusal is an error result carrying the neuron's own `{error}` sentence; a 401 adds how to make a new token and never
+prints the token; an answer that is not a JSON object is said, not dumped. A redirect is never followed, so the token goes
+to the address in `SATORI_NEURON_URL` and nowhere else (no proxy and no `.netrc` are read either). Reads wait
+`SATORI_MCP_TIMEOUT` seconds (30); a log waits 130, past the neuron's `LOG_WAIT` of 120, and a timeout says the value
+may still land and to look at `stream_history`.
+
+**Settings**, read at each call, no others: `SATORI_NEURON_URL` (default `https://localhost:24601`: scheme, host and port,
+nothing else), `SATORI_AGENT_TOKEN` (blank: no request is made), `SATORI_NEURON_FINGERPRINT`, `SATORI_MCP_TIMEOUT`.
+
+**HTTPS.** The neuron's certificate is its own (self-signed: `web/tls.py`), so there is no authority to check it against.
+With `SATORI_NEURON_FINGERPRINT` set (the SHA-256 the neuron logs at start and `/remote-access` says how to read, any case,
+with or without colons) the connection is always pinned to it, loopback too: urllib3 checks that and nothing else, and a mismatch
+ends the handshake before a request, so the token is never sent. With none set, only `localhost` and a loopback address
+are trusted without it; any other address is refused before a connection, and `http://` to another address is refused
+(the token would cross the network in the clear). So a line made while browsing the neuron by its network address is
+refused at the first call until `SATORI_NEURON_FINGERPRINT` is set: the panel cannot know it, and the README says so.
+
+**`change_neuron_code`.** It finds the neuron's container by `docker ps --filter publish=<the port of SATORI_NEURON_URL>`
+(the container's own port, the same as the host's in the `satori` wrapper's `-p P:P`) and reads it with `docker inspect`:
+only those two commands, as a list of arguments, never a shell. It returns `{instructions, facts}`: `facts` has the
+container, image, restart policy and, for `/Satori/Neuron`, `/Satori/Engine`, `/Satori/web` and `/Satori/Lib/satorilib`,
+whether each is `baked` or `mounted` (a mount whose destination is the path or above it; one inside it, like config in
+`/Satori/Neuron`, does not count) with the host folder of a mounted one. `instructions` (under 3000 characters) says the
+agent may change the code, how to read, edit and restart it, what lasts (an edit to baked code survives `docker restart`
+and is lost by `satori restart`, `satori stop` and an update, so the agent tells the person; an edit to mounted code
+lasts), and never to read, copy or print `/Satori/Neuron/wallet` and `/Satori/Neuron/config`. The host folders of those two
+are never named. With no docker, no container, several, or a docker that errs, `facts.found` is false with a `reason` and
+the text says what to set. This is a permission in words: the server changes nothing, and an agent that may `docker exec`
+could read the key folders anyway, so the keys line is a rule and not a wall.
+
+**A limit.** A text value for `log_value` that is itself a JSON list, object or `null` (`"[1, 2]"`) is refused by the MCP
+library's own argument pre-parse, before the server runs. Other text, `"12"` included, is sent as text.
+
 ## What is not built
 
-- The MCP server itself, on the host (`mcp-server/`): sitting 3.
 - A confidence interval. The TimesFM adapter compiles with the continuous quantile head on, and `predictMany` keeps only
   the point forecast (`point, _ = model.forecast(...)`: the quantile forecast is dropped on that line). A quantile would be
   in the normalized units (the context's last value and step), so it would need `last + q * step` as the point does.
