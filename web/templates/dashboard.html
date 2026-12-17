@@ -821,7 +821,9 @@
     #ingestQrBox { background: #fff; padding: 8px; border-radius: 10px; line-height: 0; }
     #ingestQr { width: 260px; max-width: 100%; height: auto; image-rendering: pixelated; }
     .ingest-fields { flex: 1 1 260px; min-width: 0; }
-    .ingest-fields .form-control { font-family: var(--bs-font-monospace, monospace); }
+    /* the code's values are long and typed by hand on a phone: each wraps inside its box (anywhere), whole */
+    .ds-field.ingest-fields textarea.form-control { font-family: var(--bs-font-monospace, monospace); resize: none; overflow: hidden;
+        white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all; }
     .ingest-new { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; margin-top: 1rem; }
     .ds-form-header {
         display: flex;
@@ -2089,9 +2091,9 @@
                                     <a id="ingestOpenLink" class="btn btn-sm btn-primary mb-1" href="#">Open in OwnTracks</a>
                                     <p class="small text-muted">On the phone itself? Tap this instead of scanning.</p>
                                     <label for="ingestUsername">OwnTracks username</label>
-                                    <input id="ingestUsername" class="form-control mb-2" readonly onclick="this.select()">
+                                    <textarea id="ingestUsername" class="form-control mb-2" rows="1" readonly onclick="this.select()"></textarea>
                                     <label for="ingestPassword">OwnTracks password</label>
-                                    <input id="ingestPassword" class="form-control" readonly onclick="this.select()">
+                                    <textarea id="ingestPassword" class="form-control" rows="1" readonly onclick="this.select()"></textarea>
                                 </div>
                             </div>
                             <div class="ingest-new">
@@ -3950,6 +3952,7 @@
             document.getElementById('ingestOpenLink').href = data.link;
             document.getElementById('ingestUsername').value = data.username;
             document.getElementById('ingestPassword').value = data.password;
+            fitIngestFields();
         } catch (err) {
             error.textContent = 'No code could be made.';
         } finally {
@@ -3958,6 +3961,17 @@
     }
 
     function newIngestCode(btn) { return showIngestCode('/api/ingest/code/new', btn); }
+
+    // each value's box as tall as its wrapped text: one line where it fits, more at phone width
+    function fitIngestFields() {
+        ['ingestUsername', 'ingestPassword'].forEach(id => {
+            const box = document.getElementById(id);
+            if (!box.offsetParent) return;  // the panel is shut: nothing to measure
+            box.style.height = 'auto';
+            box.style.height = box.scrollHeight + 2 + 'px';  // + the border
+        });
+    }
+    window.addEventListener('resize', fitIngestFields);
 
     function toggleDataSourceForm(forceShow) {
         const form = document.getElementById('dataSourceForm');
