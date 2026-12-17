@@ -1,0 +1,5 @@
+# What the MCP server imports, at the versions it was written and tested on. Exact on purpose: the unpinned
+# `mcp>=1.2.0` of the old server now installs mcp 2.x, which has no FastMCP, and the server would not start.
+# Moving to a newer mcp is a change of its own: raise the pin, run the tests.
+mcp==1.30.0
+requests==2.34.2
