@@ -17,6 +17,7 @@ import concurrent.futures
 import functools
 import logging
 import math
+import os
 import re
 import threading
 import time
@@ -27,7 +28,7 @@ from flask import Blueprint, jsonify, request
 from satorineuron import agent_token, ingest, relay_ids
 from satorineuron.network_db import (
     foreign_prediction_refusal, is_private, stored_value, stream_cap_refusal)
-from web import routes
+from web import routes, tls
 
 own = Blueprint('own', __name__)
 logger = logging.getLogger(__name__)
@@ -73,11 +74,29 @@ def agent_token_state():
     return jsonify({'issued': agent_token.issued(_config_folder())})
 
 
+def _page_fingerprint():
+    """The SHA-256 of the certificate this page was served with: the neuron's own, in its config folder (web/tls.py
+    made it and start.py loaded that file), when this request came over the neuron's HTTPS. None over plain HTTP, and
+    with no certificate there (an HTTPS a proxy gave the page is not the neuron's)."""
+    if not request.is_secure:
+        return None
+    try:
+        return tls.fingerprint(os.path.join(_config_folder(), tls.CERT_FILE))
+    except (OSError, ValueError):
+        return None
+
+
 @own.route('/api/agent-token', methods=['POST'])
 @routes.login_required
 def agent_token_make():
-    """Make a token, replacing any before it. It is in this answer and nowhere else: only its hash is kept."""
-    response = jsonify({'token': agent_token.issue(_config_folder())})
+    """Make a token, replacing any before it. It is in this answer and nowhere else: only its hash is kept. Over the
+    neuron's HTTPS the answer also has the certificate's fingerprint, which the panel puts in the line it gives so
+    that the line is pinned to this neuron and runs as pasted from any address."""
+    answer = {'token': agent_token.issue(_config_folder())}
+    fingerprint = _page_fingerprint()
+    if fingerprint:
+        answer['fingerprint'] = fingerprint
+    response = jsonify(answer)
     response.headers['Cache-Control'] = 'no-store'
     return response
 

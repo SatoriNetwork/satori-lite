@@ -28,7 +28,7 @@ Panel routes (the usual `login_required`: the unlocked browser, no token):
 | Route | Answer |
 |---|---|
 | `GET /api/agent-token` | `{issued: bool}`, never the token |
-| `POST /api/agent-token` | `{token}` with `Cache-Control: no-store`; replaces any token before it |
+| `POST /api/agent-token` | `{token}` with `Cache-Control: no-store`; replaces any token before it. Over the neuron's own HTTPS it also has `fingerprint`, the SHA-256 of the certificate in the config folder (`web/tls.py`) as the log and `openssl` show it; over plain HTTP, or with no certificate of the neuron's there (a proxy's HTTPS), it has none |
 | `DELETE /api/agent-token` | `{issued: false}` (200 when there was none) |
 
 ## The panel
@@ -45,15 +45,19 @@ The Pub/Sub page's Publications card has a "Connect my agent" button after "Show
 - holds the token only while it is open: closing the panel empties the token and the line off the page, and a reopened
   panel asks again and shows no token. A failed request shows its words in red (`#agentError`).
 
-The line it gives, with the page's own address and the token it was just given:
+The line it gives, with the page's own address, the neuron's certificate fingerprint and the token it was just given:
 
 ```
-claude mcp add satori -e SATORI_NEURON_URL=<page origin> -e SATORI_AGENT_TOKEN=<token> -- uvx --from "git+https://github.com/SatoriNetwork/satori-lite#subdirectory=mcp-server" satori-mcp
+claude mcp add satori -e SATORI_NEURON_URL=<page origin> -e SATORI_NEURON_FINGERPRINT=<fingerprint> -e SATORI_AGENT_TOKEN=<token> -- uvx --from "git+https://github.com/SatoriNetwork/satori-lite#subdirectory=mcp-server" satori-mcp
 ```
 
-`SATORI_NEURON_URL` and `SATORI_AGENT_TOKEN` are the two environment names the MCP server reads: the neuron's address and
-the token it sends as `Authorization: Bearer`. The panel is the one place that gives them. The rest of the line is the same
-for everyone, so there is nothing in it to edit: `uvx` fetches `mcp-server/` from the repo's main branch, installs its two
+`SATORI_NEURON_URL`, `SATORI_NEURON_FINGERPRINT` and `SATORI_AGENT_TOKEN` are the three environment names the MCP server
+reads: the neuron's address, the certificate it must have, and the token it sends as `Authorization: Bearer`. The panel is
+the one place that gives them. The fingerprint is the `fingerprint` in the token's answer, so the neuron, which keeps its
+own certificate, says it: the line is one shape, pinned to this neuron whether the page was opened at `localhost` or at a
+network address (a home server, a VPS), and runs as pasted from either. Over plain HTTP (`ui https` off) the answer has no
+fingerprint and the line leaves the part out. The rest of the line is the same for everyone, so there is nothing in it to
+edit: `uvx` fetches `mcp-server/` from the repo's main branch, installs its two
 dependencies in an isolated environment and starts it. The person needs `uv` and `git` on the computer (Python comes with
 uv), and the panel's note says so.
 
@@ -216,8 +220,9 @@ With `SATORI_NEURON_FINGERPRINT` set (the SHA-256 the neuron logs at start and `
 with or without colons) the connection is always pinned to it, loopback too: urllib3 checks that and nothing else, and a mismatch
 ends the handshake before a request, so the token is never sent. With none set, only `localhost` and a loopback address
 are trusted without it; any other address is refused before a connection, and `http://` to another address is refused
-(the token would cross the network in the clear). So a line made while browsing the neuron by its network address is
-refused at the first call until `SATORI_NEURON_FINGERPRINT` is set: the panel cannot know it, and the README says so.
+(the token would cross the network in the clear). The panel's line carries `SATORI_NEURON_FINGERPRINT`, so it runs as
+pasted from any address; a line written by hand for a network address is refused at the first call until the fingerprint
+is set, and the README says so.
 
 **`change_neuron_code`.** It finds the neuron's container by `docker ps --filter publish=<the port of SATORI_NEURON_URL>`
 (the container's own port, the same as the host's in the `satori` wrapper's `-p P:P`) and reads it with `docker inspect`:

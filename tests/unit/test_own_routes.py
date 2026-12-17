@@ -156,6 +156,25 @@ def test_the_panel_sees_no_token_before_one_is_made(browser):
     assert browser.get('/api/agent-token').get_json() == {'issued': False}
 
 
+def test_the_token_answer_carries_the_certificate_fingerprint_when_the_neuron_serves_the_page_over_https(browser, folder):
+    from web import tls
+    cert_path, _ = tls.certificate(folder)                     # the neuron made it at start, in the config folder
+    made = browser.post('/api/agent-token', base_url='https://localhost')
+    assert made.get_json()['fingerprint'] == tls.fingerprint(cert_path)
+    assert re.fullmatch(r'([0-9A-F]{2}:){31}[0-9A-F]{2}', made.get_json()['fingerprint'])   # as the log and openssl show it
+
+
+def test_the_token_answer_has_no_fingerprint_over_plain_http_though_a_certificate_is_kept(browser, folder):
+    from web import tls
+    tls.certificate(folder)                                    # the page is not served by it, so it is not this page's
+    assert set(browser.post('/api/agent-token').get_json()) == {'token'}
+
+
+def test_the_token_answer_has_no_fingerprint_over_https_with_no_certificate_of_the_neurons(browser):
+    made = browser.post('/api/agent-token', base_url='https://localhost')                    # a proxy's https, say
+    assert made.status_code == 200 and set(made.get_json()) == {'token'}
+
+
 def test_making_a_token_again_replaces_it(browser, agent, token):
     again = browser.post('/api/agent-token').get_json()['token']
     assert again != token
@@ -954,10 +973,11 @@ REPO = Path(__file__).resolve().parents[2]
 needs_node = pytest.mark.skipif(shutil.which('node') is None, reason="no node here to run the page's function")
 
 
-def panel_line(page, origin, token):
-    """The line the panel builds: the page's own agentLineFor, run in node with this page address and token."""
+def panel_line(page, origin, token, fingerprint=None):
+    """The line the panel builds: the page's own agentLineFor, run in node with this page address, the token and the
+    fingerprint the token's answer carried (none when the page is not served over https by the neuron)."""
     script = '\n'.join([f'const location = {{origin: {json.dumps(origin)}}};', function_source(page, 'agentLineFor'),
-                        f'console.log(JSON.stringify(agentLineFor({json.dumps(token)})));'])
+                        f'console.log(JSON.stringify(agentLineFor({json.dumps(token)}, {json.dumps(fingerprint)})));'])
     done = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
     return json.loads(done.stdout)
@@ -970,14 +990,36 @@ def repo_file(*path):
     return file.read_text()
 
 
+FINGERPRINT = ':'.join(['AB'] * 32)
+
+
 @needs_node
 def test_the_line_runs_the_mcp_server_from_the_repo_with_uvx_and_has_nothing_to_edit(page):
-    line = panel_line(page, 'https://localhost:24601', 'satori-agent-abc')
+    line = panel_line(page, 'https://localhost:24601', 'satori-agent-abc', FINGERPRINT)
     assert line.startswith('claude mcp add satori -e SATORI_NEURON_URL=https://localhost:24601 '
-                           '-e SATORI_AGENT_TOKEN=satori-agent-abc -- uvx --from ')
+                           f'-e SATORI_NEURON_FINGERPRINT={FINGERPRINT} -e SATORI_AGENT_TOKEN=satori-agent-abc -- uvx --from ')
     assert 'git+https://github.com/SatoriNetwork/satori-lite#subdirectory=mcp-server' in line
     assert line.endswith(' satori-mcp')
     assert '/path/to' not in line and 'python ' not in line and 'satori_mcp_server' not in line
+
+
+@needs_node
+def test_the_line_has_the_fingerprint_at_a_network_address_as_at_localhost_one_shape_pinned_everywhere(page):
+    for origin in ('https://localhost:24601', 'https://192.168.1.20:24601', 'https://home.example.com:24601'):
+        line = panel_line(page, origin, 'satori-agent-abc', FINGERPRINT)
+        assert f'-e SATORI_NEURON_URL={origin} -e SATORI_NEURON_FINGERPRINT={FINGERPRINT} ' in line
+        assert line.count('SATORI_NEURON_FINGERPRINT') == 1
+
+
+@needs_node
+def test_the_line_leaves_the_fingerprint_out_when_the_neuron_gave_none_a_page_over_plain_http(page):
+    line = panel_line(page, 'http://localhost:24601', 'satori-agent-abc')
+    assert 'FINGERPRINT' not in line and line.startswith(
+        'claude mcp add satori -e SATORI_NEURON_URL=http://localhost:24601 -e SATORI_AGENT_TOKEN=satori-agent-abc -- uvx ')
+
+
+def test_the_panel_builds_the_line_from_the_fingerprint_the_token_answer_carried(page):
+    assert 'agentLineFor(data.token, data.fingerprint)' in page
 
 
 def test_the_note_beside_the_line_says_it_needs_uv_and_git_and_has_nothing_to_edit(page):
@@ -988,9 +1030,10 @@ def test_the_note_beside_the_line_says_it_needs_uv_and_git_and_has_nothing_to_ed
 
 
 @needs_node
-def test_the_doc_quotes_the_panels_line_once_and_the_readme_the_same_command(page):
-    line = panel_line(page, '<page origin>', '<token>')
+def test_the_doc_quotes_the_panels_line_once_and_the_readme_the_same_line_by_its_own_names(page):
+    line = panel_line(page, '<page origin>', '<token>', '<fingerprint>')
     doc = repo_file('docs', 'agent-mcp.md')
     assert [l for l in doc.splitlines() if l.startswith('claude mcp add')] == [line]
-    command = line.split(' -- ', 1)[1]
-    assert command in repo_file('mcp-server', 'README.md')
+    readme = repo_file('mcp-server', 'README.md')
+    assert panel_line(page, "<your neuron's address>", '<the token>', "<its fingerprint>") in readme
+    assert line.split(' -- ', 1)[1] in readme

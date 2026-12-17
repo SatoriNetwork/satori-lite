@@ -4081,10 +4081,13 @@
         }
     }
 
-    // what to type in a terminal on this computer: the neuron's address (this page's) and the token it gave, and
-    // uvx, which fetches the MCP server from the repo (mcp-server/README.md); nothing in it is the person's to fill in
-    function agentLineFor(token) {
-        return 'claude mcp add satori -e SATORI_NEURON_URL=' + location.origin + ' -e SATORI_AGENT_TOKEN=' + token +
+    // what to type in a terminal on this computer: the neuron's address (this page's), its certificate's fingerprint
+    // (the token's answer has it whenever the neuron serves this page over HTTPS, so the line is pinned to this neuron
+    // and runs from any address) and the token it gave, and uvx, which fetches the MCP server from the repo
+    // (mcp-server/README.md); nothing in it is the person's to fill in
+    function agentLineFor(token, fingerprint) {
+        return 'claude mcp add satori -e SATORI_NEURON_URL=' + location.origin +
+            (fingerprint ? ' -e SATORI_NEURON_FINGERPRINT=' + fingerprint : '') + ' -e SATORI_AGENT_TOKEN=' + token +
             ' -- uvx --from "git+https://github.com/SatoriNetwork/satori-lite#subdirectory=mcp-server" satori-mcp';
     }
 
@@ -4097,7 +4100,7 @@
             const data = await resp.json();
             if (!resp.ok) { error.textContent = data.error || 'No token could be made.'; return; }
             document.getElementById('agentToken').value = data.token;
-            document.getElementById('agentLine').value = agentLineFor(data.token);
+            document.getElementById('agentLine').value = agentLineFor(data.token, data.fingerprint);
             document.getElementById('agentShown').style.display = 'block';
             setAgentIssued(true);
             fitAgentFields();

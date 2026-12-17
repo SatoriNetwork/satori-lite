@@ -22,11 +22,14 @@ the neuron refuses, the agent is given the neuron's own sentence.
 ## Connect it
 
 Needs `uv` and `git` on your computer (uv brings its own Python). In your neuron's Pub/Sub page, "Connect my agent"
-makes a token and gives you this line, with your address and the token in it. Paste it in a terminal:
+makes a token and gives you this line, with your address, your neuron's certificate fingerprint and the token in it.
+Paste it in a terminal:
 
 ```
-claude mcp add satori -e SATORI_NEURON_URL=<your neuron's address> -e SATORI_AGENT_TOKEN=<the token> -- uvx --from "git+https://github.com/SatoriNetwork/satori-lite#subdirectory=mcp-server" satori-mcp
+claude mcp add satori -e SATORI_NEURON_URL=<your neuron's address> -e SATORI_NEURON_FINGERPRINT=<its fingerprint> -e SATORI_AGENT_TOKEN=<the token> -- uvx --from "git+https://github.com/SatoriNetwork/satori-lite#subdirectory=mcp-server" satori-mcp
 ```
+
+It runs as pasted on `localhost` or at your neuron's network address alike: the fingerprint pins the line to your neuron.
 
 `uvx` fetches this folder from the repo, installs its two dependencies in an isolated environment and starts it. It
 runs the repo's current server each time it is started; to pin one, put `@<commit>` after `satori-lite`.
@@ -62,8 +65,9 @@ ends the handshake before a request). With none set, only `localhost` and loopba
 at any other address is refused before a connection is made, and `http://` to another address is refused too, since
 the token would cross the network in the clear.
 
-So a line made while you browse your neuron by its network address (not `localhost`) is refused at the first call
-until you set `SATORI_NEURON_FINGERPRINT`: add `-e SATORI_NEURON_FINGERPRINT=<the fingerprint>` to the line.
+The line the panel gives has it, so that line runs as pasted from any address. A line you write yourself for a network
+address (not `localhost`), the manual way included, is refused at the first call until you set
+`SATORI_NEURON_FINGERPRINT`: add `-e SATORI_NEURON_FINGERPRINT=<the fingerprint>` to it.
 
 ## `change_neuron_code`
 
