@@ -197,7 +197,7 @@ def test_numbers_as_json_gives_them_where_javascript_has_one_number_type():
     two = [e['id'] for e in select([{'kinds': [34601], 'limit': 2}], events)]
     assert [e['id'] for e in select([{'kinds': [34601], 'limit': 2.0}], events)] == two  # 2.0 is 2 in JavaScript
     everything = [e['id'] for e in select([{'kinds': [34601]}], events)]
-    for odd in (True, False, float('nan'), float('inf'), 10 ** 20, 2 ** 53):  # not a safe integer: no limit
+    for odd in (True, False, float('nan'), float('inf'), 10 ** 20, 2 ** 53):  # no integer (or past the cap, which is what it comes to): no limit
         assert [e['id'] for e in select([{'kinds': [34601], 'limit': odd}], events)] == everything, odd
     e = {'id': 'x', 'pubkey': 'p', 'kind': 1, 'created_at': 0, 'tags': []}
     assert matches({'since': True}, e) is True  # True is no number: no since (it would be 1)

@@ -60,7 +60,6 @@ KIND_DATASTREAM_DATA = 34601
 KIND_SIGNAL = 25050
 SERVED = [KIND_DATASTREAM_ANNOUNCE, KIND_DATASTREAM_DATA]
 HEX64 = re.compile(r'[0-9a-f]{64}')  # used with fullmatch: `$` would let a trailing newline through
-MAX_SAFE = 2 ** 53 - 1  # JavaScript's Number.MAX_SAFE_INTEGER
 MAX_MESSAGE = 128 * 1024  # characters a link may send in one message: strfry takes 128 KB. A link that sends more is ended.
 MAX_FILTERS = 20  # a REQ's filters: the follower asks one for each 200 streams of the one publisher it follows (strfry takes 200)
 MAX_BUFFERED = 1024 * 1024  # bytes a link may have unsent, queued for a peer that does not read: past it the link is ended
@@ -127,12 +126,9 @@ def _isFinite(x):
     return _isNumber(x) and (isinstance(x, int) or math.isfinite(x))
 
 
-def _isSafeInteger(x):
-    if not _isNumber(x):
-        return False
-    if isinstance(x, float) and not (math.isfinite(x) and x == int(x)):
-        return False
-    return abs(x) <= MAX_SAFE
+def _isInteger(x):
+    """A limit's shape: past 2**53 it is no safe integer in JavaScript, but `select` keeps no more than `max` of it either way."""
+    return _isFinite(x) and x == int(x)
 
 
 def _isTag(t):
@@ -204,7 +200,7 @@ def select(filters, events, max=500):
     for f in filters:
         test = _compile(f)
         hit = sorted((e for e in events if test(e)), key=lambda e: e['created_at'], reverse=True)
-        limit = f['limit'] if isinstance(f, dict) and _isSafeInteger(f.get('limit')) and f['limit'] >= 0 else max
+        limit = f['limit'] if isinstance(f, dict) and _isInteger(f.get('limit')) and f['limit'] >= 0 else max
         for e in hit[:int(min(limit, max))]:
             out[e['id']] = e
     return sorted(out.values(), key=lambda e: e['created_at'], reverse=True)
