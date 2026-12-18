@@ -299,7 +299,7 @@ def test_a_skill_that_rounds_to_nothing_is_as_close(skill, state, detail):
 # The one source is own._forecasts_with, the adapter that forecasts the stream: 'last value' when no model has beaten the
 # last value on the stream's past, None when that is not known. The page only puts it in words.
 
-LAST = 'Next prediction is repeating the last value: no model beats it on your past right now'
+LAST = "Next prediction is repeating the last value: no model beats it on this stream's past right now"
 ETS = 'Made with smoothing of your own past values: it beat repeating the last value on your past'
 
 
@@ -420,6 +420,20 @@ def test_the_streams_route_says_nothing_of_what_made_the_forecast_of_a_model_tha
     engine = engine_streams(browser)
     assert engine[relay_uuid('a', ME)]['made_with'] is None
     assert engine[relay_uuid('b', ME)]['made_with'] is None
+
+
+@pytest.mark.parametrize('values, text', [
+    (12, 'Next prediction is repeating the last value: waiting for 30 values (12 so far)'), (40, LAST)])
+def test_a_network_streams_row_says_nothing_of_your_past(neuron, browser, values, text):
+    """The Engine line of Local predictions shows the route's words for every stream, a price stream of the network's
+    included: 'on your past' is false of a stream that is not the user's. One sentence, true on both pages."""
+    neuron.aiengine = SimpleNamespace(streamModels={'net-uuid': SimpleNamespace(
+        forecastsWith=lambda: None, data=list(range(values)), predictionStreamUuid='net-pred',
+        subscriptionStream=SimpleNamespace(streamId=SimpleNamespace(
+            stream='bitcoin-price', source='satori', author='02abc', target='price')))})
+    row = engine_streams(browser)['net-uuid']
+    assert row['stream_name'] == 'bitcoin-price' and row['made_with']['text'] == text
+    assert 'your' not in json.dumps(row).lower()
 
 
 def engine_line(stream):

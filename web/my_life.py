@@ -156,7 +156,7 @@ def made_with_words(adapter, values):
         from satoriengine.veda.adapters import interface          # the engine's count, read when it is asked for
         needed = interface.SHORT_MIN_VALUES
         why = (f'waiting for {needed} values ({values} so far)' if values < needed
-               else 'no model beats it on your past right now')
+               else "no model beats it on this stream's past right now")
         return {'adapter': adapter, 'text': f'Next prediction is repeating the last value: {why}'}
     return {'adapter': adapter,
             'text': f'Made with {MADE_WITH.get(adapter, adapter)}: it beat repeating the last value on your past'}
