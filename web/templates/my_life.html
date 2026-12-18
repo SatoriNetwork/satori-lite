@@ -143,6 +143,12 @@ function timeText(at) {
   return new Date(at * 1000).toLocaleString();
 }
 
+// The day a value is of, "17 Dec" as the Pub/Sub drawer says a day ('2026-12-17' read at UTC, shown at UTC, so no zone
+// of the browser moves it).
+function dayText(day) {
+  return new Date(day + 'T00:00:00Z').toLocaleDateString('en-GB', {timeZone: 'UTC', day: 'numeric', month: 'short'});
+}
+
 // A stream's card: its latest value, its next prediction, how its past predictions did.
 function renderStream(s) {
   // One column: its label (shown where the columns are stacked), the words, a line under them, and a note under that.
@@ -153,7 +159,7 @@ function renderStream(s) {
     ${note ? `<div class="ml-sub ml-note">${esc(note)}</div>` : ''}
   </div>`;
   const latest = s.latest
-    ? column('Latest', s.latest.text, timeText(s.latest.at))
+    ? column('Latest', s.latest.text, s.latest.day ? 'For ' + dayText(s.latest.day) : timeText(s.latest.at))
     : column('Latest', 'No value yet', '', true);
   // What made the next prediction (the neuron's words for it) stands under it, made or not yet.
   const madeWith = s.made_with && s.made_with.text;

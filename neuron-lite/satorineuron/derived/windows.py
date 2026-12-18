@@ -32,3 +32,10 @@ def next_boundary(t, tz):
     zone = _zone(tz)
     day = datetime.fromtimestamp(t, zone).date() + timedelta(days=1)
     return int(datetime.combine(day, time.min, tzinfo=zone).timestamp())
+
+
+def day_of(end, tz):
+    """The local date, as ISO text, of the window that ends at the UTC epoch second `end` in zone `tz`: the date of its
+    last second, since `end` itself is the first second of the next window. A value is stamped at its window's end, so
+    a day's value is dated by this and never by its stamp, which is the next midnight."""
+    return datetime.fromtimestamp(end - 1, _zone(tz)).date().isoformat()

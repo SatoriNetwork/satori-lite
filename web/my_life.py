@@ -11,6 +11,7 @@ import math
 
 from flask import Blueprint, jsonify, render_template
 
+from satorineuron import derived
 from satorineuron.network_db import stored_value
 from web import own, routes
 
@@ -181,6 +182,9 @@ def _entry(startup, stream):
     newest = db.observed_page(name, provider, None, 1)
     raw = stored_value(newest[0][3]) if newest else None
     latest = {'text': readable(raw), 'at': newest[0][0]} if newest and raw is not None else None
+    rules = derived.rules(db, name)                       # a derived stream's value is stamped at its window's end
+    if latest and rules:
+        latest['day'] = derived.day_of(latest['at'], rules['tz'])
     pairs, record = own.prediction_record(db, name, provider) if predicted else ([], None)
     open_one = pairs[0] if pairs and pairs[0]['actual'] is None else None
     return {'stream': name, 'provider': provider, 'predicted': predicted, 'latest': latest,

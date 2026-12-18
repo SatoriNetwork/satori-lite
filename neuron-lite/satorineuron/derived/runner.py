@@ -37,6 +37,17 @@ def next_due(db, stream_name, grace=GRACE):
     return None if start is None else next_boundary(start, tz) + grace
 
 
+def rules(db, stream_name):
+    """How the windows of `stream_name` are made, for the page that tells a person what a value is of and when one is
+    due: {'unit': the transform's trigger ('day'), 'tz': the zone its windows are cut in, 'grace': GRACE, how long after
+    a window ends it is made}. None for a stream that is not derived. A removed stream has them too: its values stay."""
+    row = db.get_derived(stream_name)
+    if row is None:
+        return None
+    params = validate(row["transform"], len(row["inputs"]), row["params"])
+    return {"unit": get(row["transform"]).trigger, "tz": params["tz"], "grace": GRACE}
+
+
 def run_pass(db, stream_name, now, publish, pubkey, grace=GRACE):
     """Look at every window of `stream_name` due at `now` (its end + `grace` has passed), in order from the cursor, and
     publish the values. Returns how many windows it went past (looked at and final).

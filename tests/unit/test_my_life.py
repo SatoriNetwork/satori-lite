@@ -814,14 +814,14 @@ def test_the_page_dates_a_daily_streams_value_by_its_day_and_other_values_by_the
 @needs_node
 @pytest.mark.parametrize('tz', ['Pacific/Pago_Pago', 'UTC', 'Pacific/Kiritimati', 'America/Los_Angeles'])
 def test_the_day_reads_as_the_day_it_is_in_any_browser_zone(tz):
-    """'2026-12-17' made a Date at UTC midnight reads as the 16th west of Greenwich: the day is built at local midnight."""
+    """'2026-12-17' made a Date at UTC midnight reads as the 16th west of Greenwich unless it is shown at UTC as well: the
+    day reads '17 Dec', as the Pub/Sub drawer says a day, whatever zone the browser is in."""
     page = (TEMPLATES / 'my_life.html').read_text()
     script = '\n'.join([function_source(page, 'dayText'), "console.log(JSON.stringify(dayText('2026-12-17')));"])
     done = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=60,
                           env={'TZ': tz, 'PATH': '/usr/bin:/bin:/usr/local/bin'})
     assert done.returncode == 0, done.stderr
-    numbers = set(re.findall(r'\d+', json.loads(done.stdout)))
-    assert {'17', '2026'} <= numbers and not numbers & {'16', '18'}
+    assert json.loads(done.stdout) == '17 Dec'
 
 
 @needs_node

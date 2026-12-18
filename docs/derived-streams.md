@@ -245,6 +245,12 @@ the window after the cursor (NULL cursor: after the first whole day following th
 very test `run_pass` makes, so at `now == next_due` a pass goes past a window and a second before it does not. None for
 a stream with no points yet, a removed one and an unknown one.
 
+`derived.rules(db, stream_name)` (runner.py) is how a stream's windows are made, for a page that tells a person: `{'unit':
+the transform's trigger ('day'), 'tz': the zone its windows are cut in, 'grace': GRACE read when asked}`. None for a
+stream that is not derived; a removed stream has them too, for its values stay. `derived.day_of(end, tz)` (windows.py)
+is the local date (ISO) of the window ending at `end`: the date of its last second, `end - 1`, for `end` is the next
+window's first.
+
 One task, `_networkDerivedLoop` (start.py), created in `_networkReconcileLoop` next to `explore_task` (`if
 derived_task is None or done()`) and cancelled in its `finally`. It is event-driven, not polling:
 
@@ -418,7 +424,11 @@ cuts out of the rendered page and runs in node.
   zone now and its line says so); `false` shows `This neuron does not know your browser's time zone (X), so your days
   stay as they were.` in the panel, beside the code, which is shown as always.
 
-Its values table is the existing one (its Published At is the window end, for a derived stream). "My life" comes later.
+Its values table is the existing one (its Published At is the window end, for a derived stream). My life
+(`/my-life`) does not date a derived stream's latest value by that stamp, which reads as the next day: the stream's entry
+in `/api/my-life` has `latest.day` (`derived.day_of` of the stamp, in the zone of `derived.rules`), and the page says
+`For 17 Dec` (the drawer's style, the day shown at UTC so no browser zone moves it). A stream that is not derived has no
+`day` and is dated by its time.
 
 ## Edges
 
