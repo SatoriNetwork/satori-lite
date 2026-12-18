@@ -66,8 +66,10 @@ def beatsLastValue(model: "ModelAdapter", data: pd.DataFrame, horizonSeconds: Op
     newest half of the answered values. Under CHECK_MIN_ROWS answered values
     they are the newest ones, each from at least SHORT_MIN_PREFIX values, and
     each is a part of its own (the check of a short stream), made as a live
-    turn makes it: a fit on those values, then the forecast (_eachFitAnew);
-    from CHECK_MIN_ROWS on, the model's own state forecasts them all. Under
+    turn makes it: a fit on those values, then the forecast (_eachFitAnew),
+    unless its fit does nothing (ModelAdapter.fitsAnew): then, as from
+    CHECK_MIN_ROWS on, where the model's own state forecasts them all, its
+    forecasts are asked for in one call. Under
     SHORT_MIN_VALUES - 1 answered values the answer is False.
     The answer is what a forecast is judged against: the next value or, with a
     horizon, the first value at or after the top of the clock hour plus the
@@ -82,13 +84,13 @@ def beatsLastValue(model: "ModelAdapter", data: pd.DataFrame, horizonSeconds: Op
             times.dt.floor('H') + pd.Timedelta(seconds=horizonSeconds)))
     answered = np.flatnonzero(answer < len(data))
     if len(answered) >= CHECK_MIN_ROWS:
-        fitAnew = False
+        short = False
         picked = answered[np.linspace(
             len(answered) // 2, len(answered) - 1, CHECK_FORECASTS).astype(int)]
         periods = np.array_split(picked, CHECK_PERIODS)
         winsNeeded = CHECK_MIN_WINS
     elif len(answered) >= SHORT_MIN_VALUES - 1:
-        fitAnew = True
+        short = True
         picked = answered[answered + 1 >= SHORT_MIN_PREFIX][-CHECK_FORECASTS:]
         periods = np.array_split(picked, len(picked))
         # whole numbers: 60 percent of 25 is 15 (0.6 * 25 may not be)
@@ -96,10 +98,11 @@ def beatsLastValue(model: "ModelAdapter", data: pd.DataFrame, horizonSeconds: Op
     else:
         return False
     # Every forecast is asked for first: a model that can make them in one
-    # call does (ModelAdapter.predictMany), but not one that fits anew on each.
+    # call does (ModelAdapter.predictMany), but not one that fits anew on each
+    # (ModelAdapter.fitsAnew).
     frames = [data.iloc[max(0, row + 1 - CHECK_HISTORY):row + 1] for row in picked]
     forecasts = iter(
-        _eachFitAnew(model, frames, horizonSeconds) if fitAnew
+        _eachFitAnew(model, frames, horizonSeconds) if short and model.fitsAnew
         else model.predictMany(frames, horizonSeconds))
     error, lastValueError, wins = 0.0, 0.0, 0
     for period in periods:
@@ -125,6 +128,11 @@ class ModelAdapter:
     # It decides itself whether its forecast or the last value is given. The
     # engine checks every other adapter against the last value (beatsLastValue).
     checksItself: bool = False
+    # Its fit trains it on the values it is given, so a live turn's forecast
+    # is of a model fitted on them. False for one whose fit does nothing
+    # (zero-shot): its forecasts are the same asked in one call, which the
+    # check of a short stream then does (beatsLastValue).
+    fitsAnew: bool = True
 
     def __init__(self, *args, **kwargs):
         self.model = None

@@ -85,6 +85,8 @@ class TimesFmAdapter(ModelAdapter):
     not wait for another one: the model keeps nothing between calls.
     """
 
+    fitsAnew = False        # fit() does nothing: the check asks for its forecasts in one call
+
     # The one loaded model, shared by every stream: compiled for one forecast
     # at a time, and (the same weights) for the forecasts of a check at once,
     # which takes an eighth of the time of one by one.
