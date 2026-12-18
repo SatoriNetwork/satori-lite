@@ -562,3 +562,19 @@ def test_the_page_says_nothing_of_what_made_it_when_the_neuron_does_not_know(ans
     shown = render(page, answer)
     assert 'Made with' not in shown and 'repeating the last value' not in shown
     assert 'Too few predictions are scored yet' in shown and '2 of 5 scored so far' in shown
+
+
+def test_the_page_says_how_many_values_a_stream_needs_from_the_engines_constant_and_not_a_second_number(browser, monkeypatch):
+    """Local predictions told a stream 'needs about 400 values before a model can be used' after the short check let ETS
+    in from 30 (SHORT_MIN_VALUES): the number is the engine's, handed to the template by the route, as My life reads it."""
+    from satoriengine.veda.adapters import interface
+
+    def page():
+        r = browser.get('/local-predictions')
+        assert r.status_code == 200
+        return ' '.join(r.get_data(as_text=True).split())
+
+    assert f'A stream needs about {interface.SHORT_MIN_VALUES} values with known outcomes before a model is tried on it' in page()
+    assert 'before a model can be used on it' not in page()
+    monkeypatch.setattr(interface, 'SHORT_MIN_VALUES', 45)
+    assert 'A stream needs about 45 values with known outcomes before a model is tried on it' in page()

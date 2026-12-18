@@ -856,7 +856,9 @@ def register_routes(app):
     def local_predictions():
         """Local predictions page."""
         from satorineuron import VERSION
-        return render_template('local_predictions.html', version=VERSION)
+        from satoriengine.veda.adapters import interface        # the engine's count, read when the page is asked for
+        return render_template('local_predictions.html', version=VERSION,
+                               shortMinValues=interface.SHORT_MIN_VALUES)
 
     @app.route('/remote-access')
     def remote_access():
