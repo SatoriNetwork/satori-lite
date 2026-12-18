@@ -88,12 +88,13 @@ class TestWhatALinkSays:
               {'kinds': [1, True]}]
         assert all(matches(f, e) for f in yes) and not any(matches(f, e) for f in no)
 
-# What the neuron's process does with JSON nested deeper than it can read. py_ecc (imported with web3, so with `import start`) sets
-# the recursion limit to 100000, and at that limit json.loads of '[' * 60000 overflows the C stack: a segfault, the whole neuron
-# gone, not an exception. So each runs in a process of its own, with the limit the neuron has (and the default).
+# What the neuron's process does with JSON nested deeper than it can read. py_ecc (web3 brings it in, so `import start` does) sets the
+# recursion limit to 100000 when it is first imported, and at that limit json.loads of '[' * 60000 overflows the C stack: a segfault,
+# the whole neuron gone, not an exception. start.py puts the limit back once its imports are done. Each runs in a process of its own,
+# which imports start as the neuron does and then has the limit the neuron has.
 SCRIPT = """
 import asyncio, json, sys
-sys.setrecursionlimit({limit})
+import start
 from tests.fake_direct import fakeRTC
 from tests.test_direct import Net, Clock
 
@@ -125,25 +126,35 @@ SETUP = """b, a = net.party(), net.newKey()
     ok = lambda: len(net.sent) == 1"""
 
 
-def _runs(body, limit, real):
+def _runs(script):
     import os
     import subprocess
     import sys
     root = str(Path(__file__).parent.parent)
-    done = subprocess.run([sys.executable, '-c', SCRIPT.format(limit=limit, real=real, body=body)], cwd=root, capture_output=True, text=True,
-                          timeout=120, env={**os.environ, 'PYTHONPATH': os.pathsep.join(sys.path)})
+    done = subprocess.run([sys.executable, '-c', script], cwd=root, capture_output=True, text=True, timeout=120,
+                          env={**os.environ, 'PYTHONPATH': os.pathsep.join(sys.path)})
     return done.returncode, done.stdout.strip(), done.stderr[-300:]
 
 
 class TestJsonTooDeep:
-    @pytest.mark.parametrize('limit', [1000, 100_000])
-    def test_a_message_over_a_link_nested_70000_deep_is_ignored_and_the_link_goes_on(self, limit):
-        assert _runs(CHANNEL, limit, False)[:2] == (0, 'OK []')
+    def test_importing_start_leaves_the_recursion_limit_where_json_cannot_overflow_the_stack(self):
+        code, out, err = _runs("""
+import json, sys
+import start
+print(sys.getrecursionlimit(), 'py_ecc' in sys.modules)
+try:
+    json.loads('[' * 70000)
+except RecursionError:
+    print('raised')
+""")
+        assert (code, out) == (0, '1000 True\nraised'), err  # py_ecc was imported, and its limit of 100000 is not the neuron's
 
-    @pytest.mark.parametrize('limit', [1000, 100_000])
-    def test_a_setup_message_nested_70000_deep_is_ignored_and_the_next_offer_is_answered(self, limit):
+    def test_a_message_over_a_link_nested_70000_deep_is_ignored_and_the_link_goes_on(self):
+        assert _runs(SCRIPT.format(real=False, body=CHANNEL))[:2] == (0, 'OK []')
+
+    def test_a_setup_message_nested_70000_deep_is_ignored_and_the_next_offer_is_answered(self):
         pytest.importorskip('nostr_sdk')
-        assert _runs(SETUP, limit, True)[:2] == (0, 'OK []')
+        assert _runs(SCRIPT.format(real=True, body=SETUP))[:2] == (0, 'OK []')
 
 
 # --- what a link is sent: a peer that does not read ------------------------------------------------------------------------

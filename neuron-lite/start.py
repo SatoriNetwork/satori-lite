@@ -1,6 +1,7 @@
 from typing import Union, Optional
 import math
 import os
+import sys
 # numpy's OpenBLAS starts a thread per core of the host and they spin on every small call: a
 # training turn cost 22 s of the process's CPU for 2.4 s of its own thread (tests/test_thread_pool_env.py).
 # OpenBLAS reads this when numpy loads, so it is set before any import below that loads it; the box's own wins.
@@ -31,6 +32,13 @@ from satorineuron.init.wallet import WalletManager, readWalletLink
 from satorineuron.structs.start import RunMode, StartupDagStruct
 # from satorilib.utils.ip import getPublicIpv4UsingCurl  # Removed - not needed
 from satoriengine.veda.engine import Engine
+
+# py_ecc (web3 -> eth_account -> eth_keyfile imports it; no path the neuron runs calls it: BLS keystores) sets the recursion limit to
+# 100000 on its first import. At that limit json.loads of '[' * 60000, text a stranger sends over a link or a relay, overflows the C stack
+# and kills the whole process (a segfault, no exception), and so does any other parse that recurses (satorilib's observation events).
+# Python's own limit stops it with a RecursionError long before; py_ecc's deepest call that nothing here makes (BLS signing) needs 647.
+# Every import is done above, so its raise is already made and this is the last word on the limit (tests/test_direct_safety.py).
+sys.setrecursionlimit(1000)
 
 
 def _baseAddress(value) -> Optional[str]:

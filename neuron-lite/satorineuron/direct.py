@@ -691,7 +691,7 @@ class Direct:
             return
         try:
             m = json.loads(raw, parse_constant=_noConstant)
-        except ValueError:
+        except (ValueError, RecursionError):
             return
         if isinstance(m, list) and len(m) >= 2 and isinstance(m[1], str) and (
                 (m[0] == 'EVENT' and len(m) == 3) or m[0] in ('EOSE', 'CLOSED')):
@@ -769,7 +769,7 @@ class Direct:
                 return
             try:
                 m = json.loads(data, parse_constant=_noConstant)
-            except ValueError:
+            except (ValueError, RecursionError):  # not JSON, or nested past the limit: a bad message, as any other
                 return
             if not isinstance(m, list) or len(m) < 2:
                 return
