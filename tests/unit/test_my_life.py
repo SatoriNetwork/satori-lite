@@ -721,6 +721,32 @@ def test_the_engine_line_says_how_many_values_timesfm_needs_from_the_engines_con
     assert '350' not in page()
 
 
+def a_card(card_id):
+    """One card of Local predictions' adapter choice, as the template has it, in plain text (its tags taken out)."""
+    page = (TEMPLATES / 'local_predictions.html').read_text()
+    start = page.index(f'id="{card_id}"')
+    return ' '.join(re.sub(r'<[^>]+>', ' ', page[start:page.index('class="mode-card"', start)]).split())
+
+
+def class_labels():
+    """The page's own ADAPTER_CLASS_LABELS (the names the Engine line gives each model), by adapter class."""
+    page = (TEMPLATES / 'local_predictions.html').read_text()
+    literal = re.search(r'^const ADAPTER_CLASS_LABELS = \{(.*?)\};', page, re.M | re.S).group(1)
+    return dict(re.findall(r"(\w+): '([^']*)'", literal))
+
+
+def test_the_automatic_card_names_each_model_by_the_name_the_engine_line_gives_it():
+    """The card said '(Neighbours)' for what the Engine line and Settings call Related streams. The name in brackets is the
+    page's ADAPTER_CLASS_LABELS, the one list of them."""
+    labels = class_labels()
+    assert labels['NeighboursAdapter'] == 'Related streams'
+    from web.my_life import MADE_WITH
+    card = a_card('adapterCardAuto')
+    for adapter in ('ETSAdapter', 'NeighboursAdapter', 'TimesFmAdapter'):
+        assert f'{MADE_WITH[adapter]} ({labels[adapter]}' in card, (adapter, card)
+    assert '(Neighbours)' not in card and 'Neighbours' not in card
+
+
 def test_the_automatic_card_names_what_it_tries_in_the_engines_order_and_my_lifes_words(browser):
     """The card said Automatic tries ETS and then TimesFM, when the engine tries ETS, Neighbours, TimesFM (engine.AUTO_EXTRAS,
     in that order): each is named in My life's words for it (my_life.MADE_WITH), in the engine's order. Where torch is not
