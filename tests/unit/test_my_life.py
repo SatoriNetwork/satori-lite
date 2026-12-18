@@ -296,7 +296,7 @@ def test_a_skill_that_rounds_to_nothing_is_as_close(skill, state, detail):
 # The one source is own._forecasts_with, the adapter that forecasts the stream: 'last value' when no model has beaten the
 # last value on the stream's past, None when that is not known. The page only puts it in words.
 
-LAST = 'Next prediction is repeating the last value: no model has beaten it on your past yet'
+LAST = 'Next prediction is repeating the last value: no model beats it on your past right now'
 ETS = 'Made with smoothing of your own past values: it beat repeating the last value on your past'
 
 
@@ -315,6 +315,20 @@ def made_with(browser, stream='lunch'):
 def test_a_stream_on_the_last_value_says_no_model_has_beaten_it(neuron, browser):
     a_stream(neuron, 40, None)
     assert made_with(browser) == {'adapter': 'last value', 'text': LAST}
+
+
+def test_the_last_value_words_are_true_for_a_stream_whose_model_passed_and_then_failed():
+    """A model that beat the last value and then did not leaves the stream on the last value, with the same word the
+    engine gives a stream no model ever beat (own.LAST_VALUE): 'yet' says a model may beat it later, which is false of the
+    first. The words hold for both, here and in the Engine line of Local predictions."""
+    from web import my_life
+    from web.own import LAST_VALUE
+    said = my_life.made_with_words(LAST_VALUE, 40)['text']
+    assert said == LAST
+    assert 'yet' not in said and 'has beaten' not in said
+    template = (TEMPLATES / 'local_predictions.html').read_text()
+    assert '(sending the last value: no model beats it on this stream right now)' in template
+    assert 'no model has beaten it' not in template
 
 
 def test_a_stream_on_ets_says_it_is_made_with_smoothing_and_that_it_beat_the_last_value(neuron, browser):
