@@ -262,7 +262,12 @@ def _forecasts_with(startup, stream, provider):
     """The adapter whose model forecasts this stream, LAST_VALUE when its model did not beat the last value (the
     forecast is the last value), None when that is not known: no engine yet, or none of this stream."""
     models = getattr(getattr(startup, 'aiengine', None), 'streamModels', None) or {}
-    method = getattr(models.get(relay_ids.relay_uuid(stream, provider)), 'forecastsWith', None)
+    return forecasts_with(models.get(relay_ids.relay_uuid(stream, provider)))
+
+
+def forecasts_with(model):
+    """_forecasts_with's answer for one engine model (None for no model, or one that cannot say)."""
+    method = getattr(model, 'forecastsWith', None)
     return None if method is None else (method() or LAST_VALUE)
 
 

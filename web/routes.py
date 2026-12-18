@@ -1967,6 +1967,7 @@ def register_routes(app):
             if startup is None or not hasattr(startup, 'aiengine') or startup.aiengine is None:
                 return jsonify({'error': 'AI engine not initialized'}), 503
 
+            from web import my_life
             stream_models = getattr(startup.aiengine, 'streamModels', {}) or {}
             storage = getattr(startup.aiengine, 'storage', None)
             streams = []
@@ -2013,6 +2014,10 @@ def register_routes(app):
                     # (the default one where the chosen one has not beaten the
                     # last value on this stream), '' when it is the last value.
                     'forecasts_with': (model.forecastsWith() or '') if hasattr(model, 'forecastsWith') else None,
+                    # What forecasts the stream, in the words My life has for
+                    # it (made once, my_life.made_with_words); None where the
+                    # model cannot say.
+                    'made_with': my_life.made_with_model(model),
                 })
 
             predictions_24h_total = 0

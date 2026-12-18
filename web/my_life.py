@@ -178,6 +178,13 @@ def made_with_words(adapter, values):
             'text': f'Made with {MADE_WITH.get(adapter, adapter)}: it beat repeating the last value on your past'}
 
 
+def made_with_model(model):
+    """made_with_words for one engine model of a stream, by the values it holds (its data): what Local predictions' Engine
+    line says, in the words My life has. None when the model cannot say what forecasts or holds no data."""
+    data = getattr(model, 'data', None)
+    return None if data is None else made_with_words(own.forecasts_with(model), len(data))
+
+
 # ── The streams ─────────────────────────────────────────────────────
 
 def _entry(startup, stream):

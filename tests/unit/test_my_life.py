@@ -22,6 +22,9 @@ from tests.unit.test_own_routes import (  # noqa: F401  (the fixtures, and the b
 from tests.unit.test_words import NEVER, TEMPLATES, visible_text
 
 
+needs_node = pytest.mark.skipif(shutil.which('node') is None, reason="no node here to run the page's function")
+
+
 def streams(browser):
     r = browser.get('/api/my-life')
     assert r.status_code == 200
@@ -312,7 +315,8 @@ def a_stream(neuron, values, forecasts_with, stream='lunch'):
     (what StreamModel.forecastsWith says: an adapter's name, None for the last value)."""
     lunch(neuron.networkDB, list(range(values)), lambda i, v: v[i], stream=stream)
     neuron.aiengine = neuron.aiengine or SimpleNamespace(streamModels={})        # each stream a model of its own
-    neuron.aiengine.streamModels[relay_uuid(stream, ME)] = SimpleNamespace(forecastsWith=lambda: forecasts_with)
+    neuron.aiengine.streamModels[relay_uuid(stream, ME)] = SimpleNamespace(
+        forecastsWith=lambda: forecasts_with, data=list(range(values)))
 
 
 def made_with(browser, stream='lunch'):
@@ -390,6 +394,78 @@ def test_under_30_values_it_says_it_is_waiting_for_30_and_how_many_there_are(neu
     assert made_with(browser) == {
         'adapter': 'last value',
         'text': f'Next prediction is repeating the last value: waiting for 30 values ({values} so far)'}
+
+
+def engine_streams(browser):
+    """What Local predictions reads (/api/engine/streams), each model's stream by its observation stream's uuid."""
+    r = browser.get('/api/engine/streams')
+    assert r.status_code == 200
+    return {s['observation_stream_uuid']: s for s in r.get_json()['streams'] if s['stream_type'] == 'active_model'}
+
+
+def test_the_streams_route_gives_the_words_my_life_gives_for_each_stream(neuron, browser):
+    """Local predictions' Engine line and My life said different things of weight (12 values): 'no model beats it on this
+    stream right now' and 'waiting for 30 values (12 so far)'. The words are made once (my_life.made_with_words) and the
+    route gives them as My life does, whichever the stream's forecast: the last value, waiting or not, or a model's."""
+    a_stream(neuron, 12, None, stream='weight')
+    a_stream(neuron, 45, 'ETSAdapter', stream='sleep-hours')
+    a_stream(neuron, 39, None, stream='steps')
+    mine, engine = streams(browser), engine_streams(browser)
+    assert sorted(mine) == ['sleep-hours', 'steps', 'weight']
+    for name in mine:
+        assert engine[relay_uuid(name, ME)]['made_with'] == mine[name]['made_with'] is not None
+    assert engine[relay_uuid('weight', ME)]['made_with']['text'] == (
+        'Next prediction is repeating the last value: waiting for 30 values (12 so far)')
+    assert engine[relay_uuid('steps', ME)]['made_with']['text'] == ETS_ONLY
+    assert engine[relay_uuid('sleep-hours', ME)]['made_with']['text'] == ETS
+
+
+def test_the_streams_route_says_nothing_of_what_made_the_forecast_of_a_model_that_cannot_say(neuron, browser):
+    neuron.aiengine = SimpleNamespace(streamModels={
+        relay_uuid('a', ME): SimpleNamespace(data=[1, 2, 3]),                               # no forecastsWith
+        relay_uuid('b', ME): SimpleNamespace(forecastsWith=lambda: None),                   # no data
+    })
+    engine = engine_streams(browser)
+    assert engine[relay_uuid('a', ME)]['made_with'] is None
+    assert engine[relay_uuid('b', ME)]['made_with'] is None
+
+
+def engine_line(stream):
+    """The page's own updateStreamMeta, run in node for one stream of the route's answer; the text it puts in the Engine
+    line's place (its tags taken out)."""
+    page = (TEMPLATES / 'local_predictions.html').read_text()
+    script = '\n'.join([
+        re.search(r'^const ADAPTER_CLASS_LABELS = \{.*?\};', page, re.M | re.S).group(0),
+        'const meta = {innerHTML: ""};',
+        'const document = {getElementById: () => meta, querySelector: () => null};',
+        *(function_source(page, name) for name in
+          ('esc', 'isUuidLike', 'shortUuid', 'getStreamDisplayName', 'updateStreamMeta')),
+        f'updateStreamMeta({json.dumps(stream)}); console.log(JSON.stringify(meta.innerHTML));'])
+    done = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    return ' '.join(re.sub(r'<[^>]+>', ' ', json.loads(done.stdout)).split())
+
+
+def a_model_of_the_route(**over):
+    return {'stream_name': 'weight', 'stream_uuid': 'u', 'prediction_stream_uuid': 'p', 'active_adapter': 'XgbAdapter',
+            'forecasts_with': '', 'made_with': None, **over}
+
+
+@needs_node
+def test_the_engine_line_shows_the_words_the_route_gives_and_has_none_of_its_own():
+    template = (TEMPLATES / 'local_predictions.html').read_text()
+    assert 'sending the last value' not in template and 'on this stream right now' not in template
+    words = 'Next prediction is repeating the last value: waiting for 30 values (12 so far)'
+    shown = engine_line(a_model_of_the_route(made_with={'adapter': 'last value', 'text': words}))
+    assert f'Engine Automatic ({words})' in shown
+    other = engine_line(a_model_of_the_route(made_with={'adapter': 'last value', 'text': 'Whatever the route says <b>x</b>'}))
+    assert 'Engine Automatic (Whatever the route says &lt;b&gt;x&lt;/b&gt;)' in other
+
+
+@needs_node
+def test_the_engine_line_says_nothing_of_the_last_value_when_the_route_has_no_words():
+    shown = engine_line(a_model_of_the_route(made_with=None))
+    assert shown.endswith('Engine Automatic') and 'last value' not in shown
 
 
 @pytest.mark.parametrize('values, text', [
@@ -507,9 +583,6 @@ def test_the_page_names_each_of_the_three_things_it_shows_for_a_stream():
 
 def test_the_empty_state_links_to_the_page_its_buttons_are_on(browser):
     assert 'href="/p2p"' in browser.get('/my-life').get_data(as_text=True).split('id="emptyState"')[1]
-
-
-needs_node = pytest.mark.skipif(shutil.which('node') is None, reason="no node here to run the page's function")
 
 
 def render(page, stream, now=1_000_000):

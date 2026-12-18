@@ -1252,9 +1252,10 @@ function updateStreamMeta(stream) {
             ? ' <span class="text-muted">(until 350 points and 4 GB of free memory)</span>'
             : '';
         // A model is used only where it has beaten the last value on the stream.
+        // A stream on the last value says why in My life's words (made_with).
         let sends = '';
         if (stream.forecasts_with === '') {
-            sends = ' <span class="text-muted">(sending the last value: no model beats it on this stream right now)</span>';
+            sends = stream.made_with ? ` <span class="text-muted">(${esc(stream.made_with.text)})</span>` : '';
         } else if (stream.forecasts_with && stream.forecasts_with !== stream.active_adapter) {
             const withLabel = ADAPTER_CLASS_LABELS[stream.forecasts_with] || stream.forecasts_with;
             // Automatic tries the other models where its own gives the last value.
