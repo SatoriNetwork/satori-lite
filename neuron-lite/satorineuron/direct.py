@@ -66,6 +66,7 @@ MAX_MESSAGE = 128 * 1024  # characters a link may send in one message: strfry ta
 MAX_FILTERS = 20  # a REQ's filters: the follower asks one for each 200 streams of the one publisher it follows (strfry takes 200)
 MAX_BUFFERED = 1024 * 1024  # bytes a link may have unsent, queued for a peer that does not read: past it the link is ended
 REFUSAL_LOG_S = 60  # a refused setup message is told in the log once in this many seconds for each reason
+ICE_HOLDOFF_S = 60  # after an ask of Central's ice servers that failed, no new ask for this long (start.py's DIRECT_ICE_RETRY is the same minute)
 
 
 class NeverReached(RuntimeError):
@@ -270,6 +271,8 @@ class Direct:
         self.relay, self.withheld, self.pipeS = relay, withheld, pipeS  # the relay's ws URL or None; stream -> private?; seconds
         self._send = publish
         self._ice = None  # (servers, at, ttl)
+        self._iceFailedAt = None  # when the last ask of Central's ice servers failed
+        self._iceAsk = None  # the ask in flight, shared by whoever wants the servers meanwhile
         self._started = self._t()
         self._seen = SeenSet(1000)
         self._pending = {}  # sid -> (peer, the future an answer resolves)
@@ -305,18 +308,30 @@ class Direct:
         return isNumber(e.get('created_at')) and abs(self._t() - e['created_at']) <= self.skewS
 
     async def iceServers(self):
-        """Central's servers while the last answer is within half its ttl; fetched again after; the old ones while they hold."""
+        """Central's servers while the last answer is within half its ttl; fetched again after; the old ones while they hold. An ask
+        that failed (Central does not answer, or answers no servers) is not made again for ICE_HOLDOFF_S, and one in flight is
+        shared: a link that redials every few seconds, and eight of them, ask Central about once a minute, not at each redial."""
         if self._ice and self.now() - self._ice[1] < self._ice[2] / 2:
             return self._ice[0]
+        if self._iceFailedAt is None or self.now() - self._iceFailedAt >= ICE_HOLDOFF_S:
+            if self._iceAsk is None:
+                self._iceAsk = asyncio.ensure_future(self._askIce())
+            await asyncio.shield(self._iceAsk)  # a want that is given up does not end the ask for the others
+        return self._ice[0] if self._ice and self.now() - self._ice[1] < self._ice[2] else None
+
+    async def _askIce(self):
         try:
             r = await self.central().ice()
             servers = r.get('ice_servers') if isinstance(r, dict) else None
             ttl = r.get('ttl') if isinstance(r, dict) else None
             if isinstance(servers, list) and isFinite(ttl) and ttl > 0:
                 self._ice = (servers, self.now(), ttl)
+                return
         except Exception as err:
             log.info('direct links wait for the ice servers: %s', err)
-        return self._ice[0] if self._ice and self.now() - self._ice[1] < self._ice[2] else None
+        finally:
+            self._iceAsk = None
+        self._iceFailedAt = self.now()
 
     async def _gathered(self, pc):
         """Returns when ICE gathering is complete, or after gatherMs: the whole sdp goes in one event."""

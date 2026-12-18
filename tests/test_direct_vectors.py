@@ -766,7 +766,8 @@ class TestOurIceServersAreMissingWhileTheFollowerRedials:
     nothing, the peer was never reached: the bridge goes on, and the link opens at the first dial after Central is back."""
 
     async def test_no_dial_without_ice_servers_ends_the_bridge_and_the_link_opens_at_the_first_dial_after_they_are_back(self, peers):
-        follower, publisher = peers.party(answerMs=300), peers.party()
+        later = [0]  # the follower's clock runs ahead by this: a failed ask of Central's servers is not made again for a minute
+        follower, publisher = peers.party(answerMs=300, now=lambda: time.time() + later[0]), peers.party()
         central = SimpleNamespace(down=True)
 
         async def ice():
@@ -782,6 +783,7 @@ class TestOurIceServersAreMissingWhileTheFollowerRedials:
                 assert drops == [], n  # the third dial that had no ice servers does not end it, nor any after
             assert opens == [] and peers.pcs == [] and offers_of(peers, follower) == [] and publisher._offers == {}  # nothing was made or sent
             central.down = False
+            later[0] = 60  # the minute has gone by since the last failed ask
             follower.answerMs = 8000
             ws = await wsconnect(bridge.url)
             await ws.send(REQ_ALL)
@@ -789,6 +791,27 @@ class TestOurIceServersAreMissingWhileTheFollowerRedials:
             assert opens == [1] and drops == [] and bridge.state == 'open'
             assert len(offers_of(peers, follower)) == 1 and len(publisher._offers[follower.key.pubkey]) == 1  # one of the 6 in 10 minutes
             await ws.close()
+        finally:
+            await bridge.close()
+
+    async def test_redials_every_10_s_for_5_minutes_ask_central_once_a_minute_not_at_each(self, peers):
+        """The servers it had have run out, as the dials of a link do every 10 s or so while Central is down (a dial that never reached the
+        peer is not counted, so the bridge goes on): each of the 30 asked Central, and at 8 links, every neuron, once Central is back, a herd."""
+        follower, publisher = peers.party(answerMs=300), peers.party()
+        later, asked = [0], []
+
+        async def ice():
+            asked.append(later[0])
+            raise ConnectionError('Central does not answer')
+        follower.central = lambda: SimpleNamespace(ice=ice)
+        follower.now = lambda: time.time() + later[0]
+        bridge = await Bridge.open(publisher.key.pubkey, follower.dial, onDrop=lambda: None, onOpen=lambda: None, maxFails=3)
+        try:
+            for step in range(30):
+                later[0] = step * 10
+                await knock(bridge)
+            assert asked == [0, 60, 120, 180, 240]
+            assert peers.pcs == [] and offers_of(peers, follower) == []
         finally:
             await bridge.close()
 

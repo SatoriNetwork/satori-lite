@@ -746,6 +746,7 @@ class TestIceServers:
         d = self.party(clock, ice)
         assert await d.iceServers() is None
         failing[0] = False
+        clock.t += 60  # the minute after the failure, in which Central is not asked again
         await d.iceServers()
         failing[0] = True
         clock.t += 2000  # past half its ttl, within it
@@ -757,6 +758,122 @@ class TestIceServers:
                                        {'ice_servers': [], 'ttl': 0}, {'ice_servers': [{'urls': 'x'}], 'ttl': -5}, {'ice_servers': [{'urls': 'x'}], 'ttl': 'soon'}])
     async def test_an_answer_without_servers_or_a_ttl_is_none(self, clock, reply):
         assert await self.party(clock, Ice(lambda: reply)).iceServers() is None
+
+    async def test_a_central_that_stays_down_is_asked_once_a_minute_however_often_the_servers_are_wanted(self, clock):
+        """A link whose cache has run out redials about every 10 s (a dial that never reached the peer is not counted), 8 links, every
+        neuron: each redial asked Central."""
+        ice = Ice(lambda: refuse())
+        d = self.party(clock, ice)
+        for _ in range(30):  # 5 minutes, one want in 10 s
+            assert await d.iceServers() is None
+            clock.t += 10
+        assert ice.calls == 5  # at 0, 60, 120, 180 and 240 s
+
+    async def test_the_ask_a_minute_after_a_failed_one_is_made_and_the_one_before_it_is_not(self, clock):
+        ice = Ice(lambda: refuse())
+        d = self.party(clock, ice)
+        await d.iceServers()
+        clock.t += 59.9
+        await d.iceServers()
+        assert ice.calls == 1
+        clock.t += 0.1  # 60 s after the failure
+        await d.iceServers()
+        assert ice.calls == 2
+
+    async def test_the_hold_off_runs_from_the_failure_not_from_when_the_ask_began(self, clock):
+        """Central that takes 30 s to fail (the call's timeout is 15 s, twice with its 401 retry): the minute is counted from its end."""
+        calls = []
+
+        async def slow():
+            calls.append(1)
+            clock.t += 30
+            raise ConnectionError('timed out')
+        d = self.party(clock, SimpleNamespace(ice=slow))
+        await d.iceServers()
+        clock.t += 59
+        await d.iceServers()
+        assert len(calls) == 1
+        clock.t += 1
+        await d.iceServers()
+        assert len(calls) == 2
+
+    async def test_while_it_is_held_off_the_cached_servers_are_served_while_they_hold_and_none_after(self, clock):
+        failing = [False]
+        ice = Ice(lambda: refuse() if failing[0] else ICE)
+        d = self.party(clock, ice)
+        await d.iceServers()
+        failing[0] = True
+        clock.t += 2000  # past half its ttl: asked, fails
+        assert await d.iceServers() == ICE['ice_servers'] and ice.calls == 2
+        clock.t += 30  # held off: no ask, the servers still hold
+        assert await d.iceServers() == ICE['ice_servers'] and ice.calls == 2
+        clock.t += 1600  # the servers have run out (3630 s of 3600), and the minute is long past: asked again
+        assert await d.iceServers() is None and ice.calls == 3
+        clock.t += 30  # held off, and nothing to serve
+        assert await d.iceServers() is None and ice.calls == 3
+
+    @pytest.mark.parametrize('reply', [None, {}, {'ice_servers': [{'urls': 'x'}], 'ttl': 'soon'}], ids=['nothing', 'empty', 'no ttl'])
+    async def test_an_answer_that_has_no_servers_holds_it_off_too(self, clock, reply):
+        ice = Ice(lambda: reply)
+        d = self.party(clock, ice)
+        for _ in range(6):
+            await d.iceServers()
+            clock.t += 10
+        assert ice.calls == 1
+
+    async def test_a_failure_after_good_answers_is_held_off_from_its_own_time(self, clock):
+        """Central back at the minute: the servers are served, and a failure after them is held off from its own time."""
+        failing = [True]
+        ice = Ice(lambda: refuse() if failing[0] else ICE)
+        d = self.party(clock, ice)
+        await d.iceServers()
+        failing[0] = False
+        clock.t += 60
+        assert await d.iceServers() == ICE['ice_servers'] and ice.calls == 2
+        clock.t += 1801  # past half its ttl: asked, and fails
+        failing[0] = True
+        assert await d.iceServers() == ICE['ice_servers'] and ice.calls == 3
+        clock.t += 59
+        await d.iceServers()
+        assert ice.calls == 3
+        clock.t += 1
+        await d.iceServers()
+        assert ice.calls == 4
+
+    async def test_links_that_want_the_servers_together_while_the_ask_is_out_share_it(self, clock):
+        """Eight links redial in one 10 s while Central hangs for 15 s: one ask, not eight."""
+        release = asyncio.Event()
+        calls = []
+
+        async def hang():
+            calls.append(1)
+            await release.wait()
+            return ICE
+        d = self.party(clock, SimpleNamespace(ice=hang))
+        wants = [asyncio.ensure_future(d.iceServers()) for _ in range(8)]
+        await tick()
+        assert len(calls) == 1
+        release.set()
+        assert await asyncio.gather(*wants) == [ICE['ice_servers']] * 8
+        assert len(calls) == 1
+
+    async def test_they_share_a_failed_ask_too_and_one_of_them_ending_does_not_end_the_ask_for_the_others(self, clock):
+        release = asyncio.Event()
+        calls = []
+
+        async def hang():
+            calls.append(1)
+            await release.wait()
+            raise ConnectionError('timed out')
+        d = self.party(clock, SimpleNamespace(ice=hang))
+        wants = [asyncio.ensure_future(d.iceServers()) for _ in range(3)]
+        await tick()
+        wants[0].cancel()  # a dial that was given up while it waited
+        release.set()
+        assert await asyncio.gather(*wants[1:]) == [None, None]
+        assert len(calls) == 1
+        await d.iceServers()
+        assert len(calls) == 1  # held off from the failure
 
 
 # --- 1. the setup messages ---------------------------------------------------------------------------------------------

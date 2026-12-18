@@ -1290,7 +1290,8 @@ def central_back_after(neuron, clock, refusals):
 
 def ice_loop(neuron, calls, opened, clock):
     """The loop, started, on a neuron that follows a publisher that takes links: everything it calls stubbed but the direct pass
-    and the link it opens (the step that connects the relays gives the pass its relay). `opened` gets the virtual time of each link."""
+    and the link it opens (the step that connects the relays gives the pass its relay), its Direct on the virtual time.
+    `opened` gets the virtual time of each link."""
     follow(neuron, pub(1), 'a')
     loop_of(neuron, calls)
     del neuron._networkDirectPass  # the real one
@@ -1305,6 +1306,13 @@ def ice_loop(neuron, calls, opened, clock):
         opened.append(clock.now)
         await real(provider, ConfigClass)
     neuron._networkLinkOpen = link_open
+    init = neuron._networkDirectInit
+    base = time.time()
+
+    def init_on_the_clock():  # its Direct holds off a failed ask for a minute: of the virtual time the waits above move
+        init()
+        neuron._direct.now = lambda: base + clock.now
+    neuron._networkDirectInit = init_on_the_clock
     return asyncio.ensure_future(neuron._networkReconcileLoop())
 
 
