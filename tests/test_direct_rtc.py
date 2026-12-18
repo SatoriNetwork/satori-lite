@@ -128,6 +128,135 @@ class TestClose:
         assert errors == []
 
 
+# --- the libraries' own log lines ---------------------------------------------------------------------------------------
+
+import gc  # noqa: E402
+import logging  # noqa: E402
+
+import satorineuron.direct_rtc as direct_rtc  # noqa: E402
+
+
+def inAioice(src):
+    """What `src` defines, run in a module named as aioice's are (`aioice.turn`): its frames are what the filter reads."""
+    scope = {'__name__': 'aioice.turn'}
+    exec(compile(src, 'aioice/turn.py', 'exec'), scope)
+    return scope
+
+
+WRITE = '''
+def write(transport, times):
+    for _ in range(times):
+        transport.write(b'x')
+'''
+RAISE = '''
+async def timeout():
+    raise TransactionTimeout()
+'''
+
+
+@pytest.fixture
+def quiet(monkeypatch):
+    """`quietLibraries()` as an image with aioice 0.10 (the leak's) runs it: the test venv's aioice is 0.15, which does not leak. The
+    loggers it touches are put back."""
+    asyncio_log, aioice_log = logging.getLogger('asyncio'), logging.getLogger('aioice')
+    filters, level = list(asyncio_log.filters), aioice_log.level
+    monkeypatch.setattr('importlib.metadata.version', lambda name: '0.10.2')
+    yield lambda: direct_rtc.quietLibraries()  # (looked up when called: a test of it is red alone, not the whole file)
+    asyncio_log.filters[:] = filters
+    aioice_log.setLevel(level)
+
+
+async def closedTcp():
+    """An asyncio TCP transport that has been closed: each write to it is a write after the close."""
+    server = await asyncio.start_server(lambda r, w: None, '127.0.0.1', 0)
+    port = server.sockets[0].getsockname()[1]
+    transport, _ = await asyncio.get_running_loop().create_connection(asyncio.Protocol, '127.0.0.1', port)
+    transport.close()
+    server.close()
+    return transport
+
+
+def said(caplog, text):
+    return [r for r in caplog.records if r.name == 'asyncio' and r.getMessage().startswith(text)]
+
+
+class TestQuietLibraries:
+    """aioice 0.10 (the image's Python 3.10 cannot take the 0.15 that fixes it) leaves its TURN send tasks running when a connection
+    closes: asyncio writes 'socket.send() raised exception.' for each task, then 'Task exception was never retrieved' ~60 s later.
+    Both are the library's, and say nothing of a link."""
+
+    async def test_aioice_says_only_warnings(self, quiet):
+        logging.getLogger('aioice').setLevel(logging.NOTSET)
+        quiet()
+        assert logging.getLogger('aioice').level == logging.WARNING
+
+    async def test_the_write_to_a_closed_socket_that_aioice_makes_is_not_said(self, quiet, caplog):
+        transport = await closedTcp()
+        quiet()
+        inAioice(WRITE)['write'](transport, 8)
+        assert said(caplog, 'socket.send()') == []
+
+    async def test_the_same_write_from_anything_else_is_said(self, quiet, caplog):  # also the control: the test does see asyncio's log
+        transport = await closedTcp()
+        quiet()
+        scope = {'__name__': 'something.else'}
+        exec(compile(WRITE, 'else.py', 'exec'), scope)
+        scope['write'](transport, 8)
+        assert len(said(caplog, 'socket.send()')) >= 1
+
+    async def test_a_task_of_aioice_that_ends_in_an_error_nobody_read_is_not_said(self, quiet, caplog):
+        quiet()
+        scope = inAioice(RAISE)
+        scope['TransactionTimeout'] = stun.TransactionTimeout
+        task = asyncio.ensure_future(scope['timeout']())
+        await asyncio.sleep(0)
+        del task
+        gc.collect()
+        assert said(caplog, 'Task exception was never retrieved') == []
+
+    async def test_a_task_of_ours_that_ends_in_an_error_nobody_read_is_said(self, quiet, caplog):
+        quiet()
+
+        async def fails():
+            raise ValueError('ours')
+        task = asyncio.ensure_future(fails())
+        await asyncio.sleep(0)
+        del task
+        gc.collect()
+        assert len(said(caplog, 'Task exception was never retrieved')) == 1
+
+    async def test_every_other_record_of_asyncio_is_said_aioice_frame_and_error_or_not(self, quiet, caplog):
+        quiet()
+        loop = asyncio.get_running_loop()
+        loop.call_exception_handler({'message': 'Exception in callback', 'exception': stun.TransactionTimeout()})
+        loop.call_exception_handler({'message': 'Task was destroyed but it is pending!', 'exception': stun.TransactionTimeout()})
+        scope = inAioice('import logging\ndef say():\n    logging.getLogger("asyncio").warning("Executing <Task> took 0.3 seconds")\n'
+                         '    logging.getLogger("asyncio").error("Task exception was never retrieved")\n')
+        scope['say']()  # an aioice frame, and the unread task's words, but no error of aioice's in the record
+        assert [len(said(caplog, t)) for t in ('Exception in callback', 'Task was destroyed', 'Executing', 'Task exception was never')] == [1, 1, 1, 1]
+
+    async def test_aioice_0_15_and_after_are_left_as_they_are(self, quiet, caplog, monkeypatch):
+        """The leak is fixed there (and Python 3.11 is its floor): the filter is not even put on."""
+        for current in ('0.15.0', '0.15.1', '0.16', '1.0'):
+            monkeypatch.setattr('importlib.metadata.version', lambda name, current=current: current)
+            logging.getLogger('asyncio').filters[:] = []
+            direct_rtc.quietLibraries()
+            assert logging.getLogger('asyncio').filters == [], current
+            assert logging.getLogger('aioice').level == logging.WARNING  # what start.py always did
+
+    async def test_before_0_15_it_is_put_on_and_a_version_it_cannot_read_leaves_asyncio_alone(self, quiet, monkeypatch):
+        for current, filtered in (('0.10.2', True), ('0.14.9', True), ('0.9', True), ('unreadable', False)):
+            monkeypatch.setattr('importlib.metadata.version', lambda name, current=current: current)
+            logging.getLogger('asyncio').filters[:] = []
+            direct_rtc.quietLibraries()
+            assert bool(logging.getLogger('asyncio').filters) is filtered, current
+
+    async def test_called_again_it_is_one_filter(self, quiet):
+        quiet()
+        quiet()
+        assert len(logging.getLogger('asyncio').filters) == 1
+
+
 # --- two aiortc peers in one process, over the loopback, through the core -----------------------------------------------
 
 class _Stun(asyncio.DatagramProtocol):

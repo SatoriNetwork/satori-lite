@@ -30,9 +30,13 @@ Relay-only (`seam(relayOnly=True)`): aiortc has no ICE transport policy, aioice 
 connection before gathering starts, so only relayed candidates are made. aioice 0.10 (the image's Python 3.10) still gathers
 a server-reflexive candidate under that policy while aioice 0.15 does not, so a strict proof also gives an ICE list that
 holds the TURN server alone.
+
+The libraries' log lines: `quietLibraries()`, which start.py calls once at the neuron's own level of logging (not at debug).
 """
 import asyncio
+import importlib.metadata
 import logging
+import sys
 
 from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
 from aiortc.rtcdtlstransport import RTCCertificate
@@ -156,6 +160,61 @@ class RtcPeerConnection:
         sctp = self._pc.sctp
         if sctp is not None:
             sctp.transport.transport.iceGatherer._connection._transport_policy = TransportPolicy.RELAY
+
+
+# -- the libraries' own log lines --------------------------------------------------------------------------------------------
+
+LEAK_FIXED_IN = (0, 15)  # aioice, which needs Python 3.11 from there: the image's Python 3.10 cannot take it
+
+
+def _aioiceVersion():
+    """aioice's (major, minor), or None when it cannot be read."""
+    try:
+        return tuple(int(part) for part in importlib.metadata.version('aioice').split('.')[:2])
+    except (importlib.metadata.PackageNotFoundError, ValueError):
+        return None
+
+
+def _fromAioice(frame):
+    """Whether a frame of aioice is on the stack that `frame` ends."""
+    while frame is not None:
+        module = frame.f_globals.get('__name__', '')
+        if module == 'aioice' or module.startswith('aioice.'):
+            return True
+        frame = frame.f_back
+    return False
+
+
+class _AioiceLeak(logging.Filter):
+    """Drops two of asyncio's records, and only these two and only when they are aioice's: what a closed connection's TURN sends
+    leave behind. aioice before 0.15 sends to its TURN server in tasks it does not keep (TurnTransport.sendto), and a connection
+    closed while one is out (a link replaced by a newer offer, a dial given up) leaves it running: its retransmissions write to
+    the closed socket (asyncio's 'socket.send() raised exception.', a WARNING for each write from the sixth, written from aioice's
+    own frame), and about a minute later it ends in aioice's TransactionTimeout that nobody reads ('Task exception was never
+    retrieved', an ERROR, written when the task is collected, whose error is aioice's). Neither says anything of a link."""
+
+    def filter(self, record):
+        if record.levelno == logging.WARNING and record.msg == 'socket.send() raised exception.':
+            return not _fromAioice(sys._getframe())
+        if record.levelno == logging.ERROR and str(record.msg).startswith('Task exception was never retrieved') and record.exc_info:
+            module = type(record.exc_info[1]).__module__
+            return not (module == 'aioice' or module.startswith('aioice.'))
+        return True
+
+
+_aioiceLeak = _AioiceLeak()  # one, so that a second call does not stack another (a logger keeps a filter once)
+
+
+def quietLibraries():
+    """What the libraries under a link write that says nothing of one. aioice writes about 19 INFO lines for each link (every
+    candidate, every check): its logger says warnings and up. And asyncio's two records of its TURN leak (`_AioiceLeak`), put on
+    only below aioice 0.15, where the leak is fixed: an image with the newer aioice runs this and changes nothing of asyncio's log,
+    so this workaround is dead code there and goes with the image's move to Python 3.11. A version that cannot be read is
+    taken as the newer."""
+    logging.getLogger('aioice').setLevel(logging.WARNING)
+    version = _aioiceVersion()
+    if version is not None and version < LEAK_FIXED_IN:
+        logging.getLogger('asyncio').addFilter(_aioiceLeak)
 
 
 def seam(relayOnly=False):

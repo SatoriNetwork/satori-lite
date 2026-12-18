@@ -183,6 +183,28 @@ class TestInit:
         neuron._networkDirectInit()
         assert aioice.level == logging.NOTSET
 
+    @pytest.fixture
+    def asyncioLog(self, monkeypatch):
+        """asyncio's logger as the process has it, on an image whose aioice is the leaking 0.10 (the test venv's is not), put back."""
+        logger = logging.getLogger('asyncio')
+        filters = list(logger.filters)
+        monkeypatch.setattr('importlib.metadata.version', lambda name: '0.10.2')
+        yield logger
+        logger.filters[:] = filters
+
+    async def test_asyncio_does_not_write_about_aioices_leak_at_the_neurons_level_of_info(self, neuron, aioice, asyncioLog):
+        """aioice 0.10 leaves TURN send tasks running when a link's connection closes: asyncio writes 'socket.send() raised
+        exception.' for each and, a minute on, 'Task exception was never retrieved' (direct_rtc.quietLibraries)."""
+        from satorineuron.direct_rtc import _aioiceLeak
+        neuron._networkDirectInit()
+        assert _aioiceLeak in asyncioLog.filters
+
+    async def test_asyncio_is_left_as_it_is_when_the_config_asks_for_debug(self, neuron, aioice, asyncioLog):
+        from satorineuron.direct_rtc import _aioiceLeak
+        start.config.get.return_value = {'logging level': 'debug'}
+        neuron._networkDirectInit()
+        assert _aioiceLeak not in asyncioLog.filters
+
     async def test_the_ice_servers_are_centrals_asked_off_the_loop(self, neuron):
         neuron._networkDirectInit()
         assert await neuron._direct.iceServers() == ICE['ice_servers']
