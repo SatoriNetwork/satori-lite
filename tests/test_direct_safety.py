@@ -5,6 +5,7 @@ MAX_FILTERS, MAX_BUFFERED) and a relay's own: strfry takes 128 KB a message and 
 the follower's REQ is one filter for each 200 streams of the one publisher it follows."""
 import asyncio
 import json
+import logging
 import time
 from pathlib import Path
 
@@ -13,7 +14,7 @@ import pytest
 from satorineuron import direct
 from satorineuron.direct import KIND_DATASTREAM_DATA, matches, select
 from tests.fake_direct import Emitter, until
-from tests.test_direct import net, own, rtc, clock, tick, up  # noqa: F401  (the fixtures)
+from tests.test_direct import Ice, net, own, refuse, rtc, clock, tick, up  # noqa: F401  (the fixtures)
 
 
 # --- the offers: a stranger's keys are free, the places are 16 ------------------------------------------------------------
@@ -40,6 +41,76 @@ class TestOffers:
         again = [net.offer(a, b.key.pubkey, sid=f'a{i}') for i in range(3)]
         await asyncio.gather(*(b.onSignal(o) for o in others + again))
         assert len(net.sent) == 18  # 15 others and 3 of the one (its own place each time: 16 keys, not 18)
+
+
+# --- a refusal is said: the dialer waits in vain, so the publisher's log is where the reason can be read --------------------------
+
+class TestRefusalsAreSaid:
+    """An offer that is not answered is told in the log at INFO, at most one line a minute for each reason: a publisher at its
+    cap, or probed, shows it (the dialer sits until its answerMs and backs off an hour, with nothing to read on its side)."""
+
+    @staticmethod
+    def told(caplog):
+        return [r.getMessage() for r in caplog.records if r.name == 'satorineuron.direct' and r.levelno == logging.INFO
+                and 'refused' in r.getMessage()]
+
+    async def test_a_link_past_the_cap_is_said_once_for_all_that_come_at_once(self, net, rtc, caplog):
+        caplog.set_level(logging.INFO, 'satorineuron.direct')
+        b = net.party(gatherMs=300, openMs=300, maxIn=1)
+        await asyncio.gather(*(b.onSignal(net.offer(net.newKey(), b.key.pubkey, sid=f's{i}')) for i in range(4)))
+        [line] = self.told(caplog)  # three refused, one line
+        assert 'full' in line
+
+    async def test_the_seventh_offer_of_a_key_in_the_window_is_said_with_its_name(self, net, rtc, caplog):
+        caplog.set_level(logging.INFO, 'satorineuron.direct')
+        b = net.party(gatherMs=300, openMs=300, offersPer=2)
+        a = net.newKey()
+        for i in range(3):
+            await b.onSignal(net.offer(a, b.key.pubkey, sid=f'a{i}'))
+        [line] = self.told(caplog)
+        assert 'offers' in line and direct.link_label(a.pubkey) in line
+
+    async def test_each_reason_has_its_own_line_and_the_same_reason_speaks_again_after_a_minute(self, net, rtc, clock, caplog):
+        caplog.set_level(logging.INFO, 'satorineuron.direct')
+        b = net.party(gatherMs=300, openMs=300, maxIn=1)
+
+        async def full():  # three at once: one takes the place, two are refused
+            await asyncio.gather(*(b.onSignal(net.offer(net.newKey(), b.key.pubkey, sid=f's{i}')) for i in range(3)))
+
+        async def forged():
+            await b.onSignal({**net.offer(net.newKey(), b.key.pubkey), 'sig': 'f' * 128})
+        await full()
+        await forged()
+        assert len(self.told(caplog)) == 2  # a line for each reason
+        await full()
+        await forged()
+        assert len(self.told(caplog)) == 2  # the same two reasons, in the same minute
+        clock.t += 61
+        await full()
+        await forged()
+        assert len(self.told(caplog)) == 4
+
+    async def test_a_bad_signature_is_said(self, net, rtc, caplog):
+        caplog.set_level(logging.INFO, 'satorineuron.direct')
+        b = net.party(gatherMs=300, openMs=300)
+        forged = {**net.offer(net.newKey(), b.key.pubkey), 'sig': 'f' * 128}
+        await b.onSignal(forged)
+        [line] = self.told(caplog)
+        assert 'signature' in line
+        assert b.incoming() == [] and net.sent == []
+
+    async def test_no_ice_servers_is_said(self, net, rtc, caplog):
+        caplog.set_level(logging.INFO, 'satorineuron.direct')
+        b = net.party(ice=Ice(lambda: {'ice_servers': [], 'ttl': 3600}), gatherMs=300, openMs=300)
+        await b.onSignal(net.offer(net.newKey(), b.key.pubkey))
+        [line] = self.told(caplog)
+        assert 'ice servers' in line
+
+    async def test_a_setup_that_is_answered_says_nothing(self, net, rtc, caplog):
+        caplog.set_level(logging.INFO, 'satorineuron.direct')
+        b = net.party(gatherMs=300, openMs=300)
+        await b.onSignal(net.offer(net.newKey(), b.key.pubkey))
+        assert len(net.sent) == 1 and self.told(caplog) == []
 
 
 # --- what a link says: bounded -----------------------------------------------------------------------------------------

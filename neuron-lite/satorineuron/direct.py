@@ -63,6 +63,7 @@ HEX64 = re.compile(r'[0-9a-f]{64}')  # used with fullmatch: `$` would let a trai
 MAX_MESSAGE = 128 * 1024  # characters a link may send in one message: strfry takes 128 KB. A link that sends more is ended.
 MAX_FILTERS = 20  # a REQ's filters: the follower asks one for each 200 streams of the one publisher it follows (strfry takes 200)
 MAX_BUFFERED = 1024 * 1024  # bytes a link may have unsent, queued for a peer that does not read: past it the link is ended
+REFUSAL_LOG_S = 60  # a refused setup message is told in the log once in this many seconds for each reason
 
 
 class Key(NamedTuple):
@@ -359,6 +360,7 @@ class Direct:
         self._offers = {}  # sender -> [when each offer arrived]
         self._offered = 0  # the offers taken on so far (a link's `n`)
         self._incoming = {}  # sender -> _Link
+        self._refusedAt = {}  # refusal reason -> when it was last told in the log
         self._answering = {}  # sender -> the offers of it being answered now: they hold a place of maxIn before their link is in _incoming
         self._kept = {}  # event id -> event: what we published of our own streams, oldest first
 
@@ -491,9 +493,10 @@ class Direct:
         try:
             if (not isinstance(e, dict) or e.get('kind') != KIND_SIGNAL or e.get('pubkey') == self.key.pubkey
                     or not self._fresh(e) or self._seen.has(e.get('id')) or not isinstance(e.get('tags'), list)
-                    or not any(_isTag(x) and len(x) > 1 and x[0] == 'p' and x[1] == self.key.pubkey for x in e['tags'])
-                    or not self.verifyEvent(e)):
+                    or not any(_isTag(x) and len(x) > 1 and x[0] == 'p' and x[1] == self.key.pubkey for x in e['tags'])):
                 return
+            if not self.verifyEvent(e):
+                return self._refused('bad signature')
             self._seen.add(e['id'])
             m = self._plain(e)
             if m['type'] == 'answer':
@@ -507,15 +510,23 @@ class Direct:
         except Exception:  # not for us, or not a message: ignored
             pass
 
+    def _refused(self, reason, peer=None):
+        """A setup message that is not answered, told in the log at most once a minute for each reason: the dialer only waits for
+        its answer, so what a publisher at its cap or being probed has to say is here."""
+        now = self.now()
+        if now - self._refusedAt.get(reason, -math.inf) >= REFUSAL_LOG_S:
+            self._refusedAt[reason] = now
+            log.info('direct links: setup message refused: %s%s', reason, f' (from {link_label(peer)})' if peer else '')
+
     async def _onOffer(self, peer, m):
         times = [x for x in self._offers.get(peer, []) if self.now() - x < self.offerWindowS]
         if len(times) >= self.offersPer:
-            return
+            return self._refused('too many offers from one key', peer)
         self._offers[peer] = [*times, self.now()]
         if len(self._offers) > 500:
             del self._offers[next(iter(self._offers))]
         if len({*self._incoming, *self._answering} - {peer}) >= self.maxIn:  # a link is in _incoming only once its gathering is done
-            return
+            return self._refused('the links are full', peer)
         self._answering[peer] = self._answering.get(peer, 0) + 1  # (no await since the check: offers that come at once are counted one by one)
         try:
             await self._answerOffer(peer, m)
@@ -530,7 +541,7 @@ class Direct:
         n = self._offered
         servers = await self.iceServers()
         if not servers:
-            return
+            return self._refused('no ice servers', peer)
         pc = self.RTCPeerConnection({'iceServers': servers})
         link = _Link(peer, pc, n)
         try:
