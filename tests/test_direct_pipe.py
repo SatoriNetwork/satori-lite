@@ -74,6 +74,14 @@ class FakeRelay:
     def reqs(self):
         return [m for m in self.frames if m[0] == 'REQ']
 
+    def asked(self):
+        """What each REQ asked, whatever id it came with (the link makes its own for the relay, one for each REQ)."""
+        return [m[2:] for m in self.reqs()]
+
+    def rid(self, n=-1):
+        """The id the relay knows the nth REQ it was sent by."""
+        return self.reqs()[n][1]
+
     async def push(self, e):
         for ws, subs in list(self._live.items()):
             for id_, filters in subs.items():
@@ -253,7 +261,7 @@ class TestRelayRuns:
         b, app = await publisher(net, strfry)
         app.send(['REQ', 'f', {'#d': ['s1'], 'since': 5, 'until': 90, 'limit': 7, 'ids': ['ab' * 32]}])
         await until(lambda: app.kinds('EOSE'))
-        assert strfry.reqs() == [['REQ', 'f', {
+        assert strfry.asked() == [[{
             '#d': ['s1'], 'since': 5, 'until': 90, 'limit': 7, 'ids': ['ab' * 32],
             'authors': [b.key.pubkey], 'kinds': [KIND_DATASTREAM_ANNOUNCE, KIND_DATASTREAM_DATA]}]]
 
@@ -262,7 +270,7 @@ class TestRelayRuns:
         s = stranger(net).key.pubkey
         app.send(['REQ', 'f', {'authors': [s, b.key.pubkey, s], 'kinds': [34601]}])
         await until(lambda: app.kinds('EOSE'))
-        assert strfry.reqs() == [['REQ', 'f', {'authors': [b.key.pubkey], 'kinds': [34601]}]]
+        assert strfry.asked() == [[{'authors': [b.key.pubkey], 'kinds': [34601]}]]
 
     @pytest.mark.parametrize('authors', [
         'stranger', 'stranger-and-a-prefix-of-ours', 'empty', 'not-a-list', 'null', 'uppercase-of-ours'])
@@ -284,7 +292,7 @@ class TestRelayRuns:
         strfry.events += [mine, theirs]
         app.send(['REQ', 'f', {'authors': [s.key.pubkey]}, {'#d': ['s1']}])
         await until(lambda: app.kinds('EOSE'))
-        assert strfry.reqs() == [['REQ', 'f', {'#d': ['s1'], 'authors': [b.key.pubkey], 'kinds': [34600, 34601]}]]
+        assert strfry.asked() == [[{'#d': ['s1'], 'authors': [b.key.pubkey], 'kinds': [34600, 34601]}]]
         assert app.ids() == [mine['id']]
 
     @pytest.mark.parametrize('kinds, sent', [
@@ -316,7 +324,7 @@ class TestRelayRuns:
         await strfry.push(first)
         await until(lambda: app.ids() == [first['id']])
         app.send(['CLOSE', 'f'])
-        await until(lambda: ['CLOSE', 'f'] in strfry.frames)
+        await until(lambda: ['CLOSE', strfry.rid()] in strfry.frames)
         await strfry.push(own(b, 's1', 2, T0 + 2))  # a relay would have stopped; this one pushes to any it has: it is not carried
         await tick(0.1)
         assert app.ids() == [first['id']]
@@ -356,8 +364,9 @@ class TestRelayRuns:
         s = stranger(net).key.pubkey
         app.send(['REQ', 'f', {'kinds': [34601]}])
         await until(lambda: app.kinds('EOSE'))
+        asked = strfry.rid()
         app.send(['REQ', 'f', {'authors': [s]}])
-        await until(lambda: ['CLOSE', 'f'] in strfry.frames and len(app.kinds('EOSE')) == 2)
+        await until(lambda: ['CLOSE', asked] in strfry.frames and len(app.kinds('EOSE')) == 2)
         assert len(strfry.reqs()) == 1
 
     async def test_an_event_is_still_refused_and_never_reaches_the_relay(self, net, strfry):
@@ -392,7 +401,7 @@ class TestRelayRuns:
         b, app = await publisher(net, strfry)
         app.send(['REQ', 'f', {'kinds': [34601]}])
         await until(lambda: app.kinds('EOSE'))
-        await strfry.say('CLOSED', 'f', 'error: shutting down')
+        await strfry.say('CLOSED', strfry.rid(), 'error: shutting down')
         await tick(0.1)
         e = own(b, 's1', 1, T0 + 1)
         b.record(e)
@@ -447,7 +456,7 @@ class TestRelayRuns:
         for i in ('a', 'b', 'c'):
             app.send(['REQ', i, {'kinds': [34601]}])
         await until(lambda: ['CLOSED', 'c', 'error: too many subscriptions'] in app.got and len(app.kinds('EOSE')) == 2)
-        assert [r[1] for r in strfry.reqs()] == ['a', 'b']
+        assert len(strfry.reqs()) == 2  # a and b; c was refused before it reached the relay
         app.send(['CLOSE', 'a'])
         app.send(['REQ', 'c', {'kinds': [34601]}])
         await until(lambda: len(strfry.reqs()) == 3)

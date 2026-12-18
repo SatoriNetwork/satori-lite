@@ -246,8 +246,11 @@ def narrow(filters, pubkey):
 
 class _Sub:
     """A follower's subscription on a link: its filters, who still owes it an end (`owed`: 'ring', 'pipe'; its EOSE goes when both
-    have given theirs), the pipe that carries its narrowed REQ (None when none does), and, while one does, what has gone out on it
-    (`sent`: ids and the digests of what a copy shares, so that an event goes out once whichever of the two has it first)."""
+    have given theirs), the pipe that carries its narrowed REQ (None when none does), and, while one does, the id the relay knows it
+    by (`rid`: its own for each REQ, never the follower's, which a follower asks for again with each change of what it follows: a
+    frame the relay sent for the first REQ may still be coming when the second is asked, and under one id it would be the second's)
+    and what has gone out on it (`sent`: ids and the digests of what a copy shares, so that an event goes out once whichever of
+    the two has it first)."""
 
     def __init__(self, id, filters):
         self.id, self.filters = id, filters
@@ -255,6 +258,7 @@ class _Sub:
         self.owed = {'ring'}
         self.told = False
         self.pipe = None
+        self.rid = None
         self.sent = None
         self.timer = None
 
@@ -318,6 +322,7 @@ class _Link:
         self.subs = {}  # subscription id -> _Sub
         self.state = 'connecting'
         self.pipe = None  # the _Pipe to the relay, made by the first REQ that finds it running
+        self.rids = 0  # the relay's ids made for this link's REQs so far (_Sub.rid)
         self.work = None  # what is to be done for this link, in order: (function, args); `runner` does it
         self.runner = None
 
@@ -687,8 +692,8 @@ class Direct:
             self._enqueue(link, self._fromPipe, pipe, m)
 
     async def _fromPipe(self, link, pipe, m):
-        sub = link.subs.get(m[1])
-        if sub is None or sub.pipe is not pipe:  # not one the relay carries: another id, a closed one, a subscription since replaced
+        sub = next((s for s in link.subs.values() if s.rid == m[1] and s.pipe is pipe), None)
+        if sub is None:  # not one the relay carries: another id, a closed one, a subscription since replaced (its rid is not the new one's)
             return
         if m[0] == 'EVENT':
             await self._emit(link, sub, m[2], {})
@@ -731,18 +736,18 @@ class Direct:
             old.owed.discard('pipe')
             if old.timer is not None:
                 old.timer.cancel()
+            if old.pipe is not None:  # the relay's subscription for it ends before the next is asked: what it may still send is no one's
+                old.pipe.send(['CLOSE', old.rid])
+                old.pipe = old.sent = None
         sub = link.subs[id_] = _Sub(id_, filters)
         narrowed = narrow(filters, self.key.pubkey)
         pipe = self._pipeFor(link) if narrowed else None
         if pipe is not None:
-            sub.pipe, sub.sent = pipe, SeenSet(2 * self.keepMax)
+            link.rids += 1
+            sub.pipe, sub.rid, sub.sent = pipe, str(link.rids), SeenSet(2 * self.keepMax)
             sub.owed.add('pipe')
-            pipe.send(['REQ', id_, *narrowed])  # a REQ with the same id replaces the relay's subscription
+            pipe.send(['REQ', sub.rid, *narrowed])
             sub.timer = asyncio.get_running_loop().call_later(self.pipeS, self._enqueue, link, self._timedOut, sub)
-        if old is not None and old.pipe is not None and old.pipe is not sub.pipe:
-            old.pipe.send(['CLOSE', id_])
-        if old is not None:
-            old.pipe = old.sent = None
         self._enqueue(link, self._answer, sub, list(reversed(select(filters, self.kept()))))  # oldest first, as a relay answers
 
     def _serve(self, link):
@@ -774,7 +779,7 @@ class Direct:
                     if sub.timer is not None:
                         sub.timer.cancel()
                     if sub.pipe is not None:
-                        sub.pipe.send(['CLOSE', id_])
+                        sub.pipe.send(['CLOSE', sub.rid])
             elif type_ == 'EVENT' and isinstance(id_, dict) and isinstance(id_.get('id'), str):
                 self._reply(link, ['OK', id_['id'], False, "blocked: this link carries the publisher's own streams"])
 
