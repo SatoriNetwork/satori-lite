@@ -15,7 +15,8 @@ D1, Lite answering (an app can follow Lite over a link):
 D2, Lite dialing (Lite follows a publisher over a link): `_networkDirectPass` right after `_networkEnsurePublisherConnections`;
 `_networkLinks` {publisher: link} (never `_networkClients`), each link a Bridge and a SatoriNostr of its own that follows only that
 publisher's streams, read by `_networkListen(label, client)`; the follow refresh; the cap of 8; a link closed when its publisher is
-no longer followed; the backoff after a drop; every link closed in the loop's finally.
+no longer followed; the backoff after a drop; every link closed in the loop's finally; Central's ICE endpoint down when the
+neuron starts (the pass is tried again each minute, the rest of the loop and its hour as before).
 """
 import asyncio
 import importlib.util
@@ -1251,6 +1252,162 @@ class TestTheLoop:
         d = neuron._direct
         await end(task)
         d.stop.assert_called_once_with()
+
+
+# ── Central's ICE endpoint down when the neuron starts ───────────────
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The loop's waits in virtual time: one of a second or more is noted (when it began, how long it asked) and ends at once, the
+    time moving on by it; one of 600 s or more, the rest of the hour, never ends. Shorter waits are the tests' own, in real time."""
+    real = asyncio.sleep
+    c = SimpleNamespace(now=0.0, asked=[])
+
+    async def sleep(delay, *a):
+        if delay < 1:
+            return await real(delay, *a)
+        c.asked.append((c.now, delay))
+        if delay >= 600:
+            await asyncio.Event().wait()
+        c.now += delay
+        await real(0)
+    monkeypatch.setattr(asyncio, 'sleep', sleep)
+    return c
+
+
+def central_back_after(neuron, clock, refusals):
+    """Central refuses the ICE servers to the first `refusals` asks and gives them to the rest. -> the virtual times it was asked at."""
+    asked = []
+
+    def ice():
+        asked.append(clock.now)
+        if len(asked) <= refusals:
+            raise ConnectionError('Connection refused')
+        return ICE
+    neuron.server.getIceServers.side_effect = ice
+    return asked
+
+
+def ice_loop(neuron, calls, opened, clock):
+    """The loop, started, on a neuron that follows a publisher that takes links: everything it calls stubbed but the direct pass
+    and the link it opens (the step that connects the relays gives the pass its relay). `opened` gets the virtual time of each link."""
+    follow(neuron, pub(1), 'a')
+    loop_of(neuron, calls)
+    del neuron._networkDirectPass  # the real one
+
+    async def connect(*a, **k):  # the loop clears the clients at its start
+        calls.append('_networkEnsurePublisherConnections')
+        neuron._networkClients = {'ws://a': relay(pub(1))}
+    neuron._networkEnsurePublisherConnections = connect
+    real = neuron._networkLinkOpen
+
+    async def link_open(provider, ConfigClass):
+        opened.append(clock.now)
+        await real(provider, ConfigClass)
+    neuron._networkLinkOpen = link_open
+    return asyncio.ensure_future(neuron._networkReconcileLoop())
+
+
+def once_each(calls):
+    """The loop's steps, in the pass, each named once at most: the rest of the loop has not run again."""
+    names = [c for c in calls if isinstance(c, str)]
+    return all(names.count(n) == 1 for n in names)
+
+
+class TestIceDownAtStart:
+    """A Lite that starts while Central's ICE endpoint is down has no servers at the loop's first pass and so no link, and the loop's
+    next pass is an hour away: an outage of Central's must not cost an hour of links. The direct pass is tried again (alone) a minute
+    on, and again until Central answers; the rest of the loop is not run more often, and the hour is kept."""
+
+    async def test_the_link_comes_within_a_minute_of_central_being_back(self, neuron, dialer, clock):
+        calls, opened = [], []
+        asked = central_back_after(neuron, clock, 10)
+        task = ice_loop(neuron, calls, opened, clock)
+        try:
+            await until(lambda: len(opened) == 1)
+            await until(lambda: pub(1) in neuron._networkLinks)
+        finally:
+            await end(task)
+        back = asked[9] + 1  # Central is back a second after the tenth refusal
+        assert len(asked) == 11 and asked[-1] == opened[0]  # the next ask was answered, and the link opened in that pass
+        assert opened[0] - back < 75  # the pass: 60 s after the ask, and 75 at the most
+
+    async def test_it_asks_central_no_oftener_than_a_minute_while_it_stays_down(self, neuron, dialer, clock):
+        calls, opened = [], []
+        asked = central_back_after(neuron, clock, 10 ** 9)
+        task = ice_loop(neuron, calls, opened, clock)
+        try:
+            await until(lambda: clock.now >= 1800)
+        finally:
+            await end(task)
+        assert asked[0] == 0 and len(asked) >= 20  # at the first pass, and about once a minute after it
+        gaps = [b - a for a, b in zip(asked, asked[1:])]
+        assert all(60 <= g <= 75 for g in gaps)
+        assert len({round(g, 3) for g in gaps}) > 1  # not in step: neurons that began together do not ask Central together
+        assert opened == [] and neuron._networkLinks == {}
+
+    async def test_the_rest_of_the_loop_does_not_run_while_it_waits_and_the_hour_is_kept(self, neuron, dialer, clock):
+        calls, opened = [], []
+        central_back_after(neuron, clock, 10)
+        task = ice_loop(neuron, calls, opened, clock)
+        try:
+            await until(lambda: len(opened) == 1)
+            await until(lambda: clock.asked and clock.asked[-1][1] >= 600)  # the rest of the hour: the loop sits in it
+            assert once_each(calls)  # the plan, the reconcile, the market, the relays... as at the first pass, not again
+            assert 3600 <= sum(d for _, d in clock.asked) <= 3900  # the retries and the rest add up to the hour as it was
+            assert len(clock.asked) > 5  # the minutes were waited in steps
+        finally:
+            await end(task)
+
+    async def test_with_central_there_at_the_start_the_loop_waits_its_hour_in_one_wait_as_before(self, neuron, dialer, clock):
+        calls, opened = [], []
+        asked = central_back_after(neuron, clock, 0)
+        task = ice_loop(neuron, calls, opened, clock)
+        try:
+            await until(lambda: len(opened) == 1 and clock.asked)
+            assert opened == [0.0] and asked == [0.0]
+            assert len(clock.asked) == 1 and 3600 <= clock.asked[0][1] <= 3900
+            assert once_each(calls)
+        finally:
+            await end(task)
+
+    async def test_a_retry_that_fails_ends_the_retries_and_the_hour_is_waited_out(self, neuron, dialer, clock, caplog):
+        calls, opened = [], []
+        task = ice_loop(neuron, calls, opened, clock)
+        passes = []
+
+        async def dial_pass_(ConfigClass):
+            passes.append(clock.now)
+            if len(passes) == 2:
+                raise RuntimeError('unforeseen')
+            return True  # no servers yet
+        neuron._networkDirectPass = dial_pass_
+        try:
+            await until(lambda: clock.asked and clock.asked[-1][1] >= 600)
+            assert len(passes) == 2  # the first pass of the loop, and the retry that failed: no third
+            assert 3600 <= sum(d for _, d in clock.asked) <= 3900
+            assert 'unforeseen' in caplog.text
+        finally:
+            await end(task)
+
+
+class TestIceWaitIsToldByThePass:
+
+    async def test_a_pass_with_no_ice_servers_says_it_stopped_for_them(self, neuron, dialer):
+        no_ice(neuron)
+        follow(neuron, pub(1), 'a')
+        neuron._networkClients = {'ws://a': relay(pub(1))}
+        assert await neuron._networkDirectPass(SatoriNostrConfig) is True
+
+    async def test_a_pass_with_them_says_it_did_not(self, neuron, dialer):
+        follow(neuron, pub(1), 'a')
+        neuron._networkClients = {'ws://a': relay(pub(1))}
+        assert not await neuron._networkDirectPass(SatoriNostrConfig)
+        assert list(neuron._networkLinks) == [pub(1)]
+
+    async def test_and_one_with_no_direct_says_it_did_not(self, neuron, dialer):
+        neuron._direct = None
+        assert not await neuron._networkDirectPass(SatoriNostrConfig)
 
 
 # ── D2 end to end: a value over a link ───────────────────────────────

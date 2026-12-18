@@ -313,6 +313,9 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         3. Ensure relay connections exist for active publications
         4. The paid-stream market's pass (settle daily, withdraw refunds)
 
+        With no ICE servers from Central at the direct pass (it was down), the pass
+        alone is tried again about each minute (_networkSleep), the rest of the hour as before.
+
         Each data source gets its own asyncio task (managed by
         _networkDataSourceManager) that fires at exactly its cadence.
         """
@@ -384,8 +387,9 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                     await self._networkEnsurePublisherConnections(SatoriNostrConfig)
                 except Exception as e:
                     logging.error(f'Network publisher connect error: {e}')
+                iceWait = False
                 try:
-                    await self._networkDirectPass(SatoriNostrConfig)
+                    iceWait = await self._networkDirectPass(SatoriNostrConfig)
                 except Exception as e:
                     logging.error(f'Network direct links error: {e}')
                 try:
@@ -421,7 +425,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                     next_relay_publish_at = time.monotonic() + 86400
                 # Not exactly an hour: neurons that started together drift
                 # apart, so they do not all return to a relay in one moment.
-                await asyncio.sleep(3600 + random.uniform(0, 300))
+                await self._networkSleep(
+                    3600 + random.uniform(0, 300), iceWait, SatoriNostrConfig)
         finally:
             for task in (fetch_task, watch_task, explore_task, derived_task):
                 if task is not None and not task.done():
@@ -925,14 +930,18 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
 
     DIRECT_MAX_OUT = 8  # links dialed at a time (the app's MAX_OUT)
     DIRECT_BACKOFF = 3600  # the wait after a first drop, doubled at each next, a day at most (the loop's hour is the unit)
+    DIRECT_ICE_RETRY = 60  # the wait before the pass is tried again for want of ICE servers, and up to a quarter more
 
-    async def _networkDirectPass(self, ConfigClass):
+    async def _networkDirectPass(self, ConfigClass) -> bool:
         """Close the links whose publisher is no longer followed and open the ones
         that wait (the app's syncLinks), at most DIRECT_MAX_OUT in all: first the
         publisher with most streams followed, then by key. With no Direct, or no
-        ICE servers from Central yet, nothing is opened and nothing closed."""
-        if self._direct is None or not await self._direct.iceServers():
-            return
+        ICE servers from Central yet, nothing is opened and nothing closed.
+        True when it stopped for want of the ICE servers (_networkSleep tries again)."""
+        if self._direct is None:
+            return False
+        if not await self._direct.iceServers():
+            return True
         pairs = [p for p in await self._networkFollowed() if p[0] != self.nostrPubkey]
         counts: dict = {}
         for provider, _ in pairs:
@@ -948,7 +957,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                    and self._networkDirectBackoff.get(provider, (0, 0))[1] <= now}
         room = self.DIRECT_MAX_OUT - len(self._networkLinks)
         if not waiting or room <= 0:
-            return
+            return False
         asked = [p for p in pairs if p[0] in waiting]
 
         async def tagged(client) -> set:
@@ -961,6 +970,26 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             tagged(client) for client in list(self._networkClients.values()))))
         for provider in sorted(takers & waiting, key=lambda p: (-counts[p], p))[:room]:
             await self._networkLinkOpen(provider, ConfigClass)
+        return False
+
+    async def _networkSleep(self, seconds: float, iceWait: bool, ConfigClass) -> None:
+        """The loop's closing wait of `seconds`. When its direct pass stopped for want of ICE servers (`iceWait`:
+        Central did not give them, as when it was down as the neuron started), the pass alone is tried again every
+        DIRECT_ICE_RETRY s, and up to a quarter more so that neurons that began together do not all ask Central the moment it
+        is back, until it has them: the links do not wait for the loop's next pass, an hour on. The rest of the loop waits
+        its `seconds` as before, the retries counted in them."""
+        while iceWait:
+            step = self.DIRECT_ICE_RETRY * random.uniform(1, 1.25)
+            if step >= seconds:
+                break
+            await asyncio.sleep(step)
+            seconds -= step
+            try:
+                iceWait = await self._networkDirectPass(ConfigClass)
+            except Exception as e:
+                logging.error(f'Network direct links error: {e}')
+                iceWait = False
+        await asyncio.sleep(seconds)
 
     @property
     def directOn(self) -> bool:
