@@ -765,7 +765,7 @@ class Direct:
             self.onChange()
 
         def onMessage(data):
-            if not isinstance(data, str):
+            if link.state == 'closed' or not isinstance(data, str):  # ended (`_stopLink`): the connection's close is a task, the channel reads till it ends
                 return
             try:
                 m = json.loads(data, parse_constant=_noConstant)

@@ -507,3 +507,44 @@ class TestThePublisherRestarts:
         await asyncio.sleep(0.5)
         assert sorted((o.stream_name, o.observation.seq_num) for o in r.heard) == [('a', 1), ('a', 3), ('b', 2), ('b', 4)]
 
+
+
+REQ_ALL = json.dumps(['REQ', 'x', {'kinds': [34601]}])
+
+
+class TestAClosedLinkServesNothing:
+    """`stop()` ends a link (`_stopLink`: its worker, its timers, its websocket to the relay) and starts the connection's close, which
+    aiortc runs in a task: until it ends, the channel is open, its message listener is on, and a REQ can still be read from it."""
+
+    async def test_a_request_read_after_stop_makes_no_subscription_and_no_websocket_to_the_relay(self, peers, strfry):
+        follower, publisher = peers.party(), peers.party(relay=lambda: strfry.url)
+        await follower.dial(publisher.key.pubkey)
+        await until(lambda: [x['state'] for x in publisher.incoming()] == ['open'])
+        link = publisher._incoming[follower.key.pubkey]
+        publisher.stop()
+        assert link.state == 'closed' and link.channel.readyState == 'open'
+        assert link.channel.listeners('message')  # the listener is still on: the test reaches onMessage
+        link.channel.emit('message', REQ_ALL)  # what aiortc does for a packet that is read in that time
+        assert link.pipe is None and link.subs == {}
+        await asyncio.sleep(0.3)
+        assert strfry.opened == 0 and link.runner is None
+
+    async def test_one_the_follower_sends_while_the_close_is_late_opens_no_websocket_that_nothing_closes(self, peers, strfry):
+        """The close held (the connection stays up, the channel never closes): the websocket the REQ made would be the link's alone and
+        nothing would end it. With aiortc's own close it is ended when the channel closes, within a few turns of the loop."""
+        follower, publisher = peers.party(), peers.party(relay=lambda: strfry.url)
+        channel = await follower.dial(publisher.key.pubkey)
+        await until(lambda: [x['state'] for x in publisher.incoming()] == ['open'])
+        link = publisher._incoming[follower.key.pubkey]
+        close = link.pc.close
+        link.pc.close = lambda: None
+        try:
+            publisher.stop()
+            channel.send(REQ_ALL)  # over the real connection, which is up
+            await asyncio.sleep(0.5)
+            assert link.state == 'closed' and link.channel.readyState == 'open'  # the REQ had its time to arrive
+            assert link.pipe is None and link.subs == {}
+            assert strfry.opened == 0 and strfry.connections == 0
+        finally:
+            del link.pc.close
+            close()
