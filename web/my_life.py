@@ -146,33 +146,17 @@ MADE_WITH = {
 }
 
 
-def _tried(values):
-    """What the engine has tried on a stream that holds `values` values and is on the last value (the interface's
-    constants, read when asked for). Under CHECK_MIN_ROWS values the daily pattern and Related streams do not fit: ETS is
-    tried from SHORT_MIN_VALUES, TimesFM from TIMESFM_MIN_POINTS where the machine can hold it. From CHECK_MIN_ROWS on
-    every model is tried."""
-    from satoriengine.veda.adapters import interface
-    if values >= interface.CHECK_MIN_ROWS:
-        return 'no model beats it on your past right now'
-    tried = [MADE_WITH['ETSAdapter']]
-    if values >= interface.TIMESFM_MIN_POINTS:
-        tried.append(f"{MADE_WITH['TimesFmAdapter']} (where this machine can hold it)")
-    only = ' and '.join(tried)
-    return (f'only {only} {"is" if len(tried) == 1 else "are"} tried under {interface.CHECK_MIN_ROWS} values, '
-            f'and {"it does" if len(tried) == 1 else "they do"} not beat the last value on your past right now')
-
-
 def made_with_words(adapter, values):
     """What forecasts the stream, said plainly: `adapter` is own._forecasts_with's answer (own.LAST_VALUE, an adapter's
     name, or None when it is not known), `values` how many values the stream holds. None when it is not known.
-    A stream on the last value that holds fewer values than the engine's check starts from says it is waiting for them;
-    one that holds enough says which models were tried on it (_tried)."""
+    A stream on the last value that holds fewer values than the engine's check starts from says it is waiting for them."""
     if adapter is None:
         return None
     if adapter == own.LAST_VALUE:
         from satoriengine.veda.adapters import interface          # the engine's count, read when it is asked for
         needed = interface.SHORT_MIN_VALUES
-        why = f'waiting for {needed} values ({values} so far)' if values < needed else _tried(values)
+        why = (f'waiting for {needed} values ({values} so far)' if values < needed
+               else 'no model beats it on your past right now')
         return {'adapter': adapter, 'text': f'Next prediction is repeating the last value: {why}'}
     return {'adapter': adapter,
             'text': f'Made with {MADE_WITH.get(adapter, adapter)}: it beat repeating the last value on your past'}

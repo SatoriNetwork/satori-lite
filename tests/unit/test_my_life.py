@@ -299,14 +299,7 @@ def test_a_skill_that_rounds_to_nothing_is_as_close(skill, state, detail):
 # The one source is own._forecasts_with, the adapter that forecasts the stream: 'last value' when no model has beaten the
 # last value on the stream's past, None when that is not known. The page only puts it in words.
 
-LAST = 'Next prediction is repeating the last value: no model beats it on your past right now'    # from 400 values: all tried
-# Under 400 values only some models are tried (the daily pattern and Related streams fit from 400): ETS from 30, TimesFM
-# from 350 where the machine can hold it. What was tried is said, so no one reads "no model" as every model.
-ETS_ONLY = ('Next prediction is repeating the last value: only smoothing of your own past values is tried under 400 values, '
-            'and it does not beat the last value on your past right now')
-ETS_AND_TIMESFM = ('Next prediction is repeating the last value: only smoothing of your own past values and a model trained '
-                   'beforehand on many other streams (where this machine can hold it) are tried under 400 values, '
-                   'and they do not beat the last value on your past right now')
+LAST = 'Next prediction is repeating the last value: no model beats it on your past right now'
 ETS = 'Made with smoothing of your own past values: it beat repeating the last value on your past'
 
 
@@ -323,21 +316,20 @@ def made_with(browser, stream='lunch'):
     return streams(browser)[stream]['made_with']
 
 
-def test_a_stream_on_the_last_value_says_no_model_beats_it_once_every_model_was_tried(neuron, browser):
-    a_stream(neuron, 400, None)
+def test_a_stream_on_the_last_value_says_no_model_has_beaten_it(neuron, browser):
+    a_stream(neuron, 40, None)
     assert made_with(browser) == {'adapter': 'last value', 'text': LAST}
 
 
-@pytest.mark.parametrize('values, words', [(40, ETS_ONLY), (360, ETS_AND_TIMESFM), (400, LAST)])
-def test_the_last_value_words_are_true_for_a_stream_whose_model_passed_and_then_failed(values, words):
+def test_the_last_value_words_are_true_for_a_stream_whose_model_passed_and_then_failed():
     """A model that beat the last value and then did not leaves the stream on the last value, with the same word the
     engine gives a stream no model ever beat (own.LAST_VALUE): 'yet' says a model may beat it later, which is false of the
-    first, and 'has beaten' that none did, which is false of the second. The words hold for both, at every count."""
+    first. The words hold for both (the Engine line of Local predictions shows the same words)."""
     from web import my_life
     from web.own import LAST_VALUE
-    said = my_life.made_with_words(LAST_VALUE, values)['text']
-    assert said == words
-    assert 'yet' not in said and 'has beaten' not in said and 'have beaten' not in said
+    said = my_life.made_with_words(LAST_VALUE, 40)['text']
+    assert said == LAST
+    assert 'yet' not in said and 'has beaten' not in said
 
 
 def test_a_stream_on_ets_says_it_is_made_with_smoothing_and_that_it_beat_the_last_value(neuron, browser):
@@ -356,7 +348,7 @@ def test_the_page_takes_it_from_own_forecasts_with_and_not_from_a_copy_of_its_lo
         listed = streams(browser)
     assert sorted(asked.call_args_list, key=lambda c: c.args[1]) == [mock.call(neuron, s, ME) for s in 'abc']
     assert listed['a']['made_with'] == {'adapter': 'ETSAdapter', 'text': ETS}
-    assert listed['b']['made_with'] == {'adapter': 'last value', 'text': ETS_ONLY}
+    assert listed['b']['made_with'] == {'adapter': 'last value', 'text': LAST}
     assert listed['c']['made_with'] is None
 
 
@@ -416,7 +408,7 @@ def test_the_streams_route_gives_the_words_my_life_gives_for_each_stream(neuron,
         assert engine[relay_uuid(name, ME)]['made_with'] == mine[name]['made_with'] is not None
     assert engine[relay_uuid('weight', ME)]['made_with']['text'] == (
         'Next prediction is repeating the last value: waiting for 30 values (12 so far)')
-    assert engine[relay_uuid('steps', ME)]['made_with']['text'] == ETS_ONLY
+    assert engine[relay_uuid('steps', ME)]['made_with']['text'] == LAST
     assert engine[relay_uuid('sleep-hours', ME)]['made_with']['text'] == ETS
 
 
@@ -468,13 +460,10 @@ def test_the_engine_line_says_nothing_of_the_last_value_when_the_route_has_no_wo
     assert shown.endswith('Engine Automatic') and 'last value' not in shown
 
 
-@pytest.mark.parametrize('values, text', [
-    (30, ETS_ONLY), (31, ETS_ONLY), (349, ETS_ONLY),                     # ETS only: TimesFM starts at 350
-    (350, ETS_AND_TIMESFM), (399, ETS_AND_TIMESFM),                      # and the daily pattern and Related streams at 400
-    (400, LAST), (401, LAST), (1000, LAST)])                             # every model was tried
-def test_from_30_values_it_says_which_models_were_tried_and_from_400_that_none_beats_it(neuron, browser, values, text):
+@pytest.mark.parametrize('values', [30, 31, 400])
+def test_from_30_values_it_is_no_longer_waiting_and_says_no_model_has_beaten_it(neuron, browser, values):
     a_stream(neuron, values, None)
-    assert made_with(browser) == {'adapter': 'last value', 'text': text}
+    assert made_with(browser) == {'adapter': 'last value', 'text': LAST}
 
 
 def test_waiting_is_only_for_the_last_value_a_model_that_forecasts_is_named_whatever_the_count(neuron, browser):
@@ -489,21 +478,7 @@ def test_the_count_it_waits_for_is_the_engines_constant_and_not_a_second_30(neur
     a_stream(neuron, 50, None, stream='b')
     listed = streams(browser)
     assert listed['a']['made_with']['text'] == 'Next prediction is repeating the last value: waiting for 45 values (40 so far)'
-    assert listed['b']['made_with']['text'] == ETS_ONLY
-
-
-def test_the_counts_of_what_was_tried_are_the_engines_constants_and_not_a_second_350_and_400(neuron, browser, monkeypatch):
-    """TimesFM is tried from TIMESFM_MIN_POINTS, the daily pattern and Related streams from CHECK_MIN_ROWS (interface.py):
-    the words read them, so a change there changes the words."""
-    from satoriengine.veda.adapters import interface
-    monkeypatch.setattr(interface, 'TIMESFM_MIN_POINTS', 60)
-    monkeypatch.setattr(interface, 'CHECK_MIN_ROWS', 80)
-    for values, stream in ((59, 'a'), (60, 'b'), (79, 'c'), (80, 'd')):
-        a_stream(neuron, values, None, stream=stream)
-    said = {k: v['made_with']['text'] for k, v in streams(browser).items()}
-    assert said['a'] == ETS_ONLY.replace('400', '80')
-    assert said['b'] == said['c'] == ETS_AND_TIMESFM.replace('400', '80')
-    assert said['d'] == LAST
+    assert listed['b']['made_with']['text'] == LAST
 
 
 def test_an_adapter_the_page_has_no_words_for_is_named_in_the_same_form(neuron, browser):
