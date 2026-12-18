@@ -799,7 +799,7 @@
                             <ul>
                                 <li>Sends each stream's last value, which is very hard to beat on prices</li>
                                 <li>Learns a stream's daily pattern and uses it only where it has beaten the last value on that stream's own history</li>
-                                <li>Where the pattern has not, it tries ETS on the stream, and then TimesFM on a machine that can hold it, and uses the first that has beaten the last value there</li>
+                                <li>Where the pattern has not, it tries in turn smoothing of your own past values (ETS), the values of your other streams as well as this one's (Neighbours), and a model trained beforehand on many other streams (TimesFM, on a machine that can hold it), and uses the first that has beaten the last value there</li>
                                 <li>Light on CPU and memory. TimesFM loads only with 4 GB of memory free: an 800 MB download the first time, then about 1.5 GB of memory</li>
                             </ul>
                             <div style="margin-top:0.6rem;padding-top:0.6rem;border-top:1px solid var(--border-color);font-size:0.74rem;color:var(--text-muted);">

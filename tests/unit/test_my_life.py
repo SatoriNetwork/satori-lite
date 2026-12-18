@@ -598,3 +598,22 @@ def test_the_timesfm_card_says_how_many_values_it_needs_from_the_engines_constan
     assert 'about 400 values' not in page()
     monkeypatch.setattr(interface, 'TIMESFM_MIN_POINTS', 500)
     assert 'and at least 500 values per stream. Streams below that' in page()
+
+
+def test_the_automatic_card_names_what_it_tries_in_the_engines_order_and_my_lifes_words(browser):
+    """The card said Automatic tries ETS and then TimesFM, when the engine tries ETS, Neighbours, TimesFM (engine.AUTO_EXTRAS,
+    in that order): each is named in My life's words for it (my_life.MADE_WITH), in the engine's order. Where torch is not
+    installed AUTO_EXTRAS has no TimesFM, but the card names it for the machines that can hold it, last."""
+    from satoriengine.veda.engine import AUTO_EXTRAS
+    from web.my_life import MADE_WITH
+    names = [a.__name__ for a in AUTO_EXTRAS]
+    if 'TimesFmAdapter' not in names:
+        names.append('TimesFmAdapter')
+    r = browser.get('/local-predictions')
+    assert r.status_code == 200
+    page = ' '.join(r.get_data(as_text=True).split())
+    card = page[page.index('Where the pattern has not, it tries'):]
+    card = card[:card.index('</li>')]
+    places = [card.find(MADE_WITH[name]) for name in names]
+    assert -1 not in places, f'the card does not say {[MADE_WITH[n] for n, p in zip(names, places) if p == -1]}'
+    assert places == sorted(places)
