@@ -42,6 +42,11 @@ CHECK_HISTORY = 5000
 SHORT_MIN_VALUES = 30
 SHORT_MIN_PREFIX = 5
 SHORT_MIN_WIN_SHARE = 0.60
+# Minimum history (per stream) before TimesFM is eligible (TimesFmAdapter.condition):
+# a long-context model, gated well above the universal MIN_OBSERVATIONS_FOR_TRAINED_MODEL
+# floor. Its check against the last value is made from there, the short one
+# under CHECK_MIN_ROWS answered values.
+TIMESFM_MIN_POINTS = 350
 
 
 def _eachFitAnew(model: "ModelAdapter", frames: list, horizonSeconds: Optional[int]) -> list:

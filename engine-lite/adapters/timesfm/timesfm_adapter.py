@@ -12,14 +12,7 @@ import torch
 import timesfm
 from satorilib.logging import info, warning
 from satoriengine.veda.adapters.interface import (
-    ModelAdapter, TrainingResult, stepsAhead, CHECK_FORECASTS)
-
-
-# Minimum history (per stream) before TimesFM is eligible. Below this the engine
-# falls back to the next preferred adapter (XGBoost, then Starter). TimesFM is a
-# long-context foundation model; on short series it does not beat naive, so we
-# gate it well above the universal MIN_OBSERVATIONS_FOR_TRAINED_MODEL floor.
-TIMESFM_MIN_POINTS = 350
+    ModelAdapter, TrainingResult, stepsAhead, CHECK_FORECASTS, TIMESFM_MIN_POINTS)
 
 # The most steps ahead the model is compiled to forecast.
 TIMESFM_MAX_HORIZON = 128

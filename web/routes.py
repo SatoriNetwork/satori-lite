@@ -857,12 +857,8 @@ def register_routes(app):
         """Local predictions page."""
         from satorineuron import VERSION
         from satoriengine.veda.adapters import interface        # the engine's counts, read when the page is asked for
-        try:
-            from satoriengine.veda.adapters.timesfm.timesfm_adapter import TIMESFM_MIN_POINTS
-        except ImportError:                                      # no torch or timesfm: the engine offers no TimesFM card
-            TIMESFM_MIN_POINTS = ''
         return render_template('local_predictions.html', version=VERSION,
-                               shortMinValues=interface.SHORT_MIN_VALUES, timesfmMinValues=TIMESFM_MIN_POINTS)
+                               shortMinValues=interface.SHORT_MIN_VALUES, timesfmMinValues=interface.TIMESFM_MIN_POINTS)
 
     @app.route('/remote-access')
     def remote_access():

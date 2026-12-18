@@ -580,49 +580,21 @@ def test_the_page_says_how_many_values_a_stream_needs_from_the_engines_constant_
     assert 'A stream needs about 45 values with known outcomes before a model is tried on it' in page()
 
 
-@pytest.fixture
-def timesfm_installed(monkeypatch):
-    """TimesFM's own module imported as it is where torch and timesfm are installed, under fakes (this venv has neither),
-    and out of sys.modules again after, so no later test finds an adapter built on a fake torch."""
-    import sys
-    from types import ModuleType
-    for name in ('torch', 'timesfm'):
-        monkeypatch.setitem(sys.modules, name, ModuleType(name))
-    ours = 'satoriengine.veda.adapters.timesfm'
-    for key in [k for k in sys.modules if k == ours or k.startswith(ours + '.')]:
-        monkeypatch.delitem(sys.modules, key)
-    yield
-    for key in [k for k in sys.modules if k == ours or k.startswith(ours + '.')]:
-        del sys.modules[key]
-    import satoriengine.veda.adapters as adapters
-    if hasattr(adapters, 'timesfm'):
-        del adapters.timesfm
-
-
-def test_the_timesfm_card_says_how_many_values_it_needs_from_the_adapters_constant_and_not_a_second_number(
-        browser, monkeypatch, timesfm_installed):
+def test_the_timesfm_card_says_how_many_values_it_needs_from_the_engines_constant_and_not_a_second_number(
+        browser, monkeypatch):
     """The card said 'about 400 values with known outcomes' when TimesFM is eligible from TIMESFM_MIN_POINTS (350) and
-    its check is made from there (the short check under 400 answered values): the number is the adapter's, handed to the
-    template by the route. The page holds no second number for it."""
-    from satoriengine.veda.adapters.timesfm import timesfm_adapter
+    its check is made from there (the short check under 400 answered values): the number is the engine's, in
+    interface beside SHORT_MIN_VALUES, handed to the template by the route as that one is. The page holds no second
+    number for it."""
+    from satoriengine.veda.adapters import interface
 
-    def card():
+    def page():
         r = browser.get('/local-predictions')
         assert r.status_code == 200
         return ' '.join(r.get_data(as_text=True).split())
 
-    assert timesfm_adapter.TIMESFM_MIN_POINTS == 350
-    assert 'and at least 350 values per stream. Streams below that' in card()
-    assert 'about 400 values' not in card()
-    monkeypatch.setattr(timesfm_adapter, 'TIMESFM_MIN_POINTS', 500)
-    assert 'and at least 500 values per stream. Streams below that' in card()
-
-
-def test_the_page_renders_where_timesfm_is_not_installed(browser, monkeypatch):
-    """The route reads the adapter's constant only where torch and timesfm are there; without them the page still shows
-    (the card is hidden: the engine does not offer the choice)."""
-    import sys
-    monkeypatch.setitem(sys.modules, 'torch', None)           # an import of it raises ImportError
-    r = browser.get('/local-predictions')
-    assert r.status_code == 200
-    assert 'None' not in ' '.join(r.get_data(as_text=True).split()).split('Requirements:')[1][:200]
+    assert interface.TIMESFM_MIN_POINTS == 350
+    assert 'and at least 350 values per stream. Streams below that' in page()
+    assert 'about 400 values' not in page()
+    monkeypatch.setattr(interface, 'TIMESFM_MIN_POINTS', 500)
+    assert 'and at least 500 values per stream. Streams below that' in page()
