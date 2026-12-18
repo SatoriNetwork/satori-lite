@@ -1045,8 +1045,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 continue
             try:
                 await close()
-            except Exception:
-                pass
+            except Exception as e:
+                logging.debug(f'Network: direct link to {link.label}: closing a part of it failed: {e}')
 
     async def _networkConnect(self, relay_url: str, ConfigClass):
         """Connect to a relay if not already connected. Returns client or None."""

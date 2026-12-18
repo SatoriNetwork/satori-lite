@@ -882,6 +882,16 @@ class TestClose:
         await dial_pass(neuron)
         assert neuron._networkLinks == {pub(1): link} and not link.client.stopped
 
+    async def test_a_part_that_will_not_close_is_said_at_debug_and_the_others_are_closed(self, neuron, caplog):
+        caplog.set_level(logging.DEBUG)
+        stop = mock.AsyncMock(side_effect=RuntimeError('Client is not running'))
+        bridge = mock.Mock(close=mock.AsyncMock())
+        neuron._networkLinks = {pub(1): SimpleNamespace(client=mock.Mock(stop=stop), bridge=bridge, task=None, label=link_label(pub(1)))}
+        await neuron._networkLinkEnd(pub(1))
+        bridge.close.assert_awaited_once_with()
+        [line] = [r for r in caplog.records if 'Client is not running' in r.getMessage()]
+        assert line.levelno == logging.DEBUG and link_label(pub(1)) in line.getMessage()
+
     async def test_nothing_followed_closes_every_link(self, neuron, dialer):
         follow(neuron, pub(1), 'a')
         follow(neuron, pub(2), 'x')
