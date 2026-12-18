@@ -633,6 +633,52 @@ def test_what_the_stream_is_forecast_with_is_the_adapter_or_the_last_value_or_un
     assert _predictions(agent, token, stream='lunch')[1]['forecasts_with'] == forecasts_with
 
 
+# A stream of words has no model (the neuron echoes its last value: start.py _networkRunEngine), so the answer says what it
+# does, as it does for a stream of numbers that no model beat. The route, the MCP server and My life all read this one.
+
+def _predicted(db, stream, *values):
+    """`stream` made by the person, holding `values`, and predicted by the neuron (it has a `_pred` publication)."""
+    db.add_publication(stream, privacy='private')
+    db.add_publication(stream + '_pred', source_stream_name=stream, source_provider_pubkey=ME, privacy='private')
+    for at, value in enumerate(values, 1):
+        _obs(db, stream, ME, at * 100, value)
+
+
+@pytest.mark.parametrize('engine', [None, SimpleNamespace(streamModels={})])
+def test_a_stream_of_words_the_neuron_predicts_is_forecast_with_the_last_value(neuron, agent, token, engine):
+    neuron.aiengine = engine
+    _predicted(neuron.networkDB, 'lunch', 'a salad', 'a burrito')
+    assert _predictions(agent, token, stream='lunch')[1]['forecasts_with'] == 'last value'
+
+
+def test_a_stream_of_words_is_the_last_value_whatever_model_the_engine_holds_of_it(neuron, agent, token):
+    neuron.aiengine = SimpleNamespace(streamModels={relay_uuid('lunch', ME): SimpleNamespace(
+        forecastsWith=lambda: 'XgbAdapter')})
+    _predicted(neuron.networkDB, 'lunch', 'a salad', 'a burrito')
+    assert _predictions(agent, token, stream='lunch')[1]['forecasts_with'] == 'last value'
+
+
+def test_the_newest_value_says_whether_it_is_a_stream_of_words(neuron, agent, token):
+    db = neuron.networkDB
+    _predicted(db, 'lunch', 1, 2, 'a burrito')
+    assert _predictions(agent, token, stream='lunch')[1]['forecasts_with'] == 'last value'
+    _obs(db, 'lunch', ME, 900, 3.5)
+    assert _predictions(agent, token, stream='lunch')[1]['forecasts_with'] is None     # numbers again: the engine's to say
+
+
+def test_a_stream_of_numbers_the_engine_knows_nothing_of_is_still_unknown(neuron, agent, token):
+    _predicted(neuron.networkDB, 'steps', 4200, 4300)
+    assert _predictions(agent, token, stream='steps')[1]['forecasts_with'] is None
+
+
+def test_a_stream_the_neuron_does_not_predict_is_forecast_with_nothing_even_when_it_holds_words(neuron, agent, token):
+    _world(neuron)
+    neuron.networkDB.add_publication('note', privacy='private')
+    _obs(neuron.networkDB, 'note', ME, 500, 'hello')
+    assert _predictions(agent, token, stream='note')[1]['forecasts_with'] is None
+    assert _predictions(agent, token, stream=LOC)[1]['forecasts_with'] is None        # a place is no number either
+
+
 # ── Log a value ─────────────────────────────────────────────────────
 # Through the neuron's own publish path (start.py's StartupDag, built with no wallet and no browser), on a real
 # NetworkDB and a real event loop in a thread, as the network client's is.

@@ -148,13 +148,17 @@ MADE_WITH = {
 }
 
 
-def made_with_words(adapter, values):
+def made_with_words(adapter, values, numeric=True):
     """What forecasts the stream, said plainly: `adapter` is own._forecasts_with's answer (own.LAST_VALUE, an adapter's
-    name, or None when it is not known), `values` how many values the stream holds. None when it is not known.
-    A stream on the last value that holds fewer values than the engine's check starts from says it is waiting for them."""
+    name, or None when it is not known), `values` how many values the stream holds, `numeric` whether it holds numbers.
+    None when it is not known. A stream on the last value that holds fewer values than the engine's check starts from
+    says it is waiting for them; one that holds words says no model takes them (it is the last value whatever it holds)."""
     if adapter is None:
         return None
     if adapter == own.LAST_VALUE:
+        if not numeric:
+            return {'adapter': adapter,
+                    'text': 'Next prediction is repeating the last value: only streams of numbers have a model'}
         from satoriengine.veda.adapters import interface          # the engine's count, read when it is asked for
         needed = interface.SHORT_MIN_VALUES
         why = (f'waiting for {needed} values ({values} so far)' if values < needed
@@ -193,11 +197,13 @@ def waiting_words(rules):
 def _entry(startup, stream):
     db = startup.networkDB
     name, provider, predicted = stream['stream'], stream['provider'], stream['predicting']
-    made_with = None
-    if predicted:
-        made_with = made_with_words(own._forecasts_with(startup, name, provider), db.observed_extent(name, provider)[0])
     newest = db.observed_page(name, provider, None, 1)
     raw = stored_value(newest[0][3]) if newest else None
+    numeric = raw is None or own.is_number(raw)
+    made_with = None
+    if predicted:
+        made_with = made_with_words(own._forecasts_with(startup, name, provider), db.observed_extent(name, provider)[0],
+                                    numeric)
     latest = {'text': readable(raw), 'at': newest[0][0]} if newest and raw is not None else None
     rules = derived.rules(db, name)                       # a derived stream's value is stamped at its window's end
     if latest and rules:
@@ -208,7 +214,7 @@ def _entry(startup, stream):
             'waiting': waiting_words(rules) if rules and not latest else None,
             'next': {'text': readable(open_one['value']), 'made_at': open_one['made_at']} if open_one else None,
             'made_with': made_with,
-            'accuracy': accuracy_words(record, predicted, raw is None or own.is_number(raw))}
+            'accuracy': accuracy_words(record, predicted, numeric)}
 
 
 def private_streams(startup):
