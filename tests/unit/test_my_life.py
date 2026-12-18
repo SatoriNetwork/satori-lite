@@ -703,6 +703,24 @@ def test_the_timesfm_card_says_how_many_values_it_needs_from_the_engines_constan
     assert 'and at least 500 values per stream. Streams below that' in page()
 
 
+def test_the_engine_line_says_how_many_values_timesfm_needs_from_the_engines_constant_and_not_a_second_number(
+        browser, monkeypatch):
+    """updateStreamMeta said '(until 350 points and 4 GB of free memory)' of a stream TimesFM is chosen for and not running
+    on: the 350 typed in the script, and 'points' where the page says values. It is the template's {{ timesfmMinValues }}."""
+    from satoriengine.veda.adapters import interface
+
+    def page():
+        r = browser.get('/local-predictions')
+        assert r.status_code == 200
+        return ' '.join(r.get_data(as_text=True).split())
+
+    assert interface.TIMESFM_MIN_POINTS == 350
+    assert '(until 350 values and 4 GB of free memory)' in page() and 'until 350 points' not in page()
+    monkeypatch.setattr(interface, 'TIMESFM_MIN_POINTS', 500)
+    assert '(until 500 values and 4 GB of free memory)' in page()
+    assert '350' not in page()
+
+
 def test_the_automatic_card_names_what_it_tries_in_the_engines_order_and_my_lifes_words(browser):
     """The card said Automatic tries ETS and then TimesFM, when the engine tries ETS, Neighbours, TimesFM (engine.AUTO_EXTRAS,
     in that order): each is named in My life's words for it (my_life.MADE_WITH), in the engine's order. Where torch is not

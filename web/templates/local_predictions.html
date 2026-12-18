@@ -1245,11 +1245,11 @@ function updateStreamMeta(stream) {
     if (stream.active_adapter) {
         const running = ADAPTER_CLASS_LABELS[stream.active_adapter] || stream.active_adapter;
         // Be honest when the chosen engine is not the one actually running this
-        // stream (e.g. TimesFM selected but the stream is below 350 points).
+        // stream (e.g. TimesFM selected but the stream holds fewer values than it needs).
         const chosenRadio = document.querySelector('input[name="adapterChoice"]:checked');
         const chosen = chosenRadio ? chosenRadio.value : 'auto';
         const note = (chosen === 'timesfm' && stream.active_adapter !== 'TimesFmAdapter')
-            ? ' <span class="text-muted">(until 350 points and 4 GB of free memory)</span>'
+            ? ' <span class="text-muted">(until {{ timesfmMinValues }} values and 4 GB of free memory)</span>'
             : '';
         // A model is used only where it has beaten the last value on the stream.
         // A stream on the last value says why in My life's words (made_with).
