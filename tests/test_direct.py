@@ -814,7 +814,7 @@ class TestSetup:
     async def test_no_ice_servers_no_offer_is_sent(self, realnet):
         net = realnet
         a, b = net.party(ice=Ice(refuse)), net.party()
-        with pytest.raises(RuntimeError, match='(?i)ice'):
+        with pytest.raises(direct.NeverReached, match='(?i)ice'):  # nothing was sent: ours, not the link's
             await a.dial(b.key.pubkey)
         assert net.sent == [] and net.rtc.made == []
 
@@ -822,9 +822,10 @@ class TestSetup:
         net = realnet
         a, b = net.party(answerMs=300), net.party()
         net.on = False
-        with pytest.raises(RuntimeError, match='(?i)answer'):
+        with pytest.raises(RuntimeError, match='(?i)answer') as err:
             await a.dial(b.key.pubkey)
         assert rtc.made[0].closed
+        assert not isinstance(err.value, direct.NeverReached)  # the offer went out: the peer's failure, which the bridge counts
 
     async def test_a_dial_is_to_a_pubkey_only(self, realnet):
         a = realnet.party()
@@ -836,7 +837,7 @@ class TestSetup:
     async def test_no_relay_took_the_setup_message(self, realnet, rtc):
         net = realnet
         a, b = net.party(publish=False), net.party()
-        with pytest.raises(RuntimeError, match='(?i)relay'):
+        with pytest.raises(direct.NeverReached, match='(?i)relay'):  # ours, not the link's: the bridge does not count it
             await a.dial(b.key.pubkey)
         assert rtc.made[0].closed
 

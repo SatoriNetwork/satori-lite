@@ -1016,6 +1016,99 @@ class TestBackoff:
         assert neuron._networkLinks == {pub(1): link}
 
 
+class Behind:
+    """Our one relay, and a publisher's Direct behind it, joined as a relay joins them: a setup message the neuron's Direct signs reaches
+    the publisher's onSignal, and its answer the neuron's. `down` is an outage of ours: the relay takes no setup message. `deaf` is a
+    peer that cannot link: it is offered the link (its `_offers` count it) and its answer reaches no one. `offers` are the setup
+    messages the relay took."""
+
+    def __init__(self, neuron, rtc):
+        self.neuron, self.peer = neuron, Peer([], rtc)
+        self.down = self.deaf = False
+        self.offers, self.tasks = [], []
+        self.client = relay(self.peer.key.pubkey)
+        self.client.publish_event = self.publish
+        self.peer.direct._send = self.answer
+
+    async def publish(self, event):
+        if self.down:
+            return False
+        self.offers.append(event)
+        self.tasks.append(asyncio.ensure_future(self.peer.direct.onSignal(event)))
+        return True
+
+    async def answer(self, event):
+        if self.deaf:
+            return 0
+        self.tasks.append(asyncio.ensure_future(self.neuron._direct.onSignal(event)))
+        return 1
+
+    async def linked(self, neuron, *names):
+        """The neuron follows the publisher and has its link made (the bridge is up, and no socket has dialed it yet)."""
+        follow(neuron, self.peer.key.pubkey, *names)
+        neuron._networkClients = {'ws://a': self.client}
+        await dial_pass(neuron)
+        return neuron._networkLinks[self.peer.key.pubkey]
+
+
+class TestOurOutage:
+    """A network outage of ours (a router restart of about two minutes) leaves every out link with about eight dials of nostr-sdk's
+    redial (each about 13 s after the one before), and no relay of ours takes the offer of any: nothing reaches the publisher, so the
+    link is not the fault, and does not cost the hour (the backoff of a link that does not come up)."""
+
+    async def test_the_links_stay_through_the_outage_and_open_at_the_first_dial_after_it(self, neuron, dialer, rtc):
+        behind = Behind(neuron, rtc)
+        key = behind.peer.key.pubkey
+        link = await behind.linked(neuron, 'a')
+        behind.down = True
+        await knock(link, 8)
+        assert neuron._networkLinks == {key: link} and not link.client.stopped and not link.task.done()
+        assert key not in neuron._networkDirectBackoff
+        assert behind.offers == [] and behind.peer.direct._offers == {}  # the publisher was asked nothing
+        behind.down = False
+        async with connect(link.bridge.url):
+            await until(lambda: link.bridge.state == 'open')
+            assert neuron._networkLinks == {key: link} and key not in neuron._networkDirectBackoff
+            assert len(behind.offers) == 1 and len(behind.peer.direct._offers[neuron.nostrPubkey]) == 1  # one of the 6 in 10 minutes
+
+    async def test_a_peer_that_cannot_link_has_3_offers_and_then_its_hour_as_before(self, neuron, dialer, rtc):
+        neuron._direct = ours(neuron, rtc, answerMs=150)
+        behind = Behind(neuron, rtc)
+        behind.deaf = True
+        link = await behind.linked(neuron, 'a')
+        await knock(link, 3)
+        await until(lambda: neuron._networkLinks == {})
+        await until(lambda: link.client.stopped and link.task.done())
+        await refused(link)
+        drops, not_before = neuron._networkDirectBackoff[behind.peer.key.pubkey]
+        assert drops == 1 and 3590 <= not_before - time.monotonic() <= 3600
+        assert len(behind.offers) == 3 and len(behind.peer.direct._offers[neuron.nostrPubkey]) == 3
+        await dial_pass(neuron)  # within the hour: not dialed again
+        assert neuron._networkLinks == {} and len(behind.offers) == 3
+
+    async def test_the_outage_is_between_the_offers_of_a_peer_that_cannot_link_and_it_has_the_same_3_not_more(self, neuron, dialer, rtc):
+        """The dials of an outage send no offer, and neither add to the failures of the peer's nor clear them: its third offer ends the
+        link, never later (the publisher refuses from its 7th in 10 minutes), never sooner."""
+        neuron._direct = ours(neuron, rtc, answerMs=150)
+        behind = Behind(neuron, rtc)
+        behind.deaf = True
+        key = behind.peer.key.pubkey
+        link = await behind.linked(neuron, 'a')
+        await knock(link)
+        behind.down = True
+        await knock(link, 3)
+        behind.down = False
+        await knock(link)
+        behind.down = True
+        await knock(link, 2)
+        behind.down = False
+        assert neuron._networkLinks == {key: link} and key not in neuron._networkDirectBackoff  # two offers of three
+        await knock(link)
+        await until(lambda: neuron._networkLinks == {})
+        assert neuron._networkDirectBackoff[key][0] == 1
+        assert len(behind.offers) == 3 and len(behind.peer.direct._offers[neuron.nostrPubkey]) == 3 < behind.peer.direct.offersPer
+
+
 class TestFollowRefresh:
 
     async def test_each_link_is_given_its_publishers_streams_and_the_relays_all(self, neuron, dialer):

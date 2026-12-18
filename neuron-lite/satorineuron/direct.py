@@ -68,6 +68,11 @@ MAX_BUFFERED = 1024 * 1024  # bytes a link may have unsent, queued for a peer th
 REFUSAL_LOG_S = 60  # a refused setup message is told in the log once in this many seconds for each reason
 
 
+class NeverReached(RuntimeError):
+    """A dial that never reached the peer: nothing of it was sent (no relay of ours took the setup message, or there were no ice servers
+    to make it with). It is our side of the network, not the link."""
+
+
 class Key(NamedTuple):
     secret: str  # hex
     pubkey: str  # hex
@@ -342,7 +347,7 @@ class Direct:
         ev = self.signEvent({'created_at': self._t(), 'kind': KIND_SIGNAL, 'tags': [['p', peer]],
                              'content': self.nip04Encrypt(self.key.secret, peer, text)}, self.key.secret)
         if not self._send or not await self._send(ev):
-            raise RuntimeError('No relay took the setup message.')
+            raise NeverReached('No relay took the setup message.')
 
     # -- dialing ----------------------------------------------------------------------------------------------------------
 
@@ -352,7 +357,7 @@ class Direct:
             raise ValueError('A link is made to a Nostr pubkey.')
         servers = await self.iceServers()
         if not servers:
-            raise RuntimeError('No ice servers yet: direct links wait.')
+            raise NeverReached('No ice servers yet: direct links wait.')
         pc = self.RTCPeerConnection({'iceServers': servers})
         sid = secrets.token_hex(12)
         try:

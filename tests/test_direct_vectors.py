@@ -671,6 +671,126 @@ class TestThePublisherIsDownWhileTheFollowerRedials:
             await bridge.close()
 
 
+# ── seam 5, our relays are down while the follower redials ──
+
+def a_router(party):
+    """The party's relays as a router restart leaves them: while `.down` no relay takes a setup message of the party's (its publish
+    counts 0, as `_networkSignal` does for relays that took none), else they all do."""
+    taken = party._send
+    router = SimpleNamespace(down=False)
+
+    async def send(ev):
+        return 0 if router.down else await taken(ev)
+    party._send = send
+    return router
+
+
+def offers_of(peers, party):
+    """The offers the party sent (to relays that took them)."""
+    return [e for e in peers.sent if e['kind'] == direct.KIND_SIGNAL and e['pubkey'] == party.key.pubkey]
+
+
+class TestOurRelaysAreDownWhileTheFollowerRedials:
+    """A network outage of ours (a router restart of about two minutes): nostr-sdk dials the bridge again about 13 s after each drop,
+    so a link that stood has about eight dials in it, and no relay of ours takes the offer of any. Nothing reaches the publisher, so
+    nothing is the link's fault: the bridge goes on, and the link is up at the first dial after the relays are back."""
+
+    async def test_no_dial_of_the_outage_ends_the_bridge_and_none_sends_an_offer(self, peers):
+        follower, publisher = peers.party(answerMs=300), peers.party()
+        router = a_router(follower)
+        router.down = True
+        drops, opens = [], []
+        bridge = await Bridge.open(publisher.key.pubkey, follower.dial, onDrop=lambda: drops.append(1), onOpen=lambda: opens.append(1), maxFails=3)
+        try:
+            for n in range(1, 9):
+                await knock(bridge)
+                await until(lambda: len(peers.pcs) == n and all(pc.connectionState == 'closed' for pc in peers.pcs))  # one connection each, closed
+                assert follower._pending == {} and bridge._tasks == set() and bridge.state == 'connecting'
+                assert drops == [], n  # the third dial that no relay took does not end it, nor any after
+            assert opens == [] and offers_of(peers, follower) == [] and publisher._offers == {}  # the publisher was asked nothing
+        finally:
+            await bridge.close()
+
+    async def test_the_link_opens_at_the_first_dial_after_the_relays_are_back_with_one_offer_of_the_6_in_10_minutes(self, peers):
+        follower, publisher = peers.party(answerMs=300), peers.party()
+        router = a_router(follower)
+        router.down = True
+        drops, opens = [], []
+        bridge = await Bridge.open(publisher.key.pubkey, follower.dial, onDrop=lambda: drops.append(1), onOpen=lambda: opens.append(1), maxFails=3)
+        try:
+            for _ in range(5):
+                await knock(bridge)
+            router.down = False
+            follower.answerMs = 8000
+            ws = await wsconnect(bridge.url)
+            await ws.send(REQ_ALL)
+            assert json.loads(await asyncio.wait_for(ws.recv(), 10)) == ['EOSE', 'x']  # the link is up and serves
+            assert opens == [1] and drops == [] and bridge.state == 'open'
+            assert len(offers_of(peers, follower)) == 1 and len(publisher._offers[follower.key.pubkey]) == 1  # the outage drew none
+            await ws.close()
+        finally:
+            await bridge.close()
+
+    async def test_a_publisher_that_is_down_is_given_up_at_its_third_failed_dial_whatever_the_outage_between(self, peers):
+        """What a dead peer costs is as it was: an offer for each dial that a relay took, and the third ends the bridge. The dials of
+        an outage between them are no offers and neither add to the count nor clear it."""
+        follower = peers.party(answerMs=300)
+        key = a_publisher_that_is_down(peers)
+        router = a_router(follower)
+        drops = []
+        bridge = await Bridge.open(key.pubkey, follower.dial, onDrop=lambda: drops.append(1), maxFails=3)
+        try:
+            await knock(bridge)  # an offer, no answer: the first
+            router.down = True
+            for _ in range(4):
+                await knock(bridge)
+            router.down = False
+            assert drops == [] and len(offers_of(peers, follower)) == 1
+            await knock(bridge)  # the second
+            assert drops == []
+            router.down = True
+            await knock(bridge)
+            router.down = False
+            assert drops == [] and len(offers_of(peers, follower)) == 2
+            await knock(bridge)  # the third
+            assert drops == [1] and len(offers_of(peers, follower)) == 3 <= 6
+        finally:
+            await bridge.close()
+
+
+class TestOurIceServersAreMissingWhileTheFollowerRedials:
+    """Central does not answer for us and the servers it gave are not held (a neuron that starts while Central is down, or an outage
+    past the cached servers' ttl): the dial has no ice servers, makes no connection and sends nothing. As with relays that took
+    nothing, the peer was never reached: the bridge goes on, and the link opens at the first dial after Central is back."""
+
+    async def test_no_dial_without_ice_servers_ends_the_bridge_and_the_link_opens_at_the_first_dial_after_they_are_back(self, peers):
+        follower, publisher = peers.party(answerMs=300), peers.party()
+        central = SimpleNamespace(down=True)
+
+        async def ice():
+            if central.down:
+                raise ConnectionError('Central does not answer')
+            return await peers.ice()
+        follower.central = lambda: SimpleNamespace(ice=ice)
+        drops, opens = [], []
+        bridge = await Bridge.open(publisher.key.pubkey, follower.dial, onDrop=lambda: drops.append(1), onOpen=lambda: opens.append(1), maxFails=3)
+        try:
+            for n in range(1, 9):
+                await knock(bridge)
+                assert drops == [], n  # the third dial that had no ice servers does not end it, nor any after
+            assert opens == [] and peers.pcs == [] and offers_of(peers, follower) == [] and publisher._offers == {}  # nothing was made or sent
+            central.down = False
+            follower.answerMs = 8000
+            ws = await wsconnect(bridge.url)
+            await ws.send(REQ_ALL)
+            assert json.loads(await asyncio.wait_for(ws.recv(), 10)) == ['EOSE', 'x']  # the link is up and serves
+            assert opens == [1] and drops == [] and bridge.state == 'open'
+            assert len(offers_of(peers, follower)) == 1 and len(publisher._offers[follower.key.pubkey]) == 1  # one of the 6 in 10 minutes
+            await ws.close()
+        finally:
+            await bridge.close()
+
+
 # ── seam 5, the follower restarts ──────────────────────────────────────
 
 def tasks_now():

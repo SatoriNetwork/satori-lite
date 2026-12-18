@@ -11,6 +11,8 @@ an open channel with `.on('message' | 'close')`, `.send(str)` and `.close()`.
 - One link at a time: a new socket ends the earlier one (nostr-sdk dials again while the old end may still think it is up).
 - A dial that fails closes its socket and counts. `maxFails` in a row, with no link opened between, call `onDrop()` (once for the
   streak: the link is not coming up, and whoever owns the bridge ends it). A link that opens calls `onOpen()` and clears the count.
+  A dial that never reached the peer (`NeverReached`: an outage of ours, and the peer was sent nothing) closes its socket and does not
+  count, neither adding to the streak nor clearing it: the bridge goes on, and the redial after our side is back opens the link.
 - `close()` stops the listener, ends the links and a dial in flight.
 """
 import asyncio
@@ -19,7 +21,7 @@ import logging
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
-from satorineuron.direct import link_label
+from satorineuron.direct import NeverReached, link_label
 
 log = logging.getLogger(__name__)
 
@@ -76,9 +78,10 @@ class Bridge:
                 channel = await self._dial(self.peer)
             except Exception as err:
                 log.info('direct link %s: no link: %s', link_label(self.peer), err)
-                self._fails += 1
-                if self._fails == self._maxFails:
-                    self._tell(self._onDrop)
+                if not isinstance(err, NeverReached):  # the peer was sent nothing: ours, not the link's
+                    self._fails += 1
+                    if self._fails == self._maxFails:
+                        self._tell(self._onDrop)
                 return
             self._fails = 0
             self._piping = me

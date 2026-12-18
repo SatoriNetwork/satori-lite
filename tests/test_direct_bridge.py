@@ -11,7 +11,7 @@ import pytest
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from satorineuron.direct import link_label
+from satorineuron.direct import NeverReached, link_label
 from satorineuron.direct_bridge import Bridge
 from tests.fake_direct import Emitter, until
 
@@ -251,6 +251,36 @@ async def test_maxfails_failed_dials_in_a_row_call_onDrop_once(made, dial):
     await fails(bridge, dial, 3)
     assert drops == [1]
     assert len(dial.calls) == 6  # the bridge dials on: whoever got the call closes it
+
+
+async def test_a_dial_that_never_reached_the_peer_is_not_a_failure_of_the_link(made, dial):
+    """An outage of ours (a router restart): our relays take no setup message, so the dial sends nothing to the peer. Each socket is
+    closed, as for any failed dial, and none of them counts: no number of them ends the bridge, and the link is dialed again as
+    soon as the relays are back."""
+    drops, opens = [], []
+    bridge = await made(onDrop=lambda: drops.append(1), onOpen=lambda: opens.append(1), maxFails=3)
+    dial.fail = NeverReached('No relay took the setup message.')
+    await fails(bridge, dial, 10)
+    await tick()
+    assert drops == [] and len(dial.calls) == 10 and opens == []
+    dial.fail = None
+    await link(bridge, dial)  # the relays are back: the next socket's dial opens it
+    assert opens == [1] and drops == []
+
+
+@pytest.mark.parametrize('order', ['ooo', 'xxxooo', 'oxoxo', 'xxoxxoxxxo', 'ooxxxxxxxxxxxxo'])
+async def test_the_third_failure_that_was_the_links_ends_the_bridge_whatever_came_of_ours_between(made, dial, order):
+    """`o` is a dial that sent an offer and got no answer (the link's), `x` one that never reached the peer (ours). An `x` neither adds to the
+    count nor clears it: the third `o` ends the bridge, outage or none, so a peer that cannot link is sent 3 offers and no more."""
+    drops = []
+    bridge = await made(onDrop=lambda: drops.append(1), maxFails=3)
+    ours = 0
+    for kind in order:
+        dial.fail = NeverReached('No relay took the setup message.') if kind == 'x' else RuntimeError('No answer came through the relays.')
+        await fails(bridge, dial, 1)
+        await tick()
+        ours += kind == 'o'
+        assert len(drops) == (1 if ours >= 3 else 0), (order, kind)
 
 
 async def test_an_open_link_resets_the_count(made, dial):
