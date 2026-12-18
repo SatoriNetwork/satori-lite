@@ -118,7 +118,6 @@ CHANNEL = """a, b = net.party(), net.party()
     ch.send(json.dumps(['REQ', 'x', {'kinds': [34601]}]))
     ok = lambda: any('EOSE' in m for m in got)"""
 SETUP = """b, a = net.party(), net.newKey()
-    from tests.fake_direct import fakeRTC
     for depth in (70000, 5000):
         await b.onSignal(net.message(a, b.key.pubkey, None, content=net.c.nip04Encrypt(a.secret, b.key.pubkey, '[' * depth)))
     await b.onSignal(net.offer(a, b.key.pubkey))
