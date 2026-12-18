@@ -428,7 +428,11 @@ Its values table is the existing one (its Published At is the window end, for a 
 (`/my-life`) does not date a derived stream's latest value by that stamp, which reads as the next day: the stream's entry
 in `/api/my-life` has `latest.day` (`derived.day_of` of the stamp, in the zone of `derived.rules`), and the page says
 `For 17 Dec` (the drawer's style, the day shown at UTC so no browser zone moves it). A stream that is not derived has no
-`day` and is dated by its time.
+`day` and is dated by its time. A derived stream with no value yet has
+`waiting` in its entry, and the page says it under "No value yet": `The first number is for the first whole day. It comes
+3 hours after that day ends.` The first day is partial and has no number (it cannot be amended), and a day is made
+`GRACE` after it ends, so a person who sets up on day 1 sees their first number in the morning of day 3. The words are
+made from `derived.rules` (its `unit` and `grace`, in whole hours or else minutes), never a number kept in the page.
 
 ## Edges
 

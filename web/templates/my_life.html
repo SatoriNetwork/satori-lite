@@ -160,7 +160,7 @@ function renderStream(s) {
   </div>`;
   const latest = s.latest
     ? column('Latest', s.latest.text, s.latest.day ? 'For ' + dayText(s.latest.day) : timeText(s.latest.at))
-    : column('Latest', 'No value yet', '', true);
+    : column('Latest', 'No value yet', s.waiting, true);   // a daily stream says when its first value comes
   // What made the next prediction (the neuron's words for it) stands under it, made or not yet.
   const madeWith = s.made_with && s.made_with.text;
   const next = !s.predicted

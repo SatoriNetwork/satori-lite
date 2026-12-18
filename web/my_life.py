@@ -171,6 +171,23 @@ def made_with_model(model):
     return None if data is None else made_with_words(own.forecasts_with(model), len(data))
 
 
+# ── The wait for a daily stream's first value, in words ─────────────
+
+def _span(seconds):
+    """A wait as a person says it: whole hours when it is (3 hours, 1 hour), else minutes (90 minutes)."""
+    hours, spare = divmod(seconds, 3600)
+    count, unit = (hours, 'hour') if hours and not spare else (round(seconds / 60), 'minute')
+    return f'{count} {unit}' + ('' if count == 1 else 's')
+
+
+def waiting_words(rules):
+    """What the first value of a derived stream waits for, from its rules (derived.rules): the first window is the first
+    whole one (the part day of its first point has no value, which cannot be amended), and it is made `grace` after it
+    ends. The runner's own numbers, so the words cannot differ from what it does."""
+    unit = rules['unit']
+    return f"The first number is for the first whole {unit}. It comes {_span(rules['grace'])} after that {unit} ends."
+
+
 # ── The streams ─────────────────────────────────────────────────────
 
 def _entry(startup, stream):
@@ -188,6 +205,7 @@ def _entry(startup, stream):
     pairs, record = own.prediction_record(db, name, provider) if predicted else ([], None)
     open_one = pairs[0] if pairs and pairs[0]['actual'] is None else None
     return {'stream': name, 'provider': provider, 'predicted': predicted, 'latest': latest,
+            'waiting': waiting_words(rules) if rules and not latest else None,
             'next': {'text': readable(open_one['value']), 'made_at': open_one['made_at']} if open_one else None,
             'made_with': made_with,
             'accuracy': accuracy_words(record, predicted, raw is None or own.is_number(raw))}
