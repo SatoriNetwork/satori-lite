@@ -244,3 +244,79 @@ def test_a_new_code_is_a_separate_button_that_says_it_cuts_off_every_phone_set_u
 def test_no_predict_button_is_made_for_a_stream_of_ingests(client):
     page = client.get('/p2p').get_data(as_text=True)
     assert 'inactive || s.ingest ? ' in page   # the row's predictBtn
+
+
+# ── Which phones have streamed ───────────────────────────────────────
+
+def _phone_stream(db, name, key=INGEST_KEY):
+    db.set_meta(ingest.META_PUBKEY, INGEST_KEY)
+    db.subscribe({'stream_name': name, 'nostr_pubkey': key, 'name': name, 'privacy': 'private'},
+                 'wss://relay.example')
+
+
+def test_phones_with_no_stream_yet_is_an_empty_list(client):
+    r = client.get('/api/ingest/phones')
+    assert r.status_code == 200 and r.get_json() == {'phones': []}
+
+
+def test_a_phone_stream_with_no_point_is_listed_with_none(client, neuron):
+    _phone_stream(neuron.networkDB, 'owntracks-ab-location')
+    assert client.get('/api/ingest/phones').get_json()['phones'] == [
+        {'stream_name': 'owntracks-ab-location', 'phone': 'ab', 'points': 0, 'newest': None}]
+
+
+def test_a_phone_stream_with_points_says_how_many_and_when_the_newest(client, neuron):
+    db = neuron.networkDB
+    _phone_stream(db, 'owntracks-my-phone-location')
+    for n in (1, 2, 3):
+        db.save_observation('owntracks-my-phone-location', INGEST_KEY, value='{}', event_id=f'e{n}', seq_num=n)
+    phone = client.get('/api/ingest/phones').get_json()['phones'][0]
+    assert phone['phone'] == 'my-phone' and phone['points'] == 3
+    assert phone['newest'] == db.last_observation_time('owntracks-my-phone-location', INGEST_KEY)
+    assert isinstance(phone['newest'], int)
+
+
+def test_a_name_not_shaped_as_owntracks_is_its_own_phone_name(client, neuron):
+    _phone_stream(neuron.networkDB, 'somewhere')
+    assert client.get('/api/ingest/phones').get_json()['phones'][0]['phone'] == 'somewhere'
+
+
+def test_a_stream_of_another_provider_is_not_a_phone(client, neuron):
+    db = neuron.networkDB
+    _phone_stream(db, 'owntracks-ab-location')
+    db.subscribe({'stream_name': 'gold', 'nostr_pubkey': 'pub_a', 'name': 'Gold'}, 'wss://relay.example')
+    db.subscribe({'stream_name': 'owntracks-cd-location', 'nostr_pubkey': 'pub_a', 'name': 'x'}, 'wss://relay.example')
+    assert [p['stream_name'] for p in client.get('/api/ingest/phones').get_json()['phones']] == ['owntracks-ab-location']
+
+
+def test_with_no_answer_from_ingest_yet_no_phone_is_listed(client, neuron):
+    neuron.networkDB.subscribe({'stream_name': 'owntracks-ab-location', 'nostr_pubkey': INGEST_KEY,
+                                'name': 'x'}, 'wss://r')
+    assert client.get('/api/ingest/phones').get_json() == {'phones': []}
+
+
+def test_phones_of_nobody_who_has_not_unlocked_the_wallet_are_refused(neuron):
+    from web.app import create_app
+    import web.routes as routes
+    with mock.patch.object(routes, 'get_startup', return_value=neuron):
+        assert create_app(testing=True).test_client().get('/api/ingest/phones').status_code == 302
+
+
+def test_phones_with_no_startup_is_a_503(client):
+    import web.routes as routes
+    with mock.patch.object(routes, 'get_startup', return_value=None):
+        assert client.get('/api/ingest/phones').status_code == 503
+
+
+def test_the_panel_holds_the_android_step_and_the_waiting_line(panel):
+    text = ' '.join(re.sub(r'<[^>]+>', ' ', panel).split())
+    assert 'Remote Control' in text and 'Allow external configuration' in text
+    assert 'Remote commands' in text and 'Remote configuration' in text
+    assert 'Android' in text and 'iPhone' in text
+    assert 'Waiting for your phone\'s first point...' in text
+    assert 'id="ingestUrl"' in panel and 'id="ingestWaiting"' in panel
+
+
+def test_the_page_checks_the_phones_while_the_panel_is_open_only(client):
+    page = client.get('/p2p').get_data(as_text=True)
+    assert "/api/ingest/phones" in page and 'clearInterval(ingestPoll)' in page and 'stopIngestWatch();' in page

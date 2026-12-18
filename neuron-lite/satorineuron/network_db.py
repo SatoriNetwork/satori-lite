@@ -723,6 +723,13 @@ class NetworkDB:
         """, (stream_name, provider_pubkey)).fetchone()
         return row['received_at'] if row else None
 
+    def observation_count(self, stream_name: str, provider_pubkey: str) -> int:
+        """How many observations are held for a stream."""
+        row = self._get_conn().execute(
+            "SELECT COUNT(*) FROM observations WHERE stream_name = ? AND provider_pubkey = ?",
+            (stream_name, provider_pubkey)).fetchone()
+        return row[0]
+
     def is_locally_stale(self, stream_name: str, provider_pubkey: str,
                          cadence_seconds: int,
                          multiplier: float = 1.5) -> bool:

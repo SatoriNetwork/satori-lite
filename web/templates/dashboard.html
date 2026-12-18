@@ -2098,6 +2098,13 @@
                                 and only this neuron reads it. Its points show in about a minute, then in
                                 <a href="{{ url_for('my_life.page') }}">My life</a>.
                             </p>
+                            <p class="small text-muted">
+                                On Android, first open OwnTracks' Preferences &gt; Remote Control and turn on
+                                <strong>Allow external configuration</strong>, so the code can set it up, and
+                                <strong>Remote commands</strong> and <strong>Remote configuration</strong>, so its
+                                settings can be updated later. Accept the warning each shows.
+                                On iPhone, scanning is enough.
+                            </p>
                             <div class="ingest-set">
                                 <div id="ingestQrBox"><img id="ingestQr" alt="Scan with your phone's camera to set up OwnTracks"></div>
                                 <div class="ingest-fields ds-field">
@@ -2109,6 +2116,17 @@
                                     <textarea id="ingestPassword" class="form-control" rows="1" readonly onclick="this.select()"></textarea>
                                 </div>
                             </div>
+                            <p class="small text-muted mt-2">
+                                If the code will not import, set OwnTracks by hand. In Preferences &gt; Connection: Mode
+                                HTTP, this URL, the OwnTracks username and OwnTracks password above, and authentication on.
+                            </p>
+                            <div class="ds-field">
+                                <label for="ingestUrl">OwnTracks URL</label>
+                                <textarea id="ingestUrl" class="form-control mb-2" rows="1" readonly onclick="this.select()"></textarea>
+                            </div>
+                            <p id="ingestWaiting" class="small text-muted mb-1">Waiting for your phone's first point...</p>
+                            <p id="ingestKnown" class="small text-muted mb-1" style="display: none;"></p>
+                            <p id="ingestWorked" class="small mb-1" style="display: none; color: #28a745;"></p>
                             <div class="ingest-new">
                                 <button id="ingestNewBtn" class="btn btn-sm btn-outline-danger" onclick="newIngestCode(this)">New code</button>
                                 <small class="text-muted">For a lost phone. It cuts off every phone set up before: set each one up again.</small>
@@ -4008,8 +4026,10 @@
         const panel = document.getElementById('ingestPanel');
         const show = forceShow === undefined ? panel.style.display === 'none' : forceShow;
         panel.style.display = show ? 'block' : 'none';
-        if (show) { showIngestCode('/api/ingest/code'); return; }
-        // closed: the code leaves the page
+        if (show) { showIngestCode('/api/ingest/code'); startIngestWatch(); return; }
+        // closed: the code leaves the page, and the checks for a phone's first point stop
+        stopIngestWatch();
+        document.getElementById('ingestUrl').value = '';
         document.getElementById('ingestQr').removeAttribute('src');
         ['ingestUsername', 'ingestPassword'].forEach(id => document.getElementById(id).value = '');
         document.getElementById('ingestOpenLink').href = '#';
@@ -4033,6 +4053,7 @@
             document.getElementById('ingestOpenLink').href = data.link;
             document.getElementById('ingestUsername').value = data.username;
             document.getElementById('ingestPassword').value = data.password;
+            document.getElementById('ingestUrl').value = data.config.url;
             fitIngestFields();
             if (data.tz_taken === true) {
                 loadPublications();   // a derived stream that was on UTC is on the person's zone now: its line says so
@@ -4044,6 +4065,59 @@
         } finally {
             if (btn) { btn.disabled = false; }
         }
+    }
+
+    // While the panel is open, this neuron is asked every 5 seconds which phone streams it holds: a stream that was not
+    // there when the panel opened, or one that had no point and has one now, is a phone's first point.
+    let ingestPoll = null;
+    let ingestSeen = null;   // stream name -> points, as the neuron said when the panel opened
+
+    function stopIngestWatch() {
+        if (ingestPoll) { clearInterval(ingestPoll); ingestPoll = null; }
+        ingestSeen = null;
+    }
+
+    async function ingestPhones() {
+        const resp = await fetch('/api/ingest/phones');
+        if (!resp.ok) { throw new Error('no answer'); }
+        return (await resp.json()).phones || [];
+    }
+
+    async function startIngestWatch() {
+        stopIngestWatch();
+        ['ingestWorked', 'ingestKnown'].forEach(id => document.getElementById(id).style.display = 'none');
+        document.getElementById('ingestWaiting').style.display = '';
+        let seen = {};
+        try {
+            (await ingestPhones()).forEach(p => { seen[p.stream_name] = p.points; });
+        } catch (err) { seen = {}; }
+        if (document.getElementById('ingestPanel').style.display === 'none') { return; }   // closed meanwhile
+        ingestSeen = seen;
+        const old = Object.keys(seen).filter(n => seen[n] > 0).map(n => n.replace(/^owntracks-(.+)-[^-]+$/, '$1'));
+        const known = document.getElementById('ingestKnown');
+        known.textContent = old.length ? 'Set up already: ' + old.join(', ') : '';
+        known.style.display = old.length ? '' : 'none';
+        ingestPoll = setInterval(checkIngestPhones, 5000);
+    }
+
+    async function checkIngestPhones() {
+        const seen = ingestSeen;
+        if (!seen) { return; }
+        let phones;
+        try { phones = await ingestPhones(); } catch (err) { return; }
+        if (ingestSeen !== seen) { return; }   // closed or reopened while asking
+        const first = phones.find(p => p.points > 0 && !(seen[p.stream_name] > 0));
+        if (!first) { return; }
+        stopIngestWatch();
+        const worked = document.getElementById('ingestWorked');
+        worked.textContent = '';
+        worked.append('It worked: ' + first.phone + ' sent its first point. Its points show in ');
+        const link = document.createElement('a');
+        link.href = {{ url_for('my_life.page')|tojson }};
+        link.textContent = 'My life';
+        worked.append(link, '.');
+        worked.style.display = '';
+        document.getElementById('ingestWaiting').style.display = 'none';
     }
 
     function newIngestCode(btn) { return showIngestCode('/api/ingest/code/new', btn); }
@@ -4156,7 +4230,7 @@
             box.style.height = box.scrollHeight + 2 + 'px';  // + the border
         });
     }
-    function fitIngestFields() { fitBoxes(['ingestUsername', 'ingestPassword']); }
+    function fitIngestFields() { fitBoxes(['ingestUsername', 'ingestPassword', 'ingestUrl']); }
     function fitAgentFields() { fitBoxes(['agentToken', 'agentLine']); }
     window.addEventListener('resize', () => { fitIngestFields(); fitAgentFields(); });
 

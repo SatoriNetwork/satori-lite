@@ -7,6 +7,7 @@ Handles all web routes for the minimal UI:
 - API proxy endpoints
 """
 from functools import wraps
+import re
 import asyncio
 import hmac
 import os
@@ -3028,6 +3029,26 @@ def register_routes(app):
     def api_ingest_code_new():
         """A new code, for a lost phone: it retires every older one, so every phone set up before is cut off."""
         return _ingest_code_answer('ingestMakeCode')
+
+    @app.route('/api/ingest/phones', methods=['GET'])
+    @login_required
+    def api_ingest_phones():
+        """The neuron's phone streams (subscriptions of Ingest's key): each one's name, a short phone name (the
+        <phone> of owntracks-<phone>-<type>, else the whole name), how many points it holds and the time of the
+        newest (None with no point). The Show my code panel polls it for a sign that a phone's first point came."""
+        startup = get_startup()
+        if not startup:
+            return jsonify({'error': 'Startup not initialized'}), 503
+        phones = []
+        for sub in startup.networkDB.get_active():
+            if not _is_ingest_stream(startup, sub['provider_pubkey']):
+                continue
+            name, key = sub['stream_name'], sub['provider_pubkey']
+            found = re.fullmatch(r'owntracks-(.+)-[^-]+', name)
+            phones.append({'stream_name': name, 'phone': found.group(1) if found else name,
+                           'points': startup.networkDB.observation_count(name, key),
+                           'newest': startup.networkDB.last_observation_time(name, key)})
+        return jsonify({'phones': phones})
 
     @app.route('/api/network/observations', methods=['GET'])
     @login_required
