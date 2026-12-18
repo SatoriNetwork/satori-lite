@@ -6,6 +6,7 @@ import pytest
 
 pytest.importorskip('aiortc')
 pytest.importorskip('nostr_sdk')
+import aioice.ice  # noqa: E402
 
 from tests.fake_direct import until  # noqa: E402
 from tests.test_direct_pipe import strfry  # noqa: E402,F401  (a relay on a real loopback websocket)
@@ -486,19 +487,52 @@ def start_publisher(peers, r):
     return r.publisher
 
 
-class TestThePublisherRestarts:
-    """Its Direct stops (each link closed: channel, pipe), the follower's Bridge ends the socket, and nostr-sdk dials again about 13 s
-    after. The new Direct has the relay, an empty ring and a link to make."""
+async def kill_publisher(peers, r, channel):
+    """The publisher's neuron is killed (`docker restart` is a hard kill): its sockets are gone and nothing was said (no DTLS alert,
+    no SCTP abort), then everything it ran ends, as the process's end does. The follower can only find out by ICE consent (RFC 7675)
+    expiring, which the test shortens (CONSENT_INTERVAL, below): until then its channel is open."""
+    for link in list(r.publisher._incoming.values()):
+        for protocol in link.pc._pc.sctp.transport.transport._connection._protocols:
+            protocol.transport.close()
+    await stop_publisher(peers, r)
+    await asyncio.sleep(1.0)  # less than six consent checks of 0.24 s at the least
+    assert channel.readyState == 'open'
 
-    async def test_the_follower_hears_what_the_relay_holds_and_what_comes_live_once_the_link_is_back(self, real, strfry, peers):
+
+def channels_of(bridge):
+    """The channels the bridge's dials made, in order (the follower's end of each link)."""
+    made, dial = [], bridge._dial
+
+    async def recording(peer):
+        made.append(await dial(peer))
+        return made[-1]
+    bridge._dial = recording
+    return made
+
+
+class TestThePublisherRestarts:
+    """Its Direct stops (each link closed: channel, pipe) or its neuron is killed (nothing said: the follower's connection ends by
+    consent expiry), the follower's Bridge ends the socket, and nostr-sdk dials again about 13 s after. The new Direct has the relay,
+    an empty ring and a link to make."""
+
+    @pytest.mark.parametrize('how', ['stops', 'is killed'])
+    async def test_the_follower_hears_what_the_relay_holds_and_what_comes_live_once_the_link_is_back(self, real, strfry, peers, monkeypatch, how):
+        if how == 'is killed':
+            monkeypatch.setattr(aioice.ice, 'CONSENT_INTERVAL', 0.3)
         r = await real()
+        channels = channels_of(r.bridge)
         strfry.events += [obs(r.publisher, 'a', 1), obs(r.publisher, 'b', 2)]
         await r.go()
         await follow_streams(r, 'a', 'b')
         await until(lambda: sorted(streams_heard(r)) == ['a', 'b'], seconds=10)
         first = r.publisher._incoming[r.follower.key.pubkey]
-        await stop_publisher(peers, r)
+        if how == 'stops':
+            await stop_publisher(peers, r)
+        else:
+            await kill_publisher(peers, r, channels[0])
         await until(lambda: first.state == 'closed' and strfry.connections == 0, seconds=10)
+        await until(lambda: channels[0].readyState == 'closed' and r.bridge.state == 'connecting' and not r.bridge._tasks, seconds=30)  # its end ends the socket
+        await until(lambda: all(pc.connectionState == 'closed' for pc in peers.pcs), seconds=10)  # and the follower's connection is closed
         strfry.events.append(obs(r.publisher, 'a', 3))  # published meanwhile: the relay holds it
         start_publisher(peers, r)
         await until(lambda: strfry.connections == 1 and len(r.heard) == 3, seconds=40)  # the redial is nostr-sdk's, about 13 s
