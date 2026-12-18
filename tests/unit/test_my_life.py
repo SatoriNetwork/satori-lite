@@ -523,6 +523,16 @@ def test_a_stream_of_words_says_its_next_prediction_is_the_last_value_repeated(n
     assert lunch_['accuracy']['state'] == 'only_numbers'           # the same cause as 'Only streams of numbers are scored'
 
 
+@pytest.mark.parametrize('newest', ['42', {'chainId': 8453, 'streamId': 1, 'block': 45772737, 'round': 41373, 'raw': '1'}])
+def test_a_stream_the_engine_models_is_never_told_only_streams_of_numbers_have_a_model(neuron, browser, newest):
+    """A number's string form and a Base bridge stream's object are what the engine takes (start.py
+    _numericObservationValue), so a model that has not beaten the last value on one is on the last value for that, not
+    for being words: the page asks the engine's rule, not own.is_number."""
+    lunch(neuron.networkDB, list(range(39)) + [newest], lambda i, v: v[i])
+    neuron.aiengine = SimpleNamespace(streamModels={relay_uuid('lunch', ME): SimpleNamespace(forecastsWith=lambda: None)})
+    assert made_with(browser) == {'adapter': 'last value', 'text': LAST}
+
+
 def test_a_stream_of_words_no_one_predicts_says_nothing_of_what_made_it(neuron, browser):
     db = neuron.networkDB
     db.add_publication('note', privacy='private')

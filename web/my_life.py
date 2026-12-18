@@ -150,7 +150,8 @@ MADE_WITH = {
 
 def made_with_words(adapter, values, numeric=True):
     """What forecasts the stream, said plainly: `adapter` is own._forecasts_with's answer (own.LAST_VALUE, an adapter's
-    name, or None when it is not known), `values` how many values the stream holds, `numeric` whether it holds numbers.
+    name, or None when it is not known), `values` how many values the stream holds, `numeric` whether the engine takes its
+    values (numbers, a number's string form, a Base bridge's object).
     None when it is not known. A stream on the last value that holds fewer values than the engine's check starts from
     says it is waiting for them; one that holds words says no model takes them (it is the last value whatever it holds)."""
     if adapter is None:
@@ -199,11 +200,12 @@ def _entry(startup, stream):
     name, provider, predicted = stream['stream'], stream['provider'], stream['predicting']
     newest = db.observed_page(name, provider, None, 1)
     raw = stored_value(newest[0][3]) if newest else None
-    numeric = raw is None or own.is_number(raw)
+    numeric = raw is None or own.is_number(raw)           # what own scores
     made_with = None
-    if predicted:
+    if predicted:                                         # what the engine models is its own rule, asked, not copied
+        taken = raw is None or startup._numericObservationValue(raw) is not None
         made_with = made_with_words(own._forecasts_with(startup, name, provider), db.observed_extent(name, provider)[0],
-                                    numeric)
+                                    taken)
     latest = {'text': readable(raw), 'at': newest[0][0]} if newest and raw is not None else None
     rules = derived.rules(db, name)                       # a derived stream's value is stamped at its window's end
     if latest and rules:
