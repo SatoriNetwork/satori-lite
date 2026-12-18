@@ -90,27 +90,32 @@ def obs(party, stream, seq, to=None, at=None):
 async def real(peers, strfry):
     """`make(**limits)`: a follower as the neuron makes one for a link (`_networkLinkOpen`: a SatoriNostr of follow_public off on a
     real Bridge, dialing over real aiortc) and the publisher it follows, whose Direct has the relay `strfry` (a loopback websocket).
-    Not started: `await r.go()` (the client's start() and a listener), so that the relay can hold what a test wants before the first REQ. `heard`: the
-    observations the client yielded; `sent`: every frame the publisher sent down the link, in order."""
+    `make(publisher=r.publisher)`: another follower of the same publisher. Not started: `await r.go()` (the client's start() and a
+    listener), so that the relay can hold what a test wants before the first REQ. `heard`: the observations the client yielded;
+    `sent`: every frame the publisher sent down this follower's link, in order; `fromRelay`: every frame the relay sent the
+    publisher for this follower's link."""
     made = []
 
-    async def make(**limits):
-        limits.setdefault('pipeS', 30)
-        limits.setdefault('relay', lambda: strfry.url)
-        follower, publisher = peers.party(), peers.party(**limits)
-        sent = []
-        original = publisher._reply
+    async def make(publisher=None, **limits):
+        follower = peers.party()
+        if publisher is None:
+            limits.setdefault('pipeS', 30)
+            limits.setdefault('relay', lambda: strfry.url)
+            publisher = peers.party(**limits)
+            publisher.sentBy, publisher.fromRelayBy = {}, {}
+            original, take = publisher._reply, publisher._fromRelay
 
-        def tap(link, msg):
-            sent.append(msg)
-            original(link, msg)
-        publisher._reply = tap
-        fromRelay, take = [], publisher._fromRelay
+            def tap(link, msg):
+                publisher.sentBy.setdefault(link.peer, []).append(msg)
+                original(link, msg)
+            publisher._reply = tap
 
-        def tapRelay(link, pipe, raw):
-            fromRelay.append(json.loads(raw))
-            take(link, pipe, raw)
-        publisher._fromRelay = tapRelay
+            def tapRelay(link, pipe, raw):
+                publisher.fromRelayBy.setdefault(link.peer, []).append(json.loads(raw))
+                take(link, pipe, raw)
+            publisher._fromRelay = tapRelay
+        sent = publisher.sentBy.setdefault(follower.key.pubkey, [])
+        fromRelay = publisher.fromRelayBy.setdefault(follower.key.pubkey, [])
         bridge = await Bridge.open(publisher.key.pubkey, follower.dial)
         client = SatoriNostr(SatoriNostrConfig(keys=follower.key.secret, relay_urls=[bridge.url], follow_public=False))
         heard = []
@@ -247,3 +252,210 @@ class TestTheFollowRequestSentAgain:
         await strfry.say('EVENT', first, obs(r.publisher, 'a', 7))  # a late one of the first request's answer
         await asyncio.sleep(0.5)
         assert r.heard == []
+
+
+# ── two followers of one publisher: seam 4 ──────────────────────────────
+
+async def follow_streams(r, *streams):
+    await r.client.set_followed_streams([(r.publisher.key.pubkey, s) for s in streams])
+
+
+def streams_heard(r):
+    return [o.stream_name for o in r.heard]
+
+
+class TestTwoFollowersOfOnePublisher:
+    """Two neurons linked to one publisher at once: each its own link, its own websocket to the relay, its own relay ids (`rid`
+    counts per link, so both ask the relay for `1`, `2`, ... on websockets of their own)."""
+
+    async def two(self, real, strfry, held=('a', 'b', 'c')):
+        a = await real()
+        b = await real(publisher=a.publisher)
+        strfry.events += [obs(a.publisher, s, i + 1) for i, s in enumerate(held)]
+        await a.go()
+        await until(lambda: strfry.connections == 1, seconds=10)  # a's link is the first websocket the relay has: strfry.say(to=0)
+        await b.go()
+        await until(lambda: strfry.connections == 2, seconds=10)
+        return a, b
+
+    async def test_each_follower_hears_its_own_streams_over_a_link_pipe_and_ids_of_its_own(self, real, strfry):
+        a, b = await self.two(real, strfry)
+        await follow_streams(a, 'a')
+        await follow_streams(b, 'b', 'c')
+        await until(lambda: a.sent.count(['EOSE', 'satori-follow']) == 1 and b.sent.count(['EOSE', 'satori-follow']) == 1, seconds=10)
+        await until(lambda: len(b.heard) == 2)
+        await asyncio.sleep(0.3)
+        assert streams_heard(a) == ['a'] and streams_heard(b) == ['b', 'c']
+        assert names(a.sent, 'satori-follow') == ['a', 'EOSE'] and names(b.sent, 'satori-follow') == ['b', 'c', 'EOSE']
+        la, lb = a.publisher._incoming[a.follower.key.pubkey], b.publisher._incoming[b.follower.key.pubkey]
+        assert la is not lb and la.pipe is not None and lb.pipe is not None and la.pipe is not lb.pipe
+        assert strfry.connections == 2  # a websocket each
+        assert sorted(q[1] for q in strfry.reqs()) == ['1', '1', '2', '2'] and la.rids == lb.rids == 2  # each link counts its own
+
+    async def test_what_is_published_while_both_are_linked_goes_to_the_follower_that_follows_it(self, real, strfry):
+        a, b = await self.two(real, strfry)
+        await follow_streams(a, 'a')
+        await follow_streams(b, 'b', 'c')
+        await until(lambda: a.sent.count(['EOSE', 'satori-follow']) == 1 and b.sent.count(['EOSE', 'satori-follow']) == 1, seconds=10)
+        await until(lambda: len(b.heard) == 2)
+        pub = a.publisher
+        pub.record(obs(pub, 'a', 11))  # the ring pushes it to the links that asked
+        pub.record(obs(pub, 'c', 12))
+        await strfry.push(obs(pub, 'b', 13))  # the relay pushes it to the websockets that asked
+        await strfry.push(obs(pub, 'a', 14))
+        await until(lambda: len(a.heard) == 3 and len(b.heard) == 4, seconds=10)
+        await asyncio.sleep(0.3)
+        assert streams_heard(a) == ['a', 'a', 'a'] and sorted(streams_heard(b)) == ['b', 'b', 'c', 'c']
+
+    async def test_both_changing_what_they_follow_while_the_relay_is_slow_each_hears_only_its_second_request(self, real, strfry):
+        """The first requests' answers, EVENT and EOSE, come after both second requests are asked: on ids that are the same count
+        on two links (`2` and `3` each), nothing the relay sent for one link's first request is told as its second's, or the other's."""
+        a, b = await self.two(real, strfry)
+        strfry.delay = 3.0  # long: the second requests are asked well before the relay is through with the first
+        await follow_streams(a, 'a')
+        await follow_streams(b, 'b')
+        await until(lambda: len(follows(strfry)) == 2, seconds=10)
+        strfry.delay = 0
+        await asyncio.gather(follow_streams(a, 'c'), follow_streams(b, 'a'))  # CLOSE then REQ, held in the relay's socket behind the first's answer
+        await until(lambda: len(follows(strfry)) == 4, seconds=15)  # the relay is through with the first requests, and sent their answers
+        await until(lambda: all(r.sent.count(['EOSE', 'satori-follow']) >= 1 for r in (a, b)), seconds=10)
+        await asyncio.sleep(0.5)
+        assert names(a.sent, 'satori-follow') == ['c', 'EOSE'] and names(b.sent, 'satori-follow') == ['a', 'EOSE']
+        assert streams_heard(a) == ['c'] and streams_heard(b) == ['a']
+
+    async def test_a_frame_the_relay_sends_under_an_id_only_the_other_link_made_is_told_to_no_one(self, real, strfry):
+        """b asks again twice (its relay ids go to `4`), a once (`2`). The relay says `4` on a's websocket and `2` on b's (a's id, b's
+        closed one), as a relay of another connection's would not: neither follower is told it; `4` on b's websocket is b's."""
+        a, b = await self.two(real, strfry)
+        await follow_streams(a, 'a')
+        for s in ('b', 'c', 'b'):
+            await follow_streams(b, s)
+        await until(lambda: len(follows(strfry)) == 4, seconds=10)
+        await until(lambda: a.sent.count(['EOSE', 'satori-follow']) == 1 and b.sent.count(['EOSE', 'satori-follow']) >= 1, seconds=10)
+        await asyncio.sleep(0.3)
+        la, lb = a.publisher._incoming[a.follower.key.pubkey], b.publisher._incoming[b.follower.key.pubkey]
+        assert la.subs['satori-follow'].rid == '2' and lb.subs['satori-follow'].rid == '4'
+        before = (list(a.sent), list(b.sent))
+        stray = obs(a.publisher, 'zz', 21)
+        await strfry.say('EVENT', '4', stray, to=0)  # a's websocket
+        await strfry.say('CLOSED', '4', 'error: not yours', to=0)
+        await strfry.say('EOSE', '4', to=0)
+        await strfry.say('EVENT', '2', stray, to=1)  # b's websocket
+        await strfry.say('CLOSED', '2', 'error: not yours', to=1)
+        await asyncio.sleep(0.4)
+        assert (a.sent, b.sent) == before
+        assert la.subs['satori-follow'].pipe is la.pipe and lb.subs['satori-follow'].pipe is lb.pipe  # no one's part of the relay ended
+        await strfry.say('EVENT', '4', stray, to=1)  # b's own id
+        await until(lambda: 'zz' in streams_heard(b), seconds=5)
+        assert 'zz' not in streams_heard(a)
+
+    async def test_one_follower_going_away_leaves_the_others_link_pipe_and_follow_as_they_were(self, real, strfry):
+        a, b = await self.two(real, strfry)
+        await follow_streams(a, 'a')
+        await follow_streams(b, 'b')
+        await until(lambda: streams_heard(a) == ['a'] and streams_heard(b) == ['b'], seconds=10)
+        await b.bridge.close()  # b's link is ended
+        await until(lambda: strfry.connections == 1 and list(a.publisher._incoming) == [a.follower.key.pubkey], seconds=10)
+        await strfry.push(obs(a.publisher, 'a', 31))
+        await until(lambda: streams_heard(a) == ['a', 'a'], seconds=10)
+        assert streams_heard(b) == ['b'] and a.publisher._incoming[a.follower.key.pubkey].state == 'open'
+
+
+# ── two dials of one follower: seam 4 ──────────────────────────────────
+
+from tests.test_direct import clock, net, own, tick  # noqa: E402,F401  (parties over fake peer connections; their rtc is the one imported above)
+
+
+class TestTwoDialsOfOneFollower:
+    """The bridge ends the dial in flight when nostr-sdk's next socket comes, and dials again: the publisher is offered a link twice
+    by one key, a moment apart, and keeps the second (its `_incoming[peer]`)."""
+
+    async def test_a_late_answer_to_a_dial_the_follower_ended_does_not_replace_the_link_of_the_dial_after_it(self, net, rtc):
+        """The publisher's ICE gathering for the first offer takes longer than for the second's (a TURN allocation that times out):
+        the first is answered last. The follower has ended that dial: it is not the link it has, and it must not close it."""
+        a, b = net.party(), net.party(gatherMs=3000)
+        rtc.gatherDelay = 400  # the publisher's gathering for the first offer
+        first = asyncio.ensure_future(a.dial(b.key.pubkey))
+        await until(lambda: len(rtc.made) == 2)  # b has made its connection for the offer
+        first.cancel()  # the bridge's new socket ends the dial
+        await asyncio.gather(first, return_exceptions=True)
+        rtc.gatherDelay = 0
+        second = await a.dial(b.key.pubkey)
+        await until(lambda: [x['state'] for x in b.incoming()] == ['open'])
+        await asyncio.sleep(0.7)  # the first offer's gathering ends now
+        assert second.readyState == 'open'
+        assert [(x['peer'], x['state']) for x in b.incoming()] == [(a.key.pubkey, 'open')]
+        assert [pc.id for pc in rtc.made if not pc.closed] == ['pc3', 'pc4']  # the second dial's two ends; the first dial's are closed
+
+    async def test_the_old_links_answer_that_is_still_coming_is_never_the_new_links_and_nothing_of_the_old_stays(self, peers, strfry):
+        """nostr-sdk's next socket while the first still stands: the bridge ends the first and dials again, the publisher replaces
+        the link. The relay is slow with the first socket's REQ (id `f`); the second asks `f` too, for another stream."""
+        from websockets.asyncio.client import connect as wsconnect
+        follower, publisher = peers.party(), peers.party(relay=lambda: strfry.url, pipeS=30)
+        bridge = await Bridge.open(publisher.key.pubkey, follower.dial)
+        one, two, tasks = [], [], []
+
+        async def listen(ws, into):
+            async for raw in ws:
+                into.append(json.loads(raw))
+        try:
+            strfry.events += [obs(publisher, 'a', 1), obs(publisher, 'b', 2)]
+            strfry.delay = 1.0
+            ws1 = await wsconnect(bridge.url)
+            tasks.append(asyncio.ensure_future(listen(ws1, one)))
+            await ws1.send(json.dumps(['REQ', 'f', {'kinds': [34601], '#d': ['a']}]))
+            await until(lambda: len(strfry.reqs()) == 1, seconds=10)  # the link is up, the relay has the REQ, its answer is 1 s away
+            old = publisher._incoming[follower.key.pubkey]
+            oldPipe = old.pipe
+            assert oldPipe is not None and strfry.connections == 1
+            ws2 = await wsconnect(bridge.url)  # the bridge ends the first socket, dials again; the publisher replaces the link
+            tasks.append(asyncio.ensure_future(listen(ws2, two)))
+            strfry.delay = 0
+            await ws2.send(json.dumps(['REQ', 'f', {'kinds': [34601], '#d': ['b']}]))
+            await until(lambda: ['EOSE', 'f'] in two, seconds=10)
+            await until(lambda: old.state == 'closed')
+            await asyncio.sleep(1.4)  # past the time the relay had for the old answer
+            assert [(m[0], m[2]['tags'][0][1] if m[0] == 'EVENT' else None) for m in two] == [('EVENT', 'b'), ('EOSE', None)]
+            assert one == []  # the first socket was told nothing: its answer was still on its way when it was ended
+            new = publisher._incoming[follower.key.pubkey]
+            assert new is not old and new.state == 'open' and [x['state'] for x in publisher.incoming()] == ['open']
+            # the old link is ended whole: its websocket to the relay, its worker, its timers
+            assert oldPipe.closed and old.pipe is None and old.runner is not None and old.runner.done()
+            assert all(s.timer is None or s.timer.cancelled() for s in old.subs.values())
+            assert strfry.connections == 1  # the new link's, not the old one's
+            await ws2.close()
+            await until(lambda: strfry.connections == 0 and publisher.incoming() == [], seconds=10)
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await bridge.close()
+
+    async def test_a_frame_read_late_from_the_old_pipe_is_told_to_no_one_whichever_link_it_is_handed_to(self, net, strfry):
+        """Both links asked the relay for `f` as `1`, each on its own websocket. What the old websocket delivered last, handed to the
+        old link (it is closed) or, by a mistake, to the new one (its `1` is another websocket's), is not told to the new link."""
+        a, b = net.party(), net.party(relay=lambda: strfry.url, pipeS=30)
+        first = await a.dial(b.key.pubkey)
+        first.on('message', lambda d: None)
+        first.send(json.dumps(['REQ', 'f', {'kinds': [34601], '#d': ['a']}]))
+        await until(lambda: len(strfry.reqs()) == 1)
+        old = b._incoming[a.key.pubkey]
+        oldPipe = old.pipe
+        second = await a.dial(b.key.pubkey)
+        got = []
+        second.on('message', lambda d: got.append(json.loads(d)))
+        await until(lambda: b._incoming[a.key.pubkey] is not old and b._incoming[a.key.pubkey].state == 'open')
+        second.send(json.dumps(['REQ', 'f', {'kinds': [34601], '#d': ['b']}]))
+        await until(lambda: ['EOSE', 'f'] in got)
+        new = b._incoming[a.key.pubkey]
+        assert new.subs['f'].rid == old.subs['f'].rid == '1' and new.subs['f'].pipe is not oldPipe
+        got.clear()
+        late = own(b, 'a', 9)
+        for link in (old, new):
+            for frame in (['EVENT', '1', late], ['EOSE', '1'], ['CLOSED', '1', 'error: late']):
+                b._fromRelay(link, oldPipe, json.dumps(frame))
+        await tick(0.2)
+        assert got == []
+        assert new.subs['f'].pipe is not None  # and its part of the relay was not ended by the CLOSED
+        await strfry.push(own(b, 'b', 10))
+        await until(lambda: [m[0] for m in got] == ['EVENT'] and got[0][2]['tags'][0][1] == 'b')

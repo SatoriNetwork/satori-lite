@@ -82,14 +82,18 @@ class FakeRelay:
         """The id the relay knows the nth REQ it was sent by."""
         return self.reqs()[n][1]
 
-    async def push(self, e):
-        for ws, subs in list(self._live.items()):
-            for id_, filters in subs.items():
+    def _to(self, to):
+        """The connections a frame goes to: all, or the nth that is up (in the order they were made)."""
+        return list(self._live) if to is None else [list(self._live)[to]]
+
+    async def push(self, e, to=None):
+        for ws in self._to(to):
+            for id_, filters in list(self._live[ws].items()):
                 if select(filters, [e]):
                     await ws.send(json.dumps(['EVENT', id_, e]))
 
-    async def say(self, *frame):
-        for ws in list(self._live):
+    async def say(self, *frame, to=None):
+        for ws in self._to(to):
             await ws.send(json.dumps(list(frame)))
 
     async def _handle(self, ws):

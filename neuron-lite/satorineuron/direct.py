@@ -316,8 +316,9 @@ class _Pipe:
 
 
 class _Link:
-    def __init__(self, peer, pc, since):
+    def __init__(self, peer, pc, since, n=0):
         self.peer, self.pc, self.since = peer, pc, since
+        self.n = n  # its offer's place among the offers taken on (Direct._offered): of two links of one key, the later offer's is the link
         self.channel = None
         self.subs = {}  # subscription id -> _Sub
         self.state = 'connecting'
@@ -343,6 +344,7 @@ class Direct:
         self._seen = SeenSet(1000)
         self._pending = {}  # sid -> (peer, the future an answer resolves)
         self._offers = {}  # sender -> [when each offer arrived]
+        self._offered = 0  # the offers taken on so far (a link's `n`)
         self._incoming = {}  # sender -> _Link
         self._kept = {}  # event id -> event: what we published of our own streams, oldest first
 
@@ -512,11 +514,13 @@ class Direct:
             del self._offers[next(iter(self._offers))]
         if len([k for k in self._incoming if k != peer]) >= self.maxIn:
             return
+        self._offered += 1
+        n = self._offered
         servers = await self.iceServers()
         if not servers:
             return
         pc = self.RTCPeerConnection({'iceServers': servers})
-        link = _Link(peer, pc, self._t())
+        link = _Link(peer, pc, self._t(), n)
         try:
             adopted = asyncio.get_running_loop().create_future()
             adopted.add_done_callback(lambda f: f.cancelled() or f.exception())
@@ -539,6 +543,8 @@ class Direct:
             await pc.setLocalDescription(await pc.createAnswer())
             await self._gathered(pc)
             earlier = self._incoming.get(peer)
+            if earlier and earlier.n > n:  # gathering took longer for this offer than for the one after it: the dialer has ended this dial
+                raise RuntimeError('A later offer from this peer is its link.')
             if earlier:
                 earlier.pc.close()  # its earlier link: it dialled again
             self._incoming[peer] = link
