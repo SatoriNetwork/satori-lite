@@ -622,14 +622,37 @@ def test_the_page_shows_a_predicted_stream_with_no_prediction_yet():
     assert 'Too few predictions are scored yet' in shown and '2 of 5 scored so far' in shown
 
 
+def column_of(shown, label):
+    """The HTML of one column of a stream's row: from its label to the next column's (or the row's end)."""
+    labels = ['Latest', 'Next prediction', 'Past accuracy']
+    after = shown.split(f'>{label}</div>', 1)[1]
+    ends = [after.index(f'>{other}</div>') for other in labels if other != label and f'>{other}</div>' in after]
+    return after[:min(ends)] if ends else after
+
+
 @needs_node
-def test_the_page_shows_what_made_the_next_prediction_under_past_accuracy():
+@pytest.mark.parametrize('over, words', [({}, 'Made T101'), ({'next': None}, 'No prediction yet')])
+def test_the_page_shows_what_made_the_next_prediction_under_next_prediction(over, words):
+    """The words are of the next prediction ('Next prediction is repeating the last value: ...', 'Made with ...'), so they
+    stand under it, after its own words, whether it has been made or not, and not under Past accuracy."""
     page = (TEMPLATES / 'my_life.html').read_text()
-    shown = render(page, an_answer(made_with={'adapter': 'ETSAdapter', 'text': ETS}))
-    under = shown.split('Past accuracy', 1)[1]                  # the third column: its label, the words, the line under them
-    assert '2 of 5 scored so far' in under and ETS in under
-    assert under.index('2 of 5 scored so far') < under.index(ETS)
+    shown = render(page, an_answer(made_with={'adapter': 'ETSAdapter', 'text': ETS}, **over))
+    under = column_of(shown, 'Next prediction')
+    assert words in under and ETS in under
+    assert under.index(words) < under.index(ETS)
+    accuracy = column_of(shown, 'Past accuracy')
+    assert '2 of 5 scored so far' in accuracy and ETS not in accuracy
     assert shown.count(ETS) == 1
+
+
+@needs_node
+def test_the_page_says_nothing_of_what_made_it_under_a_stream_that_is_not_predicted():
+    page = (TEMPLATES / 'my_life.html').read_text()
+    shown = render(page, an_answer(predicted=False, latest=None, next=None, made_with=None, accuracy={
+        'state': 'not_predicted', 'headline': 'Not scored', 'detail': 'The neuron does not predict this stream.',
+        'track_record': None}))
+    assert 'Not predicted' in column_of(shown, 'Next prediction') and 'Made with' not in shown
+    assert 'ml-note' not in shown
 
 
 @needs_node

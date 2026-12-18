@@ -155,15 +155,17 @@ function renderStream(s) {
   const latest = s.latest
     ? column('Latest', s.latest.text, timeText(s.latest.at))
     : column('Latest', 'No value yet', '', true);
+  // What made the next prediction (the neuron's words for it) stands under it, made or not yet.
+  const madeWith = s.made_with && s.made_with.text;
   const next = !s.predicted
     ? column('Next prediction', 'Not predicted', '', true)
     : s.next
-      ? column('Next prediction', s.next.text, 'Made ' + timeText(s.next.made_at))
-      : column('Next prediction', 'No prediction yet', '', true);
+      ? column('Next prediction', s.next.text, 'Made ' + timeText(s.next.made_at), false, '', madeWith)
+      : column('Next prediction', 'No prediction yet', '', true, '', madeWith);
   const a = s.accuracy;
   const scored = ['closer', 'as_close', 'further', 'unchanging'].includes(a.state);
   const tone = a.state === 'closer' ? 'ml-closer' : a.state === 'further' ? 'ml-further' : '';
-  const accuracy = column('Past accuracy', a.headline, a.detail, !scored, tone, s.made_with && s.made_with.text);
+  const accuracy = column('Past accuracy', a.headline, a.detail, !scored, tone);
   return `<div class="card mb-3">
     <div class="card-header"><span class="ml-name">${esc(s.stream)}</span></div>
     <div class="card-body"><div class="row g-3">${latest}${next}${accuracy}</div></div>
