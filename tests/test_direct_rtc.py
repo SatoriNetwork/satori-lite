@@ -157,9 +157,10 @@ class Peers:
     async def ice(self):
         return {'ice_servers': [{'urls': [f'stun:127.0.0.1:{self.port}']}], 'ttl': 3600}
 
-    def party(self, **limits):
+    def party(self, key=None, **limits):
+        """A party with a key of its own, or `key` (a Key: a neuron that restarted keeps its key; the one it was is `stop()`ped)."""
         from nostr_sdk import Keys
-        k = Keys.generate()
+        k = Keys.generate() if key is None else Keys.parse(key.secret)
 
         async def send(ev):
             self.sent.append(ev)

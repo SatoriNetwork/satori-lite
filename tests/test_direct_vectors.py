@@ -86,6 +86,24 @@ def obs(party, stream, seq, to=None, at=None):
         {'stream_name': stream, 'timestamp': at, 'value': f'{stream}-{seq}', 'seq_num': seq})}, party.key.secret)
 
 
+def tapped(publisher, sentBy=None, fromRelayBy=None):
+    """The Direct, with what it sends down each link (`sentBy`: follower -> frames) and what the relay sends it for each
+    (`fromRelayBy`) kept as it goes."""
+    publisher.sentBy, publisher.fromRelayBy = ({} if sentBy is None else sentBy), ({} if fromRelayBy is None else fromRelayBy)
+    original, take = publisher._reply, publisher._fromRelay
+
+    def tap(link, msg):
+        publisher.sentBy.setdefault(link.peer, []).append(msg)
+        original(link, msg)
+    publisher._reply = tap
+
+    def tapRelay(link, pipe, raw):
+        publisher.fromRelayBy.setdefault(link.peer, []).append(json.loads(raw))
+        take(link, pipe, raw)
+    publisher._fromRelay = tapRelay
+    return publisher
+
+
 @pytest.fixture
 async def real(peers, strfry):
     """`make(**limits)`: a follower as the neuron makes one for a link (`_networkLinkOpen`: a SatoriNostr of follow_public off on a
@@ -101,19 +119,8 @@ async def real(peers, strfry):
         if publisher is None:
             limits.setdefault('pipeS', 30)
             limits.setdefault('relay', lambda: strfry.url)
-            publisher = peers.party(**limits)
-            publisher.sentBy, publisher.fromRelayBy = {}, {}
-            original, take = publisher._reply, publisher._fromRelay
-
-            def tap(link, msg):
-                publisher.sentBy.setdefault(link.peer, []).append(msg)
-                original(link, msg)
-            publisher._reply = tap
-
-            def tapRelay(link, pipe, raw):
-                publisher.fromRelayBy.setdefault(link.peer, []).append(json.loads(raw))
-                take(link, pipe, raw)
-            publisher._fromRelay = tapRelay
+            publisher = tapped(peers.party(**limits))
+            publisher.limits = limits
         sent = publisher.sentBy.setdefault(follower.key.pubkey, [])
         fromRelay = publisher.fromRelayBy.setdefault(follower.key.pubkey, [])
         bridge = await Bridge.open(publisher.key.pubkey, follower.dial)
@@ -459,3 +466,44 @@ class TestTwoDialsOfOneFollower:
         assert new.subs['f'].pipe is not None  # and its part of the relay was not ended by the CLOSED
         await strfry.push(own(b, 'b', 10))
         await until(lambda: [m[0] for m in got] == ['EVENT'] and got[0][2]['tags'][0][1] == 'b')
+
+
+# ── a neuron restart with links up: seam 5 ──────────────────────────────
+
+async def stop_publisher(peers, r):
+    """The publisher's neuron stops: its Direct ends every link (`stop`, as the loop's finally does), and a setup message sent to it
+    meanwhile reaches no one (the relays have no subscriber of its)."""
+    r.publisher.stop()
+    peers.parties.pop(r.publisher.key.pubkey)
+
+
+def start_publisher(peers, r):
+    """...and starts again: a new Direct of the same key and limits (a ring that is empty: it was in memory), its taps and r.sent as
+    they were, r.publisher the new one."""
+    old = r.publisher
+    r.publisher = tapped(peers.party(key=old.key, **old.limits), old.sentBy, old.fromRelayBy)
+    r.publisher.limits = old.limits
+    return r.publisher
+
+
+class TestThePublisherRestarts:
+    """Its Direct stops (each link closed: channel, pipe), the follower's Bridge ends the socket, and nostr-sdk dials again about 13 s
+    after. The new Direct has the relay, an empty ring and a link to make."""
+
+    async def test_the_follower_hears_what_the_relay_holds_and_what_comes_live_once_the_link_is_back(self, real, strfry, peers):
+        r = await real()
+        strfry.events += [obs(r.publisher, 'a', 1), obs(r.publisher, 'b', 2)]
+        await r.go()
+        await follow_streams(r, 'a', 'b')
+        await until(lambda: sorted(streams_heard(r)) == ['a', 'b'], seconds=10)
+        first = r.publisher._incoming[r.follower.key.pubkey]
+        await stop_publisher(peers, r)
+        await until(lambda: first.state == 'closed' and strfry.connections == 0, seconds=10)
+        strfry.events.append(obs(r.publisher, 'a', 3))  # published meanwhile: the relay holds it
+        start_publisher(peers, r)
+        await until(lambda: strfry.connections == 1 and len(r.heard) == 3, seconds=40)  # the redial is nostr-sdk's, about 13 s
+        await strfry.push(obs(r.publisher, 'b', 4))
+        await until(lambda: len(r.heard) == 4, seconds=10)
+        await asyncio.sleep(0.5)
+        assert sorted((o.stream_name, o.observation.seq_num) for o in r.heard) == [('a', 1), ('a', 3), ('b', 2), ('b', 4)]
+
