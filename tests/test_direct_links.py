@@ -106,7 +106,7 @@ async def cleanup(neuron):
 def ours(neuron, rtc, **kw):
     """The neuron's Direct, as _networkDirectInit makes it, over fake peer connections (and the real crypto)."""
     return Direct(key=Key(neuron._networkSecretHex, neuron.nostrPubkey), central=lambda: SimpleNamespace(ice=_ice),
-                  RTCPeerConnection=rtc.RTCPeerConnection, publish=neuron._networkSignal, gatherMs=50, **kw)
+                  RTCPeerConnection=rtc.RTCPeerConnection, **{'publish': neuron._networkSignal, 'gatherMs': 50, **kw})
 
 
 async def _ice():
@@ -452,14 +452,13 @@ class TestOneAnswer:
     async def test_the_same_offer_dispatched_by_two_real_clients_directly(self, neuron, rtc):
         """The same, with no relay: satorilib's own _dispatch_signal on two clients handed the SAME nostr-sdk event."""
         from nostr_sdk import Event
-        d = ours(neuron, rtc, openMs=300)  # nobody opens the channel: the setup gives up on it after this
-        neuron._direct = d
         sent = []
 
         async def publish(ev):
             sent.append(ev)
             return 1
-        d.use(publish=publish)
+        d = ours(neuron, rtc, openMs=300, publish=publish)  # nobody opens the channel: the setup gives up on it after this
+        neuron._direct = d
         peerKey = Keys.generate()
         peer = Key(peerKey.secret_key().to_hex(), peerKey.public_key().to_hex())
         pc = rtc.RTCPeerConnection({})

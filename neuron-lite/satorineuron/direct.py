@@ -12,7 +12,6 @@ are handed in (the peer connection, the four crypto functions) and the defaults 
     await d.onSignal(event)         a setup message from a relay: a verified offer is answered, an answer joins its dial
     d.record(event)                 an event of ours published: kept (bounded) and pushed live to the links that asked for it
     d.incoming() / d.kept()         the links others made to us; what we keep to serve
-    d.use(publish=...)              where the setup messages go out (an async function: the relays we write to -> how many)
     d.stop()                        every link closed
 
 Setup: kind 25050 (ephemeral), content NIP-04 encrypted to the other side's pubkey: {v: 1, type: 'offer' | 'answer', sid, sdp},
@@ -373,11 +372,6 @@ class Direct:
     @property
     def supported(self):
         return bool(self.RTCPeerConnection)
-
-    def use(self, publish=None):
-        """Where the setup messages go out (the relays we write to; an async function giving how many took it)."""
-        if publish:
-            self._send = publish
 
     def filters(self):
         return [{'kinds': [KIND_SIGNAL], '#p': [self.key.pubkey], 'since': self._started}]

@@ -837,19 +837,6 @@ class TestSetup:
         with pytest.raises(RuntimeError, match='(?i)relay'):
             await a.dial(b.key.pubkey)
         assert rtc.made[0].closed
-        sent = []
-
-        async def nobody(ev):
-            sent.append(ev)
-            return 0
-        a.use(publish=nobody)
-        with pytest.raises(RuntimeError, match='(?i)relay'):
-            await a.dial(b.key.pubkey)
-        assert len(sent) == 1
-        a.use(publish=None)  # use(publish=None) leaves it as it was
-        with pytest.raises(RuntimeError, match='(?i)relay'):
-            await a.dial(b.key.pubkey)
-        assert len(sent) == 2
 
     async def test_a_system_without_webrtc_takes_no_links(self, realnet, clock):
         net = realnet
