@@ -34,7 +34,7 @@ What is handed in (the shape of aiortc's, which direct_rtc.py gives; the tests' 
     RTCPeerConnection(config)   config {'iceServers': [...]}; createDataChannel(label), async createOffer / createAnswer /
                                 setLocalDescription(d) / setRemoteDescription(d) with d.type and d.sdp, iceGatheringState,
                                 connectionState, localDescription, events through .on(name, fn) ('icegatheringstatechange',
-                                'connectionstatechange', 'datachannel'), and a synchronous close()
+                                'connectionstatechange', 'datachannel') and .remove_listener(name, fn), and a synchronous close()
     a data channel              label, readyState, bufferedAmount, send(str), close(), events 'open', 'message', 'close' through .on(name, fn)
     central()                   an object with an async ice() -> {'ice_servers': [...], 'ttl': seconds}
     signEvent(template, secret) -> a signed event dict; verifyEvent(event) -> bool;
@@ -415,8 +415,7 @@ class Direct:
         except asyncio.TimeoutError:  # not the builtin TimeoutError: that is the same only from Python 3.11
             pass
         finally:
-            if hasattr(pc, 'remove_listener'):
-                pc.remove_listener('icegatheringstatechange', check)
+            pc.remove_listener('icegatheringstatechange', check)
 
     @staticmethod
     async def _within(awaitable, ms, what):
