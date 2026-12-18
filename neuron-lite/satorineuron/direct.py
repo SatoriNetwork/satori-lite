@@ -556,9 +556,9 @@ class Direct:
             adopted.add_done_callback(lambda f: f.cancelled() or f.exception())
 
             def onChannel(channel):
-                if channel.label != CHANNEL:
+                if channel.label != CHANNEL or adopted.done():  # one channel is the link: another, of any label, is closed
                     channel.close()
-                elif not adopted.done():
+                else:
                     # Served here, in the event: aiortc emits 'datachannel' and then the next message of the same packet with no turn
                     # of the loop between, and a dialer with its REQ ready (the bridge's) sends it in that packet. A listener put
                     # on after an `await` would miss it, and the link would stay open with nothing read over it.
