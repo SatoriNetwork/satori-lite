@@ -20,7 +20,8 @@ import pytest
 
 from satorineuron import direct
 from satorineuron.direct import (
-    CHANNEL, KIND_DATASTREAM_ANNOUNCE, KIND_DATASTREAM_DATA, KIND_SIGNAL, Direct, Key, SeenSet, matches, select)
+    CHANNEL, KIND_DATASTREAM_ANNOUNCE, KIND_DATASTREAM_DATA, KIND_SIGNAL, Direct, Key, SeenSet)
+from satorineuron.nostr_filter import matches, select
 from tests.fake_direct import FAKE_CRYPTO, fakePubkey, fakeRTC, until
 
 ICE = {'ice_servers': [{'urls': ['stun:stun.test']}], 'ttl': 3600}

@@ -23,7 +23,8 @@ import pytest
 from websockets.asyncio.server import serve
 
 from satorineuron import direct
-from satorineuron.direct import KIND_DATASTREAM_ANNOUNCE, KIND_DATASTREAM_DATA, select
+from satorineuron.direct import KIND_DATASTREAM_ANNOUNCE, KIND_DATASTREAM_DATA
+from satorineuron.nostr_filter import select
 from tests.fake_direct import FAKE_CRYPTO, until
 from tests.test_direct_links import keys, neuron  # noqa: F401  (the fixtures: the harness as a neuron with keys)
 from tests.test_network_pipeline import harness  # noqa: F401

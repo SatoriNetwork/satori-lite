@@ -12,7 +12,8 @@ from pathlib import Path
 import pytest
 
 from satorineuron import direct
-from satorineuron.direct import KIND_DATASTREAM_DATA, matches, select
+from satorineuron.direct import KIND_DATASTREAM_DATA
+from satorineuron.nostr_filter import matches, select
 from tests.fake_direct import Emitter, until
 from tests.test_direct import Ice, net, own, refuse, rtc, clock, tick, up  # noqa: F401  (the fixtures)
 
