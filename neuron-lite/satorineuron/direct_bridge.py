@@ -25,6 +25,18 @@ from satorineuron.direct import NeverReached, link_label
 
 log = logging.getLogger(__name__)
 
+
+class _NoInfo(logging.Filter):
+    def filter(self, record):
+        return record.levelno != logging.INFO
+
+
+# The logger of the links' sockets, given to `serve`: without it the library uses 'websockets.server', every websocket server's of the process,
+# and its INFO lines ('server listening on ...', 'connection open', 'connection closed', 'server closing', 'server closed') name no peer,
+# which the link's own lines do. Only INFO goes: WARNING and up show, and DEBUG for whoever asks for it.
+wsLog = logging.getLogger(__name__ + '.websockets')
+wsLog.addFilter(_NoInfo())
+
 PREFIX = '/webrtc/'
 
 
@@ -45,7 +57,7 @@ class Bridge:
     async def open(cls, peer, dial, onDrop=None, onOpen=None, maxFails=3):
         bridge = cls(peer, dial, onDrop, onOpen, maxFails)
         # Loopback needs no keepalive (a loop busy for 20 s must not read as a dead link) and no compression.
-        bridge._server = await serve(bridge._handle, '127.0.0.1', 0, ping_interval=None, compression=None)
+        bridge._server = await serve(bridge._handle, '127.0.0.1', 0, ping_interval=None, compression=None, logger=wsLog)
         bridge.url = f'ws://127.0.0.1:{bridge._server.sockets[0].getsockname()[1]}{PREFIX}{peer}'
         return bridge
 

@@ -6,6 +6,7 @@ reaches it makes ONE dial of the peer, and its text frames and the channel's go 
 client against it and a fake channel (tests/fake_direct.py's Emitter, which has the `.on`, `.send` and `.close` of aiortc's).
 """
 import asyncio
+import logging
 
 import pytest
 from websockets.asyncio.client import connect
@@ -231,6 +232,74 @@ async def test_its_log_names_the_peer_as_the_log_and_the_settings_page_do(made, 
             await asyncio.wait_for(ws.recv(), 5)
     [line] = [r.getMessage() for r in caplog.records if r.name == 'satorineuron.direct_bridge']
     assert link_label(PEER) in line and PEER[:8] not in line
+
+
+# --- the log of its socket: the link's own lines say what happened, the websockets library's INFO lines (it names no peer) are noise ---
+
+def infoOf(caplog):
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+
+
+async def test_the_websockets_library_writes_no_info_line_for_a_links_socket(dial, caplog):
+    """Its four lines, 'server listening on ...', 'connection open', 'server closing', 'server closed' (and 'connection closed'
+    for each socket that ends), across a link's whole life; the link's own line ('direct link ...: no link') stays."""
+    with caplog.at_level(logging.INFO):
+        bridge = await Bridge.open(PEER, dial)
+        ws = await link(bridge, dial)
+        await ws.close()
+        await tick()
+        dial.fail = RuntimeError('No answer came through the relays.')
+        ws = await connect(bridge.url)
+        with pytest.raises(ConnectionClosed):
+            await asyncio.wait_for(ws.recv(), 5)
+        await bridge.close()
+    lines = infoOf(caplog)
+    assert any('no link' in line for line in lines)  # the test reads the log it means to
+    assert not [r.name for r in caplog.records if r.levelno == logging.INFO and r.name.startswith('websockets')], lines
+    for noise in ('server listening', 'connection open', 'connection closed', 'server closing', 'server closed'):
+        assert not [line for line in lines if noise in line], lines
+
+
+async def test_a_failure_of_its_socket_handler_is_still_logged_at_error(caplog):
+    """WARNING and up stay: a channel that cannot take its listeners raises out of the handler, which websockets logs."""
+    async def broken(peer):
+        return object()  # no .on
+    bridge = await Bridge.open(PEER, broken)
+    try:
+        with caplog.at_level(logging.INFO):
+            ws = await connect(bridge.url)
+            with pytest.raises(ConnectionClosed):
+                await asyncio.wait_for(ws.recv(), 5)
+            await until(lambda: [r for r in caplog.records if r.levelno >= logging.ERROR])
+    finally:
+        await bridge.close()
+    [record] = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert record.getMessage() == 'connection handler failed' and record.exc_info is not None
+
+
+async def test_only_the_links_servers_are_quiet_another_websockets_server_keeps_its_info_lines(caplog):
+    from websockets.asyncio.server import serve
+
+    async def handler(ws):
+        pass
+    with caplog.at_level(logging.INFO):
+        server = await serve(handler, '127.0.0.1', 0)
+        server.close()
+        await server.wait_closed()
+    assert [line for line in infoOf(caplog) if line.startswith('server listening on 127.0.0.1:')], infoOf(caplog)
+    assert 'server closed' in infoOf(caplog)
+
+
+async def test_at_debug_a_links_socket_still_logs_what_websockets_says_at_debug(dial, caplog):
+    """Only INFO goes: an operator who asks for debug gets the library's frames and handshake, as before."""
+    with caplog.at_level(logging.DEBUG):
+        bridge = await Bridge.open(PEER, dial)
+        ws = await link(bridge, dial)
+        await ws.send('hello')
+        # the bridge's records (the test's own client logs the same frame under 'websockets.client')
+        await until(lambda: any(r.levelno == logging.DEBUG and r.name.startswith('satorineuron.direct_bridge') and 'hello' in r.getMessage()
+                                for r in caplog.records))
+        await bridge.close()
 
 
 async def fails(bridge, dial, n):
