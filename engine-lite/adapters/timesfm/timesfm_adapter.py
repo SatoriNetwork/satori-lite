@@ -180,13 +180,19 @@ class TimesFmAdapter(ModelAdapter):
         # pools are the engine's (start.py sets OPENBLAS_NUM_THREADS), and a
         # limit over every pool made them 4 threads again and, in the image's
         # scipy, the next fit of ETS ended the process (a segmentation fault).
+        # A pool is lowered here, never raised: a raise from 1 (what
+        # OPENBLAS_NUM_THREADS=1 leaves) is what crashed scipy's, and whether
+        # torch's own OpenBLAS survives one is not known (not run on ARM).
+        # Cost: on ARM torch's OpenBLAS stays at one thread when the variable
+        # is 1; torch's own pool (set_num_threads) and oneDNN/ACL still run on
+        # `threads`.
         threads = max(1, min(4, usableCores() // 2))
         torch.set_num_threads(threads)
         try:
             from threadpoolctl import ThreadpoolController
             torchDir = os.path.dirname(os.path.realpath(torch.__file__)) + os.sep
             for lib in ThreadpoolController().lib_controllers:
-                if os.path.realpath(lib.filepath).startswith(torchDir):
+                if os.path.realpath(lib.filepath).startswith(torchDir) and lib.num_threads > threads:
                     lib.set_num_threads(threads)
         except ImportError:
             pass
