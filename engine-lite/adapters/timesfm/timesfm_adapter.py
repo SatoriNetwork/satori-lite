@@ -89,7 +89,8 @@ class TimesFmAdapter(ModelAdapter):
 
     # The one loaded model, shared by every stream: compiled for one forecast
     # at a time, and (the same weights) for the forecasts of a check at once,
-    # which takes an eighth of the time of one by one.
+    # which is 2.0 to 2.4 times as fast as one by one (40 forecasts, measured
+    # in the satori-lite image with random weights).
     _shared_model = None
     _shared_batch = None
     # Loading: the thread, whether this machine proved too slow (until the
@@ -284,8 +285,8 @@ class TimesFmAdapter(ModelAdapter):
 
     def predictMany(self, frames: list, horizonSeconds: Union[int, None] = None) -> list:
         """The forecast from each of the frames, in one call of the model:
-        the forty of a check take an eighth of the time of one by one, and
-        give the same numbers."""
+        the forty of a check are 2.0 to 2.4 times as fast as one by one
+        (measured in the satori-lite image), and give the same numbers."""
         asked = [self._asked(data, horizonSeconds) for data in frames]
         forecasts = [last for last, _, _, _ in asked]   # the last value where the model is not asked
         todo = [i for i, (_, _, _, given) in enumerate(asked) if given is not None]
