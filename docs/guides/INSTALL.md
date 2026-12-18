@@ -8,7 +8,7 @@
 ## Quick Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/SatoriNetwork/neuron/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/SatoriNetwork/satori-lite/main/install.sh | bash
 ```
 
 This will:
@@ -35,7 +35,7 @@ docker run -d --name satori \
 ### 3. Install the CLI command
 
 ```bash
-sudo curl -fsSL https://raw.githubusercontent.com/SatoriNetwork/neuron/main/satori -o /usr/local/bin/satori
+sudo curl -fsSL https://raw.githubusercontent.com/SatoriNetwork/satori-lite/main/satori -o /usr/local/bin/satori
 sudo chmod +x /usr/local/bin/satori
 ```
 
