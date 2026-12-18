@@ -261,13 +261,15 @@ LAST_VALUE = 'last value'         # what _forecasts_with says of a stream whose 
 def _forecasts_with(startup, stream, provider):
     """The adapter whose model forecasts this stream, LAST_VALUE when its model did not beat the last value (the
     forecast is the last value), None when that is not known: no engine yet, or none of this stream. A stream the neuron
-    predicts whose newest value is no number is LAST_VALUE whatever the engine holds: no model takes words, so the
-    neuron echoes the last one (start.py _networkRunEngine). The route, the MCP server and My life all read this."""
+    predicts whose newest value the engine refuses is LAST_VALUE whatever the engine holds: no model takes words, so the
+    neuron echoes the last one (start.py _networkRunEngine). What the engine refuses is its own rule, the neuron's
+    _numericObservationValue (a number's string form and a Base bridge's object it takes), asked here, not copied. The
+    route, the MCP server and My life all read this."""
     db = startup.networkDB
     if db.is_predicting(stream, provider):
         newest = db.observed_page(stream, provider, None, 1)
         value = stored_value(newest[0][3]) if newest else None
-        if value is not None and not is_number(value):
+        if value is not None and startup._numericObservationValue(value) is None:
             return LAST_VALUE
     models = getattr(getattr(startup, 'aiengine', None), 'streamModels', None) or {}
     return forecasts_with(models.get(relay_ids.relay_uuid(stream, provider)))

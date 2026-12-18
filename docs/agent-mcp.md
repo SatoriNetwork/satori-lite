@@ -137,8 +137,9 @@ the open one. `error` is `value - actual` when both are numbers, else `null` (a 
   stream, whatever `limit` is**: `limit` governs only the list, so "how sure" does not change with how many rows the
   agent asked to see. (It reads every prediction row and the observations from the oldest: its cost grows with the stream.)
 - `forecasts_with`: the engine's adapter for this stream (`XgbAdapter`, ...); `'last value'` when its model did not beat
-  the last value (the forecast is the last value), and for a stream the neuron predicts whose newest value is words, which
-  no model takes (the neuron repeats its last value); `null` when that is not known (no engine yet, no model of this
+  the last value (the forecast is the last value), and for a stream the neuron predicts whose newest value the engine
+  refuses (words, a Base bridge tick with no converted value), which no model takes (the neuron repeats its last value);
+  a number's string form (`"42"`) and a bridge object with a `raw` are taken. `null` when that is not known (no engine yet, no model of this
   stream, or a stream the neuron does not predict). My life says the same, from the same function (`own._forecasts_with`).
 
 ## `POST /api/own/log`

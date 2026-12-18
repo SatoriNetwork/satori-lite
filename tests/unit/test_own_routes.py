@@ -25,6 +25,7 @@ import pytest
 from satorineuron import ingest
 from satorineuron.network_db import NetworkDB
 from satorineuron.relay_ids import relay_uuid
+from tests.neuron_start import start
 from tests.test_network_pipeline import harness  # noqa: F401  (a fixture: StartupDag's real methods, no wallet)
 from tests.unit.test_derived_page import function_source
 
@@ -42,7 +43,8 @@ _seq = itertools.count(1)
 @pytest.fixture
 def neuron(tmp_path):
     return SimpleNamespace(networkDB=NetworkDB(str(tmp_path / 'data' / 'network.db')),
-                           nostrPubkey=ME, aiengine=None, _networkPlan={'publisher': CENTRAL})
+                           nostrPubkey=ME, aiengine=None, _networkPlan={'publisher': CENTRAL},
+                           _numericObservationValue=start.StartupDag._numericObservationValue)    # the engine's own rule
 
 
 @pytest.fixture
@@ -669,6 +671,38 @@ def test_the_newest_value_says_whether_it_is_a_stream_of_words(neuron, agent, to
 def test_a_stream_of_numbers_the_engine_knows_nothing_of_is_still_unknown(neuron, agent, token):
     _predicted(neuron.networkDB, 'steps', 4200, 4300)
     assert _predictions(agent, token, stream='steps')[1]['forecasts_with'] is None
+
+
+# What is a number is the engine's rule (start.py _numericObservationValue), not a second copy of it: the engine models a
+# number's string form and a Base bridge stream's object, and echoes only the value it refuses.
+
+BRIDGE = {'chainId': 8453, 'streamId': 1, 'block': 45772737, 'round': 41373, 'raw': '1'}
+
+
+@pytest.mark.parametrize('value', ['42', '4.5', BRIDGE, dict(BRIDGE, raw='-7', value='540.44', unit='price'), True])
+def test_a_value_the_engine_takes_is_not_the_last_value_its_model_is_the_engines_to_say(neuron, agent, token, value):
+    _predicted(neuron.networkDB, 'level', 1, value)
+    assert _predictions(agent, token, stream='level')[1]['forecasts_with'] is None
+    neuron.aiengine = SimpleNamespace(streamModels={relay_uuid('level', ME): SimpleNamespace(
+        forecastsWith=lambda: 'XgbAdapter')})
+    assert _predictions(agent, token, stream='level')[1]['forecasts_with'] == 'XgbAdapter'
+
+
+@pytest.mark.parametrize('value', ['a burrito', 'nan', 'inf', '', dict(BRIDGE, raw='1', unit='tick', value=None),
+                                   {'raw': '213397', 'unit': 'tick'}, {'lat': 1.0, 'lon': 2.0}, [1, 2]])
+def test_a_value_the_engine_refuses_is_the_last_value_and_so_is_a_tick_with_no_value(neuron, agent, token, value):
+    neuron.aiengine = SimpleNamespace(streamModels={relay_uuid('level', ME): SimpleNamespace(
+        forecastsWith=lambda: 'XgbAdapter')})
+    _predicted(neuron.networkDB, 'level', 1, value)
+    assert _predictions(agent, token, stream='level')[1]['forecasts_with'] == 'last value'
+
+
+def test_it_asks_the_neurons_own_function_and_has_no_rule_of_its_own(neuron, agent, token):
+    _predicted(neuron.networkDB, 'level', 1, 2)
+    asked = []
+    neuron._numericObservationValue = lambda value: asked.append(value)           # refuses everything it is given
+    assert _predictions(agent, token, stream='level')[1]['forecasts_with'] == 'last value'
+    assert asked == [2]
 
 
 def test_a_stream_the_neuron_does_not_predict_is_forecast_with_nothing_even_when_it_holds_words(neuron, agent, token):
