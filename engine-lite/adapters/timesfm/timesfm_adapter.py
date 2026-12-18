@@ -169,27 +169,10 @@ class TimesFmAdapter(ModelAdapter):
         os.makedirs(hfhome, exist_ok=True)
         # Half the cores, at most 4: a check takes 5.4 s on one core, 1.5 s on
         # four and 1.2 s on twelve, and more threads than cores make it slower.
-        # torch's threads, and the libraries it brings (its OpenBLAS on ARM,
-        # found by where they live), not the process's: numpy's and scipy's
-        # pools are the engine's (start.py sets OPENBLAS_NUM_THREADS), and a
-        # limit over every pool made them 4 threads again and, in the image's
-        # scipy, the next fit of ETS ended the process (a segmentation fault).
-        # A pool is lowered here, never raised: a raise from 1 (what
-        # OPENBLAS_NUM_THREADS=1 leaves) is what crashed scipy's, and whether
-        # torch's own OpenBLAS survives one is not known (not run on ARM).
-        # Cost: on ARM torch's OpenBLAS stays at one thread when the variable
-        # is 1; torch's own pool (set_num_threads) and oneDNN/ACL still run on
-        # `threads`.
+        # torch's own pool only: numpy's and scipy's are the engine's (start.py
+        # sets OPENBLAS_NUM_THREADS, and no pool may be raised after that).
         threads = max(1, min(4, usableCores() // 2))
         torch.set_num_threads(threads)
-        try:
-            from threadpoolctl import ThreadpoolController
-            torchDir = os.path.dirname(os.path.realpath(torch.__file__)) + os.sep
-            for lib in ThreadpoolController().lib_controllers:
-                if os.path.realpath(lib.filepath).startswith(torchDir) and lib.num_threads > threads:
-                    lib.set_num_threads(threads)
-        except ImportError:
-            pass
         torch.set_float32_matmul_precision('high')
         one = timesfm.TimesFM_2p5_200M_torch.from_pretrained(TIMESFM_REPO, revision=TIMESFM_REVISION)
         batch = copy.copy(one)      # its own compile, the same weights
