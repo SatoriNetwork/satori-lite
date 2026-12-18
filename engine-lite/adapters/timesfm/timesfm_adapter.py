@@ -173,13 +173,19 @@ class TimesFmAdapter(ModelAdapter):
         os.makedirs(hfhome, exist_ok=True)
         # Half the cores, at most 4: a check takes 5.4 s on one core, 1.5 s on
         # four and 1.2 s on twelve, and more threads than cores make it slower.
-        # For every numeric library of the process, and it stays: torch's
-        # matrix library has its own threads, one for each core of the machine.
+        # torch's threads, and the libraries it brings (its OpenBLAS on ARM,
+        # found by where they live), not the process's: numpy's and scipy's
+        # pools are the engine's (start.py sets OPENBLAS_NUM_THREADS), and a
+        # limit over every pool made them 4 threads again and, in the image's
+        # scipy, the next fit of ETS ended the process (a segmentation fault).
         threads = max(1, min(4, usableCores() // 2))
         torch.set_num_threads(threads)
         try:
-            from threadpoolctl import threadpool_limits
-            threadpool_limits(limits=threads)
+            from threadpoolctl import ThreadpoolController
+            torchDir = os.path.dirname(os.path.realpath(torch.__file__)) + os.sep
+            for lib in ThreadpoolController().lib_controllers:
+                if os.path.realpath(lib.filepath).startswith(torchDir):
+                    lib.set_num_threads(threads)
         except ImportError:
             pass
         torch.set_float32_matmul_precision('high')
