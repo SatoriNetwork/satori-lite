@@ -858,7 +858,8 @@ def register_routes(app):
         from satorineuron import VERSION
         from satoriengine.veda.adapters import interface        # the engine's counts, read when the page is asked for
         return render_template('local_predictions.html', version=VERSION,
-                               shortMinValues=interface.SHORT_MIN_VALUES, timesfmMinValues=interface.TIMESFM_MIN_POINTS)
+                               shortMinValues=interface.SHORT_MIN_VALUES, timesfmMinValues=interface.TIMESFM_MIN_POINTS,
+                               checkMinValues=interface.CHECK_MIN_ROWS)
 
     @app.route('/remote-access')
     def remote_access():

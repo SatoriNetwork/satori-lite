@@ -803,7 +803,7 @@
                                 <li>Light on CPU and memory. TimesFM loads only with 4 GB of memory free: an 800 MB download the first time, then about 1.5 GB of memory</li>
                             </ul>
                             <div style="margin-top:0.6rem;padding-top:0.6rem;border-top:1px solid var(--border-color);font-size:0.74rem;color:var(--text-muted);">
-                                <strong style="color:var(--text-secondary);">Keep in mind:</strong> A stream needs about {{ shortMinValues }} values with known outcomes before a model is tried on it (TimesFM needs more). Until then, and while no model beats it on the stream, it sends the last value.
+                                <strong style="color:var(--text-secondary);">Keep in mind:</strong> A stream needs about {{ shortMinValues }} values with known outcomes before ETS is tried on it, {{ timesfmMinValues }} before TimesFM is, and {{ checkMinValues }} before the daily pattern and Related streams are. Until a model is tried on it, and while no model beats it on the stream, it sends the last value.
                             </div>
                         </div>
                         <div class="mode-card" id="adapterCardXgb" onclick="if(event.target.tagName!=='INPUT') document.getElementById('adapterXgb').click()">

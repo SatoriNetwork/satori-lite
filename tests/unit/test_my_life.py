@@ -659,9 +659,12 @@ def test_the_page_says_nothing_of_what_made_it_when_the_neuron_does_not_know(ans
     assert 'Too few predictions are scored yet' in shown and '2 of 5 scored so far' in shown
 
 
-def test_the_page_says_how_many_values_a_stream_needs_from_the_engines_constant_and_not_a_second_number(browser, monkeypatch):
+def test_the_page_says_how_many_values_each_model_needs_from_the_engines_constants_and_not_a_second_number(
+        browser, monkeypatch):
     """Local predictions told a stream 'needs about 400 values before a model can be used' after the short check let ETS
-    in from 30 (SHORT_MIN_VALUES): the number is the engine's, handed to the template by the route, as My life reads it."""
+    in from 30 (SHORT_MIN_VALUES), then 'about 30 values ... (TimesFM needs more)' when only ETS starts at 30: the daily
+    pattern and Related streams fit from CHECK_MIN_ROWS (xgb.py, neighbours.py), TimesFM from TIMESFM_MIN_POINTS. Each has
+    its own number, the engine's, handed to the template by the route."""
     from satoriengine.veda.adapters import interface
 
     def page():
@@ -669,10 +672,26 @@ def test_the_page_says_how_many_values_a_stream_needs_from_the_engines_constant_
         assert r.status_code == 200
         return ' '.join(r.get_data(as_text=True).split())
 
-    assert f'A stream needs about {interface.SHORT_MIN_VALUES} values with known outcomes before a model is tried on it' in page()
-    assert 'before a model can be used on it' not in page()
+    def said(ets, timesfm, rest):
+        return (f'A stream needs about {ets} values with known outcomes before ETS is tried on it, {timesfm} before TimesFM is, '
+                f'and {rest} before the daily pattern and Related streams are. Until a model is tried on it, and while no '
+                f'model beats it on the stream, it sends the last value.')
+
+    assert (interface.SHORT_MIN_VALUES, interface.TIMESFM_MIN_POINTS, interface.CHECK_MIN_ROWS) == (30, 350, 400)
+    assert said(30, 350, 400) in page()
+    assert '(TimesFM needs more)' not in page() and 'before a model can be used on it' not in page()
     monkeypatch.setattr(interface, 'SHORT_MIN_VALUES', 45)
-    assert 'A stream needs about 45 values with known outcomes before a model is tried on it' in page()
+    monkeypatch.setattr(interface, 'TIMESFM_MIN_POINTS', 500)
+    monkeypatch.setattr(interface, 'CHECK_MIN_ROWS', 600)
+    assert said(45, 500, 600) in page()
+
+
+def test_the_daily_pattern_and_related_streams_start_at_the_number_the_page_gives_them():
+    """The page says 'CHECK_MIN_ROWS' for both: they take their floor from it."""
+    from satoriengine.veda.adapters import interface
+    from satoriengine.veda.adapters.neighbours import neighbours
+    from satoriengine.veda.adapters.xgboost import xgb
+    assert xgb._MIN_ROWS == neighbours._MIN_FIT == interface.CHECK_MIN_ROWS
 
 
 def test_the_timesfm_card_says_how_many_values_it_needs_from_the_engines_constant_and_not_a_second_number(
