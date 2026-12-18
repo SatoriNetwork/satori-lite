@@ -10,6 +10,7 @@ import json
 import re
 import shutil
 import subprocess
+from html import unescape
 from types import SimpleNamespace
 from unittest import mock
 
@@ -300,7 +301,7 @@ def test_a_skill_that_rounds_to_nothing_is_as_close(skill, state, detail):
 # last value on the stream's past, None when that is not known. The page only puts it in words.
 
 LAST = "Next prediction is repeating the last value: no model beats it on this stream's past right now"
-ETS = 'Made with smoothing of your own past values: it beat repeating the last value on your past'
+ETS = "Made with smoothing of this stream's own past values: it beat repeating the last value on this stream's past"
 
 
 def a_stream(neuron, values, forecasts_with, stream='lunch'):
@@ -436,6 +437,22 @@ def test_a_network_streams_row_says_nothing_of_your_past(neuron, browser, values
     assert 'your' not in json.dumps(row).lower()
 
 
+@pytest.mark.parametrize('adapter', ['ETSAdapter', 'XgbAdapter', 'XgbTreesAdapter', 'NeighboursAdapter', 'TimesFmAdapter',
+                                     'FutureAdapter'])
+def test_a_network_stream_on_a_model_says_nothing_of_your_past_or_your_streams(neuron, browser, adapter):
+    """The words of a model are of any stream, the network's price streams too: 'your own past values', 'your other
+    streams' and 'on your past' are false of a stream that is not the user's. They say this stream's own past values,
+    other streams and this stream's past, whichever model made the forecast."""
+    neuron.aiengine = SimpleNamespace(streamModels={'net-uuid': SimpleNamespace(
+        forecastsWith=lambda: adapter, data=list(range(40)), predictionStreamUuid='net-pred',
+        subscriptionStream=SimpleNamespace(streamId=SimpleNamespace(
+            stream='bitcoin-price', source='satori', author='02abc', target='price')))})
+    row = engine_streams(browser)['net-uuid']
+    text = row['made_with']['text']
+    assert row['stream_name'] == 'bitcoin-price' and text.startswith('Made with ') and text.endswith("on this stream's past")
+    assert 'your' not in json.dumps(row).lower()
+
+
 def engine_line(stream):
     """The page's own updateStreamMeta, run in node for one stream of the route's answer; the text it puts in the Engine
     line's place (its tags taken out)."""
@@ -499,7 +516,7 @@ def test_an_adapter_the_page_has_no_words_for_is_named_in_the_same_form(neuron, 
     a_stream(neuron, 40, 'FutureAdapter')
     assert made_with(browser) == {
         'adapter': 'FutureAdapter',
-        'text': 'Made with FutureAdapter: it beat repeating the last value on your past'}
+        'text': "Made with FutureAdapter: it beat repeating the last value on this stream's past"}
 
 
 def test_every_adapter_the_engine_can_name_has_its_words_in_the_one_form():
@@ -513,7 +530,7 @@ def test_every_adapter_the_engine_can_name_has_its_words_in_the_one_form():
     for adapter in adapters:
         said = my_life.made_with_words(adapter.__name__, 40)
         assert said['adapter'] == adapter.__name__
-        assert re.fullmatch(r'Made with .+: it beat repeating the last value on your past', said['text'])
+        assert re.fullmatch(r"Made with .+: it beat repeating the last value on this stream's past", said['text'])
         assert adapter.__name__ not in said['text']
 
 
@@ -636,7 +653,7 @@ def test_the_page_shows_what_made_the_next_prediction_under_next_prediction(over
     """The words are of the next prediction ('Next prediction is repeating the last value: ...', 'Made with ...'), so they
     stand under it, after its own words, whether it has been made or not, and not under Past accuracy."""
     page = (TEMPLATES / 'my_life.html').read_text()
-    shown = render(page, an_answer(made_with={'adapter': 'ETSAdapter', 'text': ETS}, **over))
+    shown = unescape(render(page, an_answer(made_with={'adapter': 'ETSAdapter', 'text': ETS}, **over)))   # the page escapes the apostrophe
     under = column_of(shown, 'Next prediction')
     assert words in under and ETS in under
     assert under.index(words) < under.index(ETS)

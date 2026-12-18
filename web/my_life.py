@@ -134,14 +134,15 @@ def accuracy_words(record, predicting, numeric):
 
 # ── What made the next prediction, in words ─────────────────────────
 
-# What each adapter forecasts from, for 'Made with {this}: it beat repeating the last value on your past'. The engine
+# What each adapter forecasts from, for 'Made with {this}: it beat repeating the last value on this stream's past'. True of
+# any stream, the user's or the network's (the Engine line of Local predictions shows the same words for each). The engine
 # names an adapter as forecasting a stream (StreamModel.forecastsWith) only once it has beaten the last value on the
 # stream's own past. A name not here is shown as it is.
 MADE_WITH = {
-    'ETSAdapter': 'smoothing of your own past values',
-    'XgbAdapter': 'a model trained on your own past values',
-    'XgbTreesAdapter': 'a model trained on your own past values',
-    'NeighboursAdapter': "the values of your other streams as well as this one's",
+    'ETSAdapter': "smoothing of this stream's own past values",
+    'XgbAdapter': "a model trained on this stream's own past values",
+    'XgbTreesAdapter': "a model trained on this stream's own past values",
+    'NeighboursAdapter': "the values of other streams as well as this one's",
     'TimesFmAdapter': 'a model trained beforehand on many other streams',
 }
 
@@ -159,7 +160,7 @@ def made_with_words(adapter, values):
                else "no model beats it on this stream's past right now")
         return {'adapter': adapter, 'text': f'Next prediction is repeating the last value: {why}'}
     return {'adapter': adapter,
-            'text': f'Made with {MADE_WITH.get(adapter, adapter)}: it beat repeating the last value on your past'}
+            'text': f"Made with {MADE_WITH.get(adapter, adapter)}: it beat repeating the last value on this stream's past"}
 
 
 def made_with_model(model):
