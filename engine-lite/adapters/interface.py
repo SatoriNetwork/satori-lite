@@ -30,15 +30,8 @@ CHECK_MIN_WINS = 4
 # values took 14 s).
 CHECK_FORECASTS = 40
 CHECK_HISTORY = 5000
-# Under CHECK_MIN_ROWS answered values the check is made on a short stream's
-# own past: from SHORT_MIN_VALUES values (with a horizon, as many answered
-# ones as that many values give with none), over the newest CHECK_FORECASTS
-# forecasts, each from at least SHORT_MIN_PREFIX values (ETS fits from 5) and
-# made as a live turn makes it, by a fit on those values (_eachFitAnew), and
-# the forecast must be lower than the last value's in SHORT_MIN_WIN_SHARE of
-# them as well as CHECK_MAX_ERROR in all. What it gives on real daily series
-# (how often it passes, how the forecasts then compare with the last value) is
-# measured by testground/short_series_measure.py.
+# Under CHECK_MIN_ROWS answered values the check is a short stream's, from
+# SHORT_MIN_VALUES values: beatsLastValue's docstring says what it does.
 SHORT_MIN_VALUES = 30
 SHORT_MIN_PREFIX = 5
 SHORT_MIN_WIN_SHARE = 0.60
@@ -74,8 +67,16 @@ def beatsLastValue(model: "ModelAdapter", data: pd.DataFrame, horizonSeconds: Op
     turn makes it: a fit on those values, then the forecast (_eachFitAnew),
     unless its fit does nothing (ModelAdapter.fitsAnew): then, as from
     CHECK_MIN_ROWS on, where the model's own state forecasts them all, its
-    forecasts are asked for in one call. Under
-    SHORT_MIN_VALUES - 1 answered values the answer is False.
+    forecasts are asked for in one call. A short stream's check starts from
+    SHORT_MIN_VALUES values (with a horizon, as many answered ones as that
+    many values give with none): under SHORT_MIN_VALUES - 1 answered values
+    the answer is False. It passes where the error over all the forecasts is
+    at most CHECK_MAX_ERROR of the last value's, and lower than it in
+    SHORT_MIN_WIN_SHARE of them (a long check: in CHECK_MIN_WINS of its
+    CHECK_PERIODS parts). ETS fits from 5 values, hence SHORT_MIN_PREFIX.
+    What the short check gives on real daily series (how often it passes, how
+    the forecasts then compare with the last value) is measured by
+    testground/short_series_measure.py.
     The answer is what a forecast is judged against: the next value or, with a
     horizon, the first value at or after the top of the clock hour plus the
     horizon. A forecast that is not a number fails it.
