@@ -227,11 +227,12 @@ class TestTheFollowRequestSentAgain:
         r = await real()
         strfry.events += [obs(r.publisher, 'a', 1), obs(r.publisher, 'b', 2)]
         await r.go()
-        strfry.delay = 1.5
+        strfry.hold()  # the relay answers when the test lets it: after it has been asked for the second
         await self.follow(r, 'a')
         await self.wait_for_reqs(strfry, 1)
-        strfry.delay = 0
-        await self.follow(r, 'b')  # CLOSE, then REQ, held in the relay's socket behind the first's answer
+        await self.follow(r, 'b')  # CLOSE, then REQ, behind the first's answer
+        await self.wait_for_reqs(strfry, 2)
+        await strfry.release()
         await until(lambda: names(r.fromRelay, follows(strfry)).count('EOSE') == 2, seconds=10)
         await asyncio.sleep(0.5)
         assert names(r.fromRelay, follows(strfry)) == ['a', 'EOSE', 'b', 'EOSE']  # what the relay sent, in its order
@@ -320,13 +321,13 @@ class TestTwoFollowersOfOnePublisher:
         """The first requests' answers, EVENT and EOSE, come after both second requests are asked: on ids that are the same count
         on two links (`2` and `3` each), nothing the relay sent for one link's first request is told as its second's, or the other's."""
         a, b = await self.two(real, strfry)
-        strfry.delay = 3.0  # long: the second requests are asked well before the relay is through with the first
+        strfry.hold()  # the relay answers when the test lets it: after both second requests have reached it
         await follow_streams(a, 'a')
         await follow_streams(b, 'b')
         await until(lambda: len(follows(strfry)) == 2, seconds=10)
-        strfry.delay = 0
-        await asyncio.gather(follow_streams(a, 'c'), follow_streams(b, 'a'))  # CLOSE then REQ, held in the relay's socket behind the first's answer
-        await until(lambda: len(follows(strfry)) == 4, seconds=15)  # the relay is through with the first requests, and sent their answers
+        await asyncio.gather(follow_streams(a, 'c'), follow_streams(b, 'a'))  # CLOSE then REQ, behind the first's answer
+        await until(lambda: len(follows(strfry)) == 4, seconds=10)
+        await strfry.release()  # the answers to the first requests, EVENT and EOSE, then the second's
         await until(lambda: all(r.sent.count(['EOSE', 'satori-follow']) >= 1 for r in (a, b)), seconds=10)
         await asyncio.sleep(0.5)
         assert names(a.sent, 'satori-follow') == ['c', 'EOSE'] and names(b.sent, 'satori-follow') == ['a', 'EOSE']
@@ -382,16 +383,16 @@ class TestTwoDialsOfOneFollower:
     async def test_a_late_answer_to_a_dial_the_follower_ended_does_not_replace_the_link_of_the_dial_after_it(self, net, rtc):
         """The publisher's ICE gathering for the first offer takes longer than for the second's (a TURN allocation that times out):
         the first is answered last. The follower has ended that dial: it is not the link it has, and it must not close it."""
-        a, b = net.party(), net.party(gatherMs=3000)
-        rtc.gatherDelay = 400  # the publisher's gathering for the first offer
+        a, b = net.party(), net.party(gatherMs=60_000)  # a limit the test's own release comes before
+        rtc.holding = {'pc2'}  # the publisher's gathering for the first offer (its connection is the second made) ends when the test says
         first = asyncio.ensure_future(a.dial(b.key.pubkey))
-        await until(lambda: len(rtc.made) == 2)  # b has made its connection for the offer
+        await until(lambda: rtc.held)  # b has made its connection for the offer and is gathering
         first.cancel()  # the bridge's new socket ends the dial
         await asyncio.gather(first, return_exceptions=True)
-        rtc.gatherDelay = 0
         second = await a.dial(b.key.pubkey)
         await until(lambda: [x['state'] for x in b.incoming()] == ['open'])
-        await asyncio.sleep(0.7)  # the first offer's gathering ends now
+        rtc.release()  # the first offer's gathering ends now
+        await until(lambda: rtc.made[1].closed)  # and its answer is not sent: that offer stands down
         assert second.readyState == 'open'
         assert [(x['peer'], x['state']) for x in b.incoming()] == [(a.key.pubkey, 'open')]
         assert [pc.id for pc in rtc.made if not pc.closed] == ['pc3', 'pc4']  # the second dial's two ends; the first dial's are closed
@@ -409,21 +410,21 @@ class TestTwoDialsOfOneFollower:
                 into.append(json.loads(raw))
         try:
             strfry.events += [obs(publisher, 'a', 1), obs(publisher, 'b', 2)]
-            strfry.delay = 1.0
+            strfry.hold(1)  # the relay answers the first socket's REQ when the test lets it: after that socket is ended
             ws1 = await wsconnect(bridge.url)
             tasks.append(asyncio.ensure_future(listen(ws1, one)))
             await ws1.send(json.dumps(['REQ', 'f', {'kinds': [34601], '#d': ['a']}]))
-            await until(lambda: len(strfry.reqs()) == 1, seconds=10)  # the link is up, the relay has the REQ, its answer is 1 s away
+            await until(lambda: len(strfry.reqs()) == 1, seconds=10)  # the link is up, the relay has the REQ and has not answered
             old = publisher._incoming[follower.key.pubkey]
             oldPipe = old.pipe
             assert oldPipe is not None and strfry.connections == 1
             ws2 = await wsconnect(bridge.url)  # the bridge ends the first socket, dials again; the publisher replaces the link
             tasks.append(asyncio.ensure_future(listen(ws2, two)))
-            strfry.delay = 0
             await ws2.send(json.dumps(['REQ', 'f', {'kinds': [34601], '#d': ['b']}]))
             await until(lambda: ['EOSE', 'f'] in two, seconds=10)
             await until(lambda: old.state == 'closed')
-            await asyncio.sleep(1.4)  # past the time the relay had for the old answer
+            await strfry.release()  # the old answer, now
+            await asyncio.sleep(0.5)
             assert [(m[0], m[2]['tags'][0][1] if m[0] == 'EVENT' else None) for m in two] == [('EVENT', 'b'), ('EOSE', None)]
             assert one == []  # the first socket was told nothing: its answer was still on its way when it was ended
             new = publisher._incoming[follower.key.pubkey]
@@ -488,16 +489,32 @@ def start_publisher(peers, r):
     return r.publisher
 
 
+def closes_after(channel):
+    """The seconds from now to the channel's close, once it has closed (a list that is empty until then): the time is the channel's
+    own event's, so a test reads how long the channel stood and not whether it stood at a moment a slow box may have passed."""
+    now, took = asyncio.get_running_loop().time, []
+    start = now()
+    channel.on('close', lambda: took.append(now() - start))
+    return took
+
+
+def ended_by_consent(took):
+    """The channel closed, and not at the kill: consent expiry (six checks of 0.24 s at the least) ended it, which the test shortened
+    (CONSENT_INTERVAL); nothing said, so until then the channel was open."""
+    assert took and took[0] >= 1.0, took
+
+
 async def kill_publisher(peers, r, channel):
     """The publisher's neuron is killed (`docker restart` is a hard kill): its sockets are gone and nothing was said (no DTLS alert,
     no SCTP abort), then everything it ran ends, as the process's end does. The follower can only find out by ICE consent (RFC 7675)
-    expiring, which the test shortens (CONSENT_INTERVAL, below): until then its channel is open."""
+    expiring, which the test shortens (CONSENT_INTERVAL, below): until then its channel is open. Returns `closes_after(channel)`."""
+    took = closes_after(channel)
     for link in list(r.publisher._incoming.values()):
         for protocol in link.pc._pc.sctp.transport.transport._connection._protocols:
             protocol.transport.close()
     await stop_publisher(peers, r)
-    await asyncio.sleep(1.0)  # less than six consent checks of 0.24 s at the least
     assert channel.readyState == 'open'
+    return took
 
 
 def channels_of(bridge):
@@ -530,9 +547,11 @@ class TestThePublisherRestarts:
         if how == 'stops':
             await stop_publisher(peers, r)
         else:
-            await kill_publisher(peers, r, channels[0])
+            took = await kill_publisher(peers, r, channels[0])
         await until(lambda: first.state == 'closed' and strfry.connections == 0, seconds=10)
         await until(lambda: channels[0].readyState == 'closed' and r.bridge.state == 'connecting' and not r.bridge._tasks, seconds=30)  # its end ends the socket
+        if how == 'is killed':
+            ended_by_consent(took)
         await until(lambda: all(pc.connectionState == 'closed' for pc in peers.pcs), seconds=10)  # and the follower's connection is closed
         strfry.events.append(obs(r.publisher, 'a', 3))  # published meanwhile: the relay holds it
         start_publisher(peers, r)
@@ -676,12 +695,13 @@ async def stop_follower(r):
 async def kill_follower(r, channel, link):
     """The follower's neuron is killed: its sockets are gone and nothing was said (no DTLS alert, no SCTP abort), then everything it
     ran ends. The publisher can only find out by ICE consent (RFC 7675) expiring, which a test may shorten (CONSENT_INTERVAL): until
-    then its link is open."""
+    then its link is open. Returns `closes_after(link.channel)`."""
+    took = closes_after(link.channel)
     for protocol in channel.transport.transport.transport._connection._protocols:
         protocol.transport.close()
     await stop_follower(r)
-    await asyncio.sleep(1.0)  # less than six consent checks of 0.24 s at the least
     assert link.state == 'open' and link.channel.readyState == 'open'
+    return took
 
 
 async def is_ended_whole(r, link, pipe, strfry, before):
@@ -717,9 +737,11 @@ class TestTheFollowerRestarts:
         if how == 'stops':
             await stop_follower(r)
         else:
-            await kill_follower(r, channels[0], link)
+            took = await kill_follower(r, channels[0], link)
         await is_ended_whole(r, link, pipe, strfry, before)
         assert r.publisher.incoming() == [] and r.publisher._incoming == {}
+        if how == 'is killed':
+            ended_by_consent(took)
 
     async def test_a_request_the_relay_has_not_answered_when_the_follower_is_killed_leaves_no_timer(self, real, strfry, peers, monkeypatch):
         monkeypatch.setattr(aioice.ice, 'CONSENT_INTERVAL', 0.3)
@@ -732,11 +754,12 @@ class TestTheFollowerRestarts:
         await until(lambda: streams_heard(r) == ['a'], seconds=10)
         link = r.publisher._incoming[r.follower.key.pubkey]
         pipe, asked = link.pipe, len(strfry.reqs())
-        strfry.delay = 8  # the relay is slow with the next REQ: its subscription waits for the relay's EOSE, with a timer (pipeS)
+        strfry.hold()  # the relay does not answer the next REQ: its subscription waits for the relay's EOSE, with a timer (pipeS)
         await follow_streams(r, 'a', 'b')
         await until(lambda: len(strfry.reqs()) > asked and timers_of(link), seconds=10)
-        await kill_follower(r, channels[0], link)
+        took = await kill_follower(r, channels[0], link)
         await is_ended_whole(r, link, pipe, strfry, before)
+        ended_by_consent(took)
 
     async def test_a_follower_that_closes_only_its_channel_leaves_the_publisher_no_connection(self, peers, strfry):
         """Lite's own follower closes the connection with the channel (the dial's hook), which ends the publisher's by itself. One that
@@ -769,8 +792,10 @@ class TestTheFollowerRestarts:
         if how == 'stops':
             await stop_follower(r)
         else:
-            await kill_follower(r, channels[0], old)
+            took = await kill_follower(r, channels[0], old)
         await until(lambda: old.state == 'closed' and r.publisher.incoming() == [], seconds=30)
+        if how == 'is killed':
+            ended_by_consent(took)
         strfry.events.append(obs(r.publisher, 'a', 3))  # published while the follower was away: the relay holds it
         reqs, told = len(strfry.reqs()), len(r.sent)
 
@@ -802,7 +827,7 @@ class TestTheFollowerRestarts:
         await until(lambda: sorted(streams_heard(r)) == ['a', 'b'], seconds=10)
         old = r.publisher._incoming[r.follower.key.pubkey]
         oldPipe = old.pipe
-        await kill_follower(r, channels[0], old)  # 1 s on: the publisher's link is still open, it knows nothing
+        await kill_follower(r, channels[0], old)  # the publisher's link is still open, it knows nothing
         back = await real(publisher=r.publisher, key=r.follower.key)
         await back.go()
         await follow_streams(back, 'a', 'b')

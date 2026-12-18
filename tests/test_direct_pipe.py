@@ -33,14 +33,17 @@ from tests.test_direct import T0, again, announced, clock, net, own, rtc, tick  
 class FakeRelay:
     """A relay on a real loopback websocket: `events` are what it holds, a REQ is answered oldest first by the filters it was
     sent, then EOSE; `push` is an event arriving live. `frames` is everything it received, in order, with the connection's number.
-    `leaky`: it answers every REQ with everything it holds, as a relay does that does not read the filter."""
+    `leaky`: it answers every REQ with everything it holds, as a relay does that does not read the filter.
+    `hold()`: a relay that is slow, in the test's hands: it reads every frame as it comes (`frames`, its subscriptions) but keeps the
+    answers to REQs back, in order, until `release()`, so what a test needs to have happened before the relay answers is what it waits
+    for, not a timer."""
 
     def __init__(self, events=(), leaky=False):
         self.events, self.leaky = list(events), leaky
         self.frames = []
         self.opened = 0
         self.dropAfter = None  # a REQ is answered with this many events, then the connection is dropped, before EOSE
-        self.delay = 0  # seconds before a REQ is answered
+        self._holding, self._held = 0, []  # how many more REQs' answers are kept back (hold); the (connection, REQ) kept so far
         self.refuse = None  # a REQ is answered with CLOSED and this text, no events, no EOSE
         self._live = {}  # connection -> {sub id: filters}
         self._server = None
@@ -82,6 +85,21 @@ class FakeRelay:
         """The id the relay knows the nth REQ it was sent by."""
         return self.reqs()[n][1]
 
+    def hold(self, n=None):
+        """The answers to the next `n` REQs (all, if none is given) are kept back until `release()`."""
+        self._holding = float('inf') if n is None else n
+
+    async def release(self):
+        """The answers kept back are sent, in the order the REQs came (to a connection that has gone, none); REQs from now are
+        answered at once."""
+        self._holding = 0
+        while self._held:
+            ws, m = self._held.pop(0)
+            try:
+                await self._answer(ws, m)
+            except Exception:
+                pass
+
     def _to(self, to):
         """The connections a frame goes to: all, or the nth that is up (in the order they were made)."""
         return list(self._live) if to is None else [list(self._live)[to]]
@@ -96,6 +114,22 @@ class FakeRelay:
         for ws in self._to(to):
             await ws.send(json.dumps(list(frame)))
 
+    async def _answer(self, ws, m):
+        """A REQ's answer; true if the relay dropped the connection with it."""
+        if self.refuse is not None:
+            await ws.send(json.dumps(['CLOSED', m[1], self.refuse]))
+            return False
+        hits = list(self.events) if self.leaky else list(reversed(select(m[2:], self.events)))
+        if self.dropAfter is not None:
+            hits = hits[:self.dropAfter]
+        for e in hits:
+            await ws.send(json.dumps(['EVENT', m[1], e]))
+        if self.dropAfter is not None:
+            ws.transport.abort()
+            return True
+        await ws.send(json.dumps(['EOSE', m[1]]))
+        return False
+
     async def _handle(self, ws):
         self.opened += 1
         subs = self._live[ws] = {}
@@ -105,19 +139,11 @@ class FakeRelay:
                 self.frames.append(m)
                 if m[0] == 'REQ':
                     subs[m[1]] = m[2:]
-                    if self.refuse is not None:
-                        await ws.send(json.dumps(['CLOSED', m[1], self.refuse]))
-                        continue
-                    if self.delay:
-                        await asyncio.sleep(self.delay)
-                    hits = list(self.events) if self.leaky else list(reversed(select(m[2:], self.events)))
-                    if self.dropAfter is not None:
-                        hits = hits[:self.dropAfter]
-                    for e in hits:
-                        await ws.send(json.dumps(['EVENT', m[1], e]))
-                    if self.dropAfter is not None:
-                        return ws.transport.abort()
-                    await ws.send(json.dumps(['EOSE', m[1]]))
+                    if self._holding > 0:
+                        self._holding -= 1
+                        self._held.append((ws, m))
+                    elif await self._answer(ws, m):
+                        return
                 elif m[0] == 'CLOSE':
                     subs.pop(m[1], None)
         except Exception:
@@ -193,14 +219,15 @@ class TestRelayRuns:
 
     async def test_the_eose_waits_for_the_relays_while_the_rings_answer_is_already_there(self, net, strfry):
         b, app = await publisher(net, strfry)
-        strfry.delay = 0.4
+        strfry.hold()
         r, h = own(b, 's1', 1, T0 + 1), own(b, 's1', 2, T0 + 2)
         b.record(r)
         strfry.events += [h]
         app.send(['REQ', 'f', {'kinds': [34601]}])
-        await until(lambda: app.ids() == [r['id']])  # the ring's answer does not wait for the relay
+        await until(lambda: app.ids() == [r['id']] and len(strfry.reqs()) == 1)  # the ring's answer does not wait for the relay
         await tick(0.15)
         assert app.kinds('EOSE') == []  # the end does
+        await strfry.release()
         await until(lambda: app.kinds('EOSE'))
         assert [m[0] for m in app.got] == ['EVENT', 'EVENT', 'EOSE'] and app.ids() == [r['id'], h['id']]
 
@@ -696,7 +723,7 @@ class TestRelayStoppedOrDropping:
         try:
             at = {'url': strfry.url}
             b, app = await publisher(net, None, relay=lambda: at['url'])
-            strfry.delay = 30  # never answers the EOSE
+            strfry.hold()  # never answers the EOSE
             r = own(b, 's1', 1, T0 + 1)
             b.record(r)
             app.send(['REQ', 'f', {'kinds': [34601]}])
@@ -752,7 +779,7 @@ class TestRelayStoppedOrDropping:
 
     async def test_a_drop_ends_the_wait_of_every_subscription_that_was_waiting(self, net, strfry):
         b, app = await publisher(net, strfry)
-        strfry.delay = 10
+        strfry.hold()  # never answers
         r = own(b, 's1', 1, T0 + 1)
         b.record(r)
         app.send(['REQ', 'f', {'kinds': [34601]}])
@@ -765,13 +792,14 @@ class TestRelayStoppedOrDropping:
 
     async def test_the_wait_ends_at_pipes_and_a_later_event_of_the_relay_is_carried_with_no_second_eose(self, net, strfry):
         b, app = await publisher(net, strfry, pipeS=0.15)
-        strfry.delay = 0.5
+        strfry.hold()  # the relay answers when the wait has ended, not before
         r, h = own(b, 's1', 1, T0 + 1), own(b, 's1', 2, T0 + 2)
         b.record(r)
         strfry.events += [h]
         app.send(['REQ', 'f', {'kinds': [34601]}])
-        await until(lambda: app.kinds('EOSE'), seconds=2)
+        await until(lambda: app.kinds('EOSE'), seconds=5)
         assert app.ids() == [r['id']]
+        await strfry.release()
         await until(lambda: app.ids() == [r['id'], h['id']])
         await tick(0.1)
         assert app.kinds('EOSE') == ['EOSE']

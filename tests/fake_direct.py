@@ -4,6 +4,8 @@ fakeRTC(): a fake RTCPeerConnection world, in the shape direct.py's seam asks fo
 `.on(name, fn)`, descriptions with `.type` and `.sdp`). Offers and answers carry the id of the connection that made them,
 setting the answer joins the two, and their data channels pass strings to each other on the next loop turn.
     rtc = fakeRTC(); rtc.RTCPeerConnection; rtc.made (every connection); rtc.hold = True: gathering never completes.
+    rtc.holding = {'pc2'}: the gathering of that connection (its id is its place among those made) ends when the test calls
+    rtc.release(), which ends every gathering held (`rtc.held`), in the order they began.
 
 FAKE_CRYPTO: direct.py's four crypto functions without nostr-sdk, for the tests that are not about the crypto: a pubkey is a
 hash of its secret, an id a hash of the event, a signature a hash of the id and the pubkey, and the "encryption" a wrapper
@@ -50,7 +52,7 @@ class Emitter:
 
 
 def fakeRTC():
-    world = SimpleNamespace(made=[], hold=False, gatherDelay=0)
+    world = SimpleNamespace(made=[], hold=False, holding=set(), held=[])
     byId = {}
 
     class Channel(Emitter):
@@ -109,7 +111,9 @@ def fakeRTC():
             def complete():
                 self.iceGatheringState = 'complete'
                 self.emit('icegatheringstatechange')
-            asyncio.get_running_loop().call_later(world.gatherDelay / 1000, complete)
+            if self.id in world.holding:
+                return world.held.append(complete)
+            asyncio.get_running_loop().call_later(0, complete)
 
         async def setRemoteDescription(self, d):
             fromPc = byId.get(str(d.sdp).split(' ')[2]) if len(str(d.sdp).split(' ')) > 2 else None
@@ -137,7 +141,13 @@ def fakeRTC():
             if self.channel:
                 self.channel.close()
 
-    world.RTCPeerConnection = RTCPeerConnection
+    def release():
+        held, world.held[:] = list(world.held), []
+        world.holding.clear()
+        for complete in held:
+            complete()
+
+    world.RTCPeerConnection, world.release = RTCPeerConnection, release
     return world
 
 
