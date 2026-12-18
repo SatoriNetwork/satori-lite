@@ -113,6 +113,60 @@ class TestRefusalsAreSaid:
         assert len(net.sent) == 1 and self.told(caplog) == []
 
 
+# --- an ended link is said: nothing else in the log says which peer's link went, or why ---------------------------------------
+
+class TestAnEndedLinkIsSaid:
+    """`_gone` writes one INFO line with the link's label (the log's and the settings page's name of it) and the reason, once
+    however many ways a link has of ending at the same time (the neuron ends it, then its channel's close comes)."""
+
+    @staticmethod
+    def told(caplog):
+        return [r.getMessage() for r in caplog.records if r.name == 'satorineuron.direct' and r.levelno == logging.INFO
+                and 'ended' in r.getMessage()]
+
+    async def test_a_channel_the_peer_closed_is_said_with_the_peers_label(self, net, caplog):
+        link = await up(net)
+        caplog.set_level(logging.INFO, 'satorineuron.direct')
+        link.ch.close()
+        await until(lambda: link.b.incoming() == [])
+        [line] = self.told(caplog)
+        assert direct.link_label(link.a.key.pubkey) in line and 'channel closed' in line
+
+    async def test_a_message_over_the_cap_is_said_once(self, net, caplog):
+        link = await up(net)
+        caplog.set_level(logging.INFO, 'satorineuron.direct')
+        link.send('x' * (direct.MAX_MESSAGE + 1))
+        await until(lambda: link.b.incoming() == [])
+        await tick()  # the channel's close comes after, to a link that is ended already
+        [line] = self.told(caplog)
+        assert direct.link_label(link.a.key.pubkey) in line and 'over' in line and str(direct.MAX_MESSAGE) in line
+
+    async def test_a_peer_that_does_not_read_is_said_once(self, net, caplog):
+        link = await up(net)
+        caplog.set_level(logging.INFO, 'satorineuron.direct')
+        link.ch.other.bufferedAmount = 4 * 1024 * 1024
+        link.send(['REQ', 'x', {'kinds': [KIND_DATASTREAM_DATA]}])
+        await until(lambda: link.b.incoming() == [])
+        await tick()
+        [line] = self.told(caplog)
+        assert direct.link_label(link.a.key.pubkey) in line and 'not read' in line
+
+    async def test_stopping_says_each_link_that_it_ended(self, net, caplog):
+        link = await up(net)
+        caplog.set_level(logging.INFO, 'satorineuron.direct')
+        link.b.stop()
+        await tick()
+        [line] = self.told(caplog)
+        assert direct.link_label(link.a.key.pubkey) in line and 'stopped' in line
+
+    async def test_a_link_that_is_still_up_says_nothing(self, net, caplog):
+        link = await up(net)
+        caplog.set_level(logging.INFO, 'satorineuron.direct')
+        link.send(['REQ', 'x', {'kinds': [KIND_DATASTREAM_DATA]}])
+        await until(lambda: [m[0] for m in link.got] == ['EOSE'])
+        assert self.told(caplog) == []
+
+
 # --- what a link says: bounded -----------------------------------------------------------------------------------------
 
 def _kept(party, n=1000, streams=20):
@@ -175,8 +229,9 @@ async def main():
     asyncio.get_running_loop().set_exception_handler(lambda loop, ctx: errors.append(ctx))
     {body}
     await asyncio.sleep(0.1)
-    print('OK' if not errors and ok() else 'NOT OK', errors[:1])
-    await net.close()
+    result = ('OK' if not errors and ok() else 'NOT OK', errors[:1])
+    await net.close()  # the links end: a line of the log, then the result is the last line
+    print(*result)
 
 asyncio.run(main())
 """
@@ -221,11 +276,13 @@ except RecursionError:
         assert (code, out) == (0, '1000 True\nraised'), err  # py_ecc was imported, and its limit of 100000 is not the neuron's
 
     def test_a_message_over_a_link_nested_70000_deep_is_ignored_and_the_link_goes_on(self):
-        assert _runs(SCRIPT.format(real=False, body=CHANNEL))[:2] == (0, 'OK []')
+        code, out, err = _runs(SCRIPT.format(real=False, body=CHANNEL))
+        assert (code, out.splitlines()[-1]) == (0, 'OK []'), err
 
     def test_a_setup_message_nested_70000_deep_is_ignored_and_the_next_offer_is_answered(self):
         pytest.importorskip('nostr_sdk')
-        assert _runs(SCRIPT.format(real=True, body=SETUP))[:2] == (0, 'OK []')
+        code, out, err = _runs(SCRIPT.format(real=True, body=SETUP))
+        assert (code, out.splitlines()[-1]) == (0, 'OK []'), err
 
 
 # --- what a link is sent: a peer that does not read ------------------------------------------------------------------------

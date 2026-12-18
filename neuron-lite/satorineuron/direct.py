@@ -378,7 +378,7 @@ class Direct:
 
     def stop(self):
         for l in list(self._incoming.values()):
-            self._gone(l)
+            self._gone(l, 'the neuron stopped')
 
     # -- helpers ----------------------------------------------------------------------------------------------------------
 
@@ -591,7 +591,7 @@ class Direct:
         if link.state == 'closed' or link.channel is None or link.channel.readyState != 'open':
             return
         if link.channel.bufferedAmount > MAX_BUFFERED:  # a peer that does not read: what we queue for it is ours to hold, REQ after REQ
-            return self._gone(link)
+            return self._gone(link, f'it does not read: over {MAX_BUFFERED} bytes unsent')
         link.channel.send(json.dumps(msg, separators=(',', ':')))
 
     def _stopLink(self, link):
@@ -607,7 +607,10 @@ class Direct:
             if sub.timer is not None:
                 sub.timer.cancel()
 
-    def _gone(self, link):
+    def _gone(self, link, why):
+        """A link ends, and the log says which and why (once: the ways of ending a link may come one after the other)."""
+        if link.state != 'closed':
+            log.info('direct links: %s ended: %s', link_label(link.peer), why)
         if self._incoming.get(link.peer) is link:
             del self._incoming[link.peer]
         try:
@@ -803,7 +806,7 @@ class Direct:
             if link.state == 'closed' or not isinstance(data, str):  # ended (`_stopLink`): the connection's close is a task, the channel reads till it ends
                 return
             if len(data) > MAX_MESSAGE:  # the work a message costs is its length: a peer that sends more than a relay takes is not served
-                return self._gone(link)
+                return self._gone(link, f'a message over {MAX_MESSAGE} characters')
             try:
                 m = json.loads(data, parse_constant=_noConstant)
             except (ValueError, RecursionError):  # not JSON, or nested past the limit: a bad message, as any other
@@ -827,7 +830,7 @@ class Direct:
             opened()
         else:
             ch.on('open', opened)
-        ch.on('close', lambda *_: self._gone(link))
+        ch.on('close', lambda *_: self._gone(link, 'the channel closed'))
         ch.on('message', onMessage)
 
     def record(self, e):
