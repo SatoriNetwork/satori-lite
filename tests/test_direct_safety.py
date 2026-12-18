@@ -133,6 +133,26 @@ class TestAnEndedLinkIsSaid:
         [line] = self.told(caplog)
         assert direct.link_label(link.a.key.pubkey) in line and 'channel closed' in line
 
+    async def test_a_peer_that_stopped_answering_is_said_so(self, net, caplog):
+        link = await up(net)
+        caplog.set_level(logging.INFO, 'satorineuron.direct')
+        link.b._incoming[link.a.key.pubkey].pc.silent = True  # what the connection says of consent that expired
+        link.ch.close()
+        await until(lambda: link.b.incoming() == [])
+        [line] = self.told(caplog)
+        assert direct.link_label(link.a.key.pubkey) in line and 'the peer stopped answering' in line
+
+    async def test_a_link_replaced_by_a_newer_dial_is_said_so_once_and_the_new_one_is_not(self, net, caplog):
+        link = await up(net)
+        caplog.set_level(logging.INFO, 'satorineuron.direct')
+        old = link.b._incoming[link.a.key.pubkey]
+        await link.a.dial(link.b.key.pubkey)
+        await until(lambda: link.b._incoming[link.a.key.pubkey] is not old and [x['state'] for x in link.b.incoming()] == ['open'])
+        await tick()  # the old channel's close comes after, to a link that is ended already
+        [line] = self.told(caplog)
+        assert direct.link_label(link.a.key.pubkey) in line and 'replaced by a newer link from the same key' in line
+        assert old.state == 'closed'
+
     async def test_a_message_over_the_cap_is_said_once(self, net, caplog):
         link = await up(net)
         caplog.set_level(logging.INFO, 'satorineuron.direct')

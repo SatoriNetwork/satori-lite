@@ -34,7 +34,8 @@ What is handed in (the shape of aiortc's, which direct_rtc.py gives; the tests' 
     RTCPeerConnection(config)   config {'iceServers': [...]}; createDataChannel(label), async createOffer / createAnswer /
                                 setLocalDescription(d) / setRemoteDescription(d) with d.type and d.sdp, iceGatheringState,
                                 connectionState, localDescription, events through .on(name, fn) ('icegatheringstatechange',
-                                'connectionstatechange', 'datachannel') and .remove_listener(name, fn), and a synchronous close()
+                                'connectionstatechange', 'datachannel') and .remove_listener(name, fn), and a synchronous close();
+                                and, if it can tell, `silent`: True once the peer stopped answering (the link's end says so)
     a data channel              label, readyState, bufferedAmount, send(str), close(), events 'open', 'message', 'close' through .on(name, fn)
     central()                   an object with an async ice() -> {'ice_servers': [...], 'ttl': seconds}
     signEvent(template, secret) -> a signed event dict; verifyEvent(event) -> bool;
@@ -499,9 +500,9 @@ class Direct:
             earlier = self._incoming.get(peer)
             if earlier and earlier.n > n:  # gathering took longer for this offer than for the one after it: the dialer has ended this dial
                 raise RuntimeError('A later offer from this peer is its link.')
-            if earlier:
-                earlier.pc.close()  # its earlier link: it dialled again
             self._incoming[peer] = link
+            if earlier:  # its earlier link: it dialled again (said here, as a close of it would be said as the channel's)
+                self._gone(earlier, 'replaced by a newer link from the same key')
             await self._signal(peer, {'type': 'answer', 'sid': m['sid'], 'sdp': pc.localDescription.sdp})
             await self._within(adopted, self.openMs, 'The link did not open.')
         except BaseException as err:
@@ -761,7 +762,8 @@ class Direct:
             opened()
         else:
             ch.on('open', opened)
-        ch.on('close', lambda *_: self._gone(link, 'the channel closed'))
+        # Said as it is known: the peer's silence is the connection's to tell (`silent`); the rest ends the link where it is said first.
+        ch.on('close', lambda *_: self._gone(link, 'the peer stopped answering' if getattr(link.pc, 'silent', False) else 'the channel closed'))
         ch.on('message', onMessage)
 
     def record(self, e):

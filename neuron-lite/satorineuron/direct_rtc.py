@@ -97,6 +97,14 @@ class RtcPeerConnection:
     connectionState = property(lambda self: self._pc.connectionState)
     localDescription = property(lambda self: self._pc.localDescription)
 
+    @property
+    def silent(self):
+        """Whether the peer stopped answering: aioice's consent check (RFC 7675, a request every few seconds and six lost in a row) failed
+        and closed the ICE connection, which this side had not. Read when the data channel closes. A peer that closes the channel or the
+        connection, even with only its DTLS close and no word over SCTP, has not closed the ICE connection when the channel closes."""
+        sctp = self._pc.sctp
+        return not self._closed and sctp is not None and sctp.transport.transport.iceGatherer._connection._closed
+
     def on(self, name, fn=None):
         return self._pc.on(name, fn) if fn else self._pc.on(name)
 

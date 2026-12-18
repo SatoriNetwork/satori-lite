@@ -424,6 +424,101 @@ def caps(monkeypatch):
     return seen
 
 
+
+class TestHowALinkEnds:
+    """What the publisher's log says of a link that ended (direct.py `_gone`), over real aiortc: the words follow what the connection
+    knows. `silent` is the wrapper's: the peer stopped answering."""
+
+    @staticmethod
+    def told(caplog):
+        return [r.getMessage() for r in caplog.records if r.name == 'satorineuron.direct' and 'ended' in r.getMessage()]
+
+    @staticmethod
+    def killed(pc):
+        """The peer's process is killed: its sockets are gone, it said nothing, and nothing of it runs on (its consent task too)."""
+        connection = pc._pc.sctp.transport.transport.iceGatherer._connection
+        connection._query_consent_task.cancel()
+        for protocol in connection._protocols:
+            protocol.transport.close()
+
+    async def up(self, peers, caplog, monkeypatch):
+        monkeypatch.setattr(aioice.ice, 'CONSENT_INTERVAL', 0.3)
+        caplog.set_level(logging.INFO, 'satorineuron.direct')
+        follower, publisher = peers.party(), peers.party()
+        channel = await follower.dial(publisher.key.pubkey)
+        await until(lambda: [x['state'] for x in publisher.incoming()] == ['open'])
+        link = publisher._incoming[follower.key.pubkey]
+        return follower, publisher, channel, link, self.reads(monkeypatch)
+
+    @staticmethod
+    def reads(monkeypatch):
+        """What `silent` said each time the core read it (as the channel closes): the wrapper's own, recorded."""
+        was, reads = RtcPeerConnection.silent, []
+
+        def spy(self):
+            reads.append(was.fget(self))
+            return reads[-1]
+        monkeypatch.setattr(RtcPeerConnection, 'silent', property(spy))
+        return reads
+
+    async def test_a_peer_that_stopped_answering_is_said_so_and_is_silent(self, peers, caplog, monkeypatch):
+        follower, publisher, channel, link, silent = await self.up(peers, caplog, monkeypatch)
+        self.killed(peers.pcs[0])
+        await until(lambda: link.state == 'closed', 20)
+        [line] = self.told(caplog)
+        assert direct.link_label(follower.key.pubkey) in line and 'the peer stopped answering' in line
+        assert silent == [True]
+
+    async def test_a_peer_that_closed_the_channel_is_said_so_and_is_not_silent(self, peers, caplog, monkeypatch):
+        follower, publisher, channel, link, silent = await self.up(peers, caplog, monkeypatch)
+        channel.close()
+        await until(lambda: link.state == 'closed')
+        [line] = self.told(caplog)
+        assert 'the channel closed' in line
+        assert silent == [False]
+
+    async def test_a_peer_that_closed_its_connection_is_said_so_and_is_not_silent(self, peers, caplog, monkeypatch):
+        follower, publisher, channel, link, silent = await self.up(peers, caplog, monkeypatch)
+        peers.pcs[0].close()
+        await until(lambda: link.state == 'closed')
+        [line] = self.told(caplog)
+        assert 'the channel closed' in line
+        assert silent == [False]
+
+    async def test_a_peer_that_ended_its_dtls_alone_is_not_silent_either(self, peers, caplog, monkeypatch):
+        """A DTLS close_notify with no word over SCTP (another stack's close may come in that order): the peer spoke."""
+        follower, publisher, channel, link, silent = await self.up(peers, caplog, monkeypatch)
+        await peers.pcs[0]._pc.sctp.transport.stop()
+        await until(lambda: link.state == 'closed')
+        [line] = self.told(caplog)
+        assert 'the channel closed' in line
+        assert silent == [False]
+
+    async def test_a_link_this_side_closed_is_not_silent(self, peers, caplog, monkeypatch):
+        follower, publisher, channel, link, silent = await self.up(peers, caplog, monkeypatch)
+        publisher.stop()
+        await until(lambda: link.state == 'closed')
+        [line] = self.told(caplog)
+        assert 'the neuron stopped' in line
+        assert True not in silent
+        await until(lambda: link.pc.connectionState == 'closed')  # its ICE connection too: closed by us, not by silence
+        assert link.pc.silent is False
+
+    async def test_a_connection_with_no_channel_yet_is_not_silent(self):
+        """Read before aiortc has made its SCTP transport (the core reads it as a channel closes, but it is the wrapper's to answer)."""
+        pc = RtcPeerConnection({'iceServers': []})
+        assert pc.silent is False
+        pc.close()
+
+    async def test_a_link_replaced_by_a_newer_dial_is_said_so(self, peers, caplog, monkeypatch):
+        follower, publisher, channel, link, silent = await self.up(peers, caplog, monkeypatch)
+        await follower.dial(publisher.key.pubkey)
+        await until(lambda: link.state == 'closed')
+        await asyncio.sleep(0.3)  # its channel's close, if it comes, comes after
+        [line] = self.told(caplog)
+        assert direct.link_label(follower.key.pubkey) in line and 'replaced by a newer link from the same key' in line
+        assert True not in silent
+
 class TestDtls:
     """cryptography 51 bundles OpenSSL 4.1, which offers DTLS 1.3 with a ClientHello of 1656 bytes; aiortc 1.15 reads each datagram
     out of its BIO with bio_read(1500), so the hello is cut, the peer never answers and no link opens. Our peers cap DTLS at 1.2,
