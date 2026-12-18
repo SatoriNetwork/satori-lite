@@ -36,8 +36,10 @@ The libraries' log lines: `quietLibraries()`, which start.py calls once at the n
 import asyncio
 import importlib.metadata
 import logging
+import os
 import sys
 
+import aioice
 from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
 from aiortc.rtcdtlstransport import RTCCertificate
 
@@ -207,6 +209,29 @@ def _fromAioice(frame):
     return False
 
 
+def _taskOfRecord(frame):
+    """The task of the 'Task was destroyed but it is pending!' that asyncio is writing, from the stack `frame` ends, or None: its record
+    holds the task's repr and no more, and the task is in the `context` of the default exception handler that writes it."""
+    while frame is not None:
+        if frame.f_code.co_name == 'default_exception_handler' and frame.f_globals.get('__name__') == 'asyncio.base_events':
+            context = frame.f_locals.get('context')
+            return context.get('task') if isinstance(context, dict) else None
+        frame = frame.f_back
+    return None
+
+
+_AIOICE_DIR = os.path.join(os.path.dirname(aioice.__file__), '')
+
+
+def _isAioiceTask(task):
+    """Whether the task's coroutine is aioice's: its code is in aioice's directory. Its code, not its frame: the garbage collector that
+    collects a pending task may have closed the coroutine first, and a closed one has no frame (some runs have one, some do not)."""
+    try:
+        return task.get_coro().cr_code.co_filename.startswith(_AIOICE_DIR)
+    except AttributeError:  # no task, or a coroutine that is not native (its code is not to read): ours to say
+        return False
+
+
 def _callbackOf(traceback):
     """The module of the callback that a traceback of asyncio's own handle (its `_run`) ends in: the first frame that is not asyncio's."""
     while traceback is not None:
@@ -218,7 +243,7 @@ def _callbackOf(traceback):
 
 
 class _AioiceLeak(logging.Filter):
-    """Drops three of asyncio's records, and only these three and only when they are aioice's: what a closed connection's TURN sends
+    """Drops four of asyncio's records, and only these four and only when they are aioice's: what a closed connection's TURN sends
     and a transaction's timer leave behind. aioice before 0.15 sends to its TURN server in tasks it does not keep (TurnTransport.sendto),
     and a connection closed while one is out (a link replaced by a newer offer, a dial given up) leaves it running: its retransmissions
     write to the closed socket (asyncio's 'socket.send() raised exception.', a WARNING for each write from the sixth, written from
@@ -226,7 +251,10 @@ class _AioiceLeak(logging.Filter):
     retrieved', an ERROR, written when the task is collected, whose error is aioice's). And a transaction's retry timer
     (Transaction.__retry) that fires after the close cancelled its future sets an error on a future that is done: asyncio's 'Exception
     in callback Transaction.__retry()', an ERROR with an InvalidStateError traceback whose callback, the first frame after asyncio's
-    own, is aioice's (0.15 returns when the future is done). None of the three says anything of a link."""
+    own, is aioice's (0.15 returns when the future is done). And the send tasks themselves, which nothing holds, are collected while
+    still pending (8 at once, live, after concurrent dials of one key): asyncio's 'Task was destroyed but it is pending!', an ERROR whose
+    task's coroutine is aioice's (`TurnClientMixin.send_data`). The same record of a task of ours, or of another library's, is said.
+    None of the four says anything of a link."""
 
     def filter(self, record):
         if record.levelno == logging.WARNING and record.msg == 'socket.send() raised exception.':
@@ -236,6 +264,8 @@ class _AioiceLeak(logging.Filter):
         if record.levelno == logging.ERROR and str(record.msg).startswith('Exception in callback') and record.exc_info:
             _, error, traceback = record.exc_info
             return not (isinstance(error, asyncio.InvalidStateError) and _isAioice(_callbackOf(traceback)))
+        if record.levelno == logging.ERROR and str(record.msg).startswith('Task was destroyed but it is pending!'):
+            return not _isAioiceTask(_taskOfRecord(sys._getframe()))
         return True
 
 
@@ -244,7 +274,7 @@ _aioiceLeak = _AioiceLeak()  # one, so that a second call does not stack another
 
 def quietLibraries():
     """What the libraries under a link write that says nothing of one. aioice writes about 19 INFO lines for each link (every
-    candidate, every check): its logger says warnings and up. And asyncio's three records of its TURN and timer leaks (`_AioiceLeak`), put on
+    candidate, every check): its logger says warnings and up. And asyncio's four records of its TURN and timer leaks (`_AioiceLeak`), put on
     only below aioice 0.15, where the leak is fixed: an image with the newer aioice runs this and changes nothing of asyncio's log,
     so this workaround is dead code there and goes with the image's move to Python 3.11. A version that cannot be read is
     taken as the newer."""

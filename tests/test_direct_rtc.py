@@ -6,6 +6,7 @@ loopback address alone, so no network and no interface is needed and a link come
 """
 import asyncio
 import json
+import os
 import struct
 import threading
 import time
@@ -137,10 +138,14 @@ import logging  # noqa: E402
 import satorineuron.direct_rtc as direct_rtc  # noqa: E402
 
 
+AIOICE = os.path.dirname(aioice.__file__)  # the directory aioice is installed in
+
+
 def inAioice(src):
-    """What `src` defines, run in a module named as aioice's are (`aioice.turn`): its frames are what the filter reads."""
+    """What `src` defines, run in a module named as aioice's are (`aioice.turn`) and from a file where aioice's is: its frames, and
+    its coroutines' code, are what the filter reads."""
     scope = {'__name__': 'aioice.turn'}
-    exec(compile(src, 'aioice/turn.py', 'exec'), scope)
+    exec(compile(src, os.path.join(AIOICE, 'turn.py'), 'exec'), scope)
     return scope
 
 
@@ -157,6 +162,10 @@ LATE = '''
 def late(future):
     future.set_exception(TransactionTimeout())
 '''
+WAITS = '''
+async def waits(future):
+    await future
+'''
 
 
 async def fires(callback):
@@ -167,6 +176,18 @@ async def fires(callback):
     future.cancel()
     loop.call_later(0, callback, future)
     await asyncio.sleep(0.05)
+
+
+async def abandoned(make, close=False):
+    """A task of the coroutine `make(future)` that is still pending when it is collected, as aioice 0.10's TURN send tasks are (nothing
+    holds them): asyncio writes its 'Task was destroyed but it is pending!'. The garbage collector may close the coroutine before it
+    gets to the task, and asyncio then names a coroutine without a frame; `close` makes it so."""
+    task = asyncio.ensure_future(make(asyncio.get_running_loop().create_future()))
+    await asyncio.sleep(0)  # to its wait
+    if close:
+        task.get_coro().close()
+    del task
+    gc.collect()
 
 
 @pytest.fixture
@@ -199,7 +220,9 @@ class TestQuietLibraries:
     """aioice 0.10 (the image's Python 3.10 cannot take the 0.15 that fixes it) leaves its TURN send tasks running when a connection
     closes: asyncio writes 'socket.send() raised exception.' for each task, then 'Task exception was never retrieved' ~60 s later; and a
     transaction's timer that fires after its future was cancelled by the close ends in 'Exception in callback Transaction.__retry()' with
-    an InvalidStateError traceback. All three are the library's, and say nothing of a link."""
+    an InvalidStateError traceback; and those send tasks, still pending when nothing holds them any more, are collected with asyncio's
+    'Task was destroyed but it is pending!' (8 at once, live, after concurrent dials of one key). All four are the library's, and say
+    nothing of a link."""
 
     async def test_aioice_says_only_warnings(self, quiet):
         logging.getLogger('aioice').setLevel(logging.NOTSET)
@@ -281,6 +304,38 @@ class TestQuietLibraries:
                          '    logging.getLogger("asyncio").error("Task exception was never retrieved")\n')
         scope['say']()  # an aioice frame, and the unread task's words, but no error of aioice's in the record
         assert [len(said(caplog, t)) for t in ('Exception in callback', 'Task was destroyed', 'Executing', 'Task exception was never')] == [1, 1, 1, 1]
+
+    @pytest.mark.parametrize('close', [False, True], ids=['coroutine alive', 'coroutine closed first'])
+    async def test_a_pending_task_of_aioice_that_is_destroyed_is_not_said(self, quiet, caplog, close):
+        quiet()
+        await abandoned(inAioice(WAITS)['waits'], close)
+        assert said(caplog, 'Task was destroyed') == []
+
+    @pytest.mark.parametrize('close', [False, True], ids=['coroutine alive', 'coroutine closed first'])
+    async def test_a_pending_task_of_ours_that_is_destroyed_is_said(self, quiet, caplog, close):  # also the control: the test does see the record
+        quiet()
+        scope = {'__name__': 'something.else'}
+        exec(compile(WAITS, 'else.py', 'exec'), scope)
+        await abandoned(scope['waits'], close)
+        [record] = said(caplog, 'Task was destroyed')
+        assert record.levelno == logging.ERROR and 'waits' in record.getMessage()
+
+    @pytest.mark.parametrize('where', [os.path.join(os.path.dirname(AIOICE), 'aiortc', 'rtcsctptransport.py'), AIOICE + '_extras/turn.py'],
+                             ids=['another library', 'a directory named as aioice'])
+    async def test_a_pending_task_of_another_library_that_is_destroyed_is_said(self, quiet, caplog, where):
+        quiet()
+        scope = {'__name__': 'aiortc.rtcsctptransport'}
+        exec(compile(WAITS, where, 'exec'), scope)
+        await abandoned(scope['waits'])
+        assert len(said(caplog, 'Task was destroyed')) == 1
+
+    async def test_a_pending_task_of_ours_that_waits_on_aioice_and_is_destroyed_is_said(self, quiet, caplog):
+        """aioice's coroutine is what the task awaits, not what the task is: it is our task."""
+        quiet()
+        ours = {'__name__': 'something.else', 'theirs': inAioice(WAITS)['waits']}
+        exec(compile('async def ours(future):\n    await theirs(future)\n', 'else.py', 'exec'), ours)
+        await abandoned(ours['ours'])
+        assert len(said(caplog, 'Task was destroyed')) == 1
 
     async def test_aioice_0_15_and_after_are_left_as_they_are(self, quiet, caplog, monkeypatch):
         """The leak is fixed there (and Python 3.11 is its floor): the filter is not even put on."""
