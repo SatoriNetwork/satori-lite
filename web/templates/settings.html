@@ -1576,14 +1576,12 @@
     }
 
     function directLinksHtml(direct, links) {
-        const line = directLinksLine(direct, links);
-        if (!line) return '';
+        if (!direct) return '';
         const rows = direct.on ? (links || []).map(l =>
             '<div class="set-direct-row"><span class="mono">' + esc(l.label) + '</span>' +
             '<span>' + (l.state === 'open' ? 'Open' : 'Connecting') + '</span>' +
-            (l.direction === 'in' || l.direction === 'out' ? '<span>' + (l.direction === 'in' ? 'Incoming' : 'Outgoing') + '</span>' : '') +
-            '</div>').join('') : '';
-        return '<div class="set-direct-line">' + esc(line) + '</div>' + rows;
+            '<span>' + (l.direction === 'in' ? 'Incoming' : 'Outgoing') + '</span></div>').join('') : '';
+        return '<div class="set-direct-line">' + esc(directLinksLine(direct, links)) + '</div>' + rows;
     }
 
     function renderDirectLinks(data) {
