@@ -206,8 +206,9 @@ def test_numbers_as_json_gives_them_where_javascript_has_one_number_type():
 
 def test_the_kinds_are_satorilibs():
     pytest.importorskip('nostr_sdk')
-    from satorilib.satori_nostr.models import KIND_DATASTREAM_ANNOUNCE as ANNOUNCE, KIND_DATASTREAM_DATA as DATA
-    assert (KIND_DATASTREAM_ANNOUNCE, KIND_DATASTREAM_DATA, KIND_SIGNAL) == (ANNOUNCE, DATA, 25050)
+    from satorilib.satori_nostr import models  # DIRECT_TAG is satorilib's alone: the neuron has no copy of it to pin
+    assert (KIND_DATASTREAM_ANNOUNCE, KIND_DATASTREAM_DATA, KIND_SIGNAL) == (
+        models.KIND_DATASTREAM_ANNOUNCE, models.KIND_DATASTREAM_DATA, models.KIND_SIGNAL)
 
 
 # --- 3. record: what a publisher keeps to serve ---------------------------------------------------------------------------
