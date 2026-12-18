@@ -285,7 +285,7 @@ Both are merged. The neuron connects to relays as needed for subscriptions and p
 ### Relays
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/network/relays` | List all relays (merged server + local) |
+| GET | `/api/network/relays` | `relays`: all relays, merged server + local, each with its `source` (`server`, `local`, `both`). Apart from them (a link is not a relay), `direct`: `{on, off}`, whether direct links are on and, if not, why (`off`: `config`, `no-webrtc`, `failed`, `starting`), and `links`: a row for each direct link, `{peer, label, direction, state}` (`direction` `out` or `in`, `state` `open` or `connecting`) |
 | POST | `/api/network/relay` | Add a relay URL to local DB |
 | DELETE | `/api/network/relay` | Remove a local relay |
 | GET | `/api/network/streams/relay` | Discover streams on a specific relay |
