@@ -836,10 +836,10 @@
                             <ul>
                                 <li>Follows the recent level of a stream, smoothing out its noise</li>
                                 <li>Used on a stream only where it has beaten the last value on that stream's own history</li>
-                                <li>Everywhere else the stream runs as Automatic</li>
+                                <li>Where it has not, the stream uses the daily pattern where that has beaten the last value, and the last value where it has not (Related streams and TimesFM are tried only on Automatic)</li>
                             </ul>
                             <div style="margin-top:0.6rem;padding-top:0.6rem;border-top:1px solid var(--border-color);font-size:0.74rem;color:var(--text-muted);">
-                                <strong style="color:var(--text-secondary);">Keep in mind:</strong> In tests on prices and hourly temperature it almost never beat the last value a day ahead, so expect nearly every stream to run as Automatic.
+                                <strong style="color:var(--text-secondary);">Keep in mind:</strong> In tests on the network's price and temperature streams, which are predicted a day ahead, it almost never beat the last value, so expect it to be used on few of them.
                             </div>
                         </div>
                         <!-- Shown only when the TimesFM dependency is installed (see loadAdapter). -->

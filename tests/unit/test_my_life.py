@@ -756,6 +756,38 @@ def test_the_automatic_card_says_beaten_the_last_value_once_and_then_that_it_use
     assert 'uses it only where it has beaten the last value on that stream\'s own history' in card
 
 
+def test_the_ets_card_says_what_a_stream_does_where_ets_has_not_won_and_that_the_other_extras_are_not_tried():
+    """The card said 'Everywhere else the stream runs as Automatic'. It does not: with ETS chosen in Settings the stream is
+    not on Automatic (StreamModel._automatic), so where ETS has not won it forecasts with the daily pattern, or the last
+    value where that has not won either (_forecaster), and the other extras (Related streams, TimesFM) are not tried:
+    _tryExtras and _usesExtra need _automatic()."""
+    from satoriengine.veda.adapters import ETSAdapter, StarterAdapter, XgbAdapter
+    from satoriengine.veda.engine import AUTO_EXTRAS, StreamModel
+    model = StreamModel()
+    model.preferredAdapters = [ETSAdapter, XgbAdapter, StarterAdapter]            # ETS chosen in Settings
+    assert not model._automatic()
+    labels = class_labels()
+    others = {a.__name__ for a in AUTO_EXTRAS} - {'ETSAdapter'}
+    assert others <= {'NeighboursAdapter', 'TimesFmAdapter'}                   # the two the card names are all there are
+    card = a_card('adapterCardEts')
+    assert 'runs as Automatic' not in card and 'Everywhere else' not in card
+    assert ('Where it has not, the stream uses the daily pattern where that has beaten the last value, and the last value '
+            'where it has not') in card
+    assert f"({labels['NeighboursAdapter']} and {labels['TimesFmAdapter']} are tried only on Automatic)" in card
+
+
+def test_the_ets_card_gives_what_ets_was_tested_on_and_not_every_stream():
+    """'In tests on prices and hourly temperature it almost never beat the last value a day ahead' is of the network's price
+    and temperature streams, which are predicted CENTRAL_HORIZON_SECONDS ahead: a private stream has no horizon (its next
+    value is predicted), and was not what was tested."""
+    from satoriengine.veda.engine import CENTRAL_HORIZON_SECONDS
+    assert CENTRAL_HORIZON_SECONDS == 24 * 3600
+    card = a_card('adapterCardEts')
+    assert ("In tests on the network's price and temperature streams, which are predicted a day ahead, it almost never beat "
+            "the last value, so expect it to be used on few of them") in card
+    assert 'expect nearly every stream' not in card and 'on prices and hourly temperature' not in card
+
+
 def test_the_automatic_card_names_what_it_tries_in_the_engines_order_and_my_lifes_words(browser):
     """The card said Automatic tries ETS and then TimesFM, when the engine tries ETS, Neighbours, TimesFM (engine.AUTO_EXTRAS,
     in that order): each is named in My life's words for it (my_life.MADE_WITH), in the engine's order. Where torch is not
