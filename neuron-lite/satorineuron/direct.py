@@ -365,6 +365,7 @@ class Direct:
         self._offers = {}  # sender -> [when each offer arrived]
         self._offered = 0  # the offers taken on so far (a link's `n`)
         self._incoming = {}  # sender -> _Link
+        self._answering = {}  # sender -> the offers of it being answered now: they hold a place of maxIn before their link is in _incoming
         self._kept = {}  # event id -> event: what we published of our own streams, oldest first
 
     # -- the seam ---------------------------------------------------------------------------------------------------------
@@ -531,8 +532,18 @@ class Direct:
         self._offers[peer] = [*times, self.now()]
         if len(self._offers) > 500:
             del self._offers[next(iter(self._offers))]
-        if len([k for k in self._incoming if k != peer]) >= self.maxIn:
+        if len({*self._incoming, *self._answering} - {peer}) >= self.maxIn:  # a link is in _incoming only once its gathering is done
             return
+        self._answering[peer] = self._answering.get(peer, 0) + 1  # (no await since the check: offers that come at once are counted one by one)
+        try:
+            await self._answerOffer(peer, m)
+        finally:
+            if self._answering[peer] > 1:
+                self._answering[peer] -= 1
+            else:
+                del self._answering[peer]
+
+    async def _answerOffer(self, peer, m):
         self._offered += 1
         n = self._offered
         servers = await self.iceServers()
