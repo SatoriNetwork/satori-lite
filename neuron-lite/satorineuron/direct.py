@@ -333,8 +333,8 @@ class _Pipe:
 
 
 class _Link:
-    def __init__(self, peer, pc, since, n=0):
-        self.peer, self.pc, self.since = peer, pc, since
+    def __init__(self, peer, pc, n=0):
+        self.peer, self.pc = peer, pc
         self.n = n  # its offer's place among the offers taken on (Direct._offered): of two links of one key, the later offer's is the link
         self.channel = None
         self.subs = {}  # subscription id -> _Sub
@@ -375,8 +375,8 @@ class Direct:
         return list(self._kept.values())
 
     def incoming(self):
-        """The links others made to us: [{peer, state, since}]. Read from the web thread too: over a copy of the table."""
-        return [{'peer': l.peer, 'state': l.state, 'since': l.since} for l in list(self._incoming.values())]
+        """The links others made to us: [{peer, state}]. Read from the web thread too: over a copy of the table."""
+        return [{'peer': l.peer, 'state': l.state} for l in list(self._incoming.values())]
 
     def stop(self):
         for l in list(self._incoming.values()):
@@ -537,7 +537,7 @@ class Direct:
         if not servers:
             return
         pc = self.RTCPeerConnection({'iceServers': servers})
-        link = _Link(peer, pc, self._t(), n)
+        link = _Link(peer, pc, n)
         try:
             adopted = asyncio.get_running_loop().create_future()
             adopted.add_done_callback(lambda f: f.cancelled() or f.exception())

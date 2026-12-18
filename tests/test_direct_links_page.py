@@ -19,7 +19,6 @@ import re
 import shutil
 import subprocess
 import sys
-import time
 from types import SimpleNamespace
 from unittest import mock
 
@@ -53,7 +52,7 @@ def out(peer, state):
 
 def incoming(neuron, peer, state):
     """A link a peer made to this neuron's Direct, in this state."""
-    link = _Link(peer, pc=mock.Mock(), since=int(time.time()))
+    link = _Link(peer, pc=mock.Mock())
     link.state = state
     neuron._direct._incoming[peer] = link
 
