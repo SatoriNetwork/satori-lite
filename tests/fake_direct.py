@@ -60,6 +60,7 @@ def fakeRTC():
             super().__init__()
             self.label = label
             self.readyState = 'connecting'
+            self.bufferedAmount = 0  # aiortc's: bytes queued, not yet sent (a test sets it for a peer that does not read)
             self.sent = []
             self.other = None
 

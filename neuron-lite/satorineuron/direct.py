@@ -37,7 +37,7 @@ What is handed in (the shape of aiortc's, which direct_rtc.py gives; the tests' 
                                 setLocalDescription(d) / setRemoteDescription(d) with d.type and d.sdp, iceGatheringState,
                                 connectionState, localDescription, events through .on(name, fn) ('icegatheringstatechange',
                                 'connectionstatechange', 'datachannel'), and a synchronous close()
-    a data channel              label, readyState, send(str), close(), events 'open', 'message', 'close' through .on(name, fn)
+    a data channel              label, readyState, bufferedAmount, send(str), close(), events 'open', 'message', 'close' through .on(name, fn)
     central()                   an object with an async ice() -> {'ice_servers': [...], 'ttl': seconds}
     signEvent(template, secret) -> a signed event dict; verifyEvent(event) -> bool;
     nip04Encrypt(secret, peer, text) -> str; nip04Decrypt(secret, peer, text) -> str (raises when it cannot)
@@ -594,10 +594,12 @@ class Direct:
 
     # -- the relay half ---------------------------------------------------------------------------------------------------
 
-    @staticmethod
-    def _reply(link, msg):
-        if link.channel is not None and link.channel.readyState == 'open':
-            link.channel.send(json.dumps(msg, separators=(',', ':')))
+    def _reply(self, link, msg):
+        if link.state == 'closed' or link.channel is None or link.channel.readyState != 'open':
+            return
+        if link.channel.bufferedAmount > MAX_BUFFERED:  # a peer that does not read: what we queue for it is ours to hold, REQ after REQ
+            return self._gone(link)
+        link.channel.send(json.dumps(msg, separators=(',', ':')))
 
     def _stopLink(self, link):
         """Whatever runs for a link ends: its worker, its timers, its websocket to the relay."""
