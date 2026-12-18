@@ -139,7 +139,6 @@ class TestInit:
         assert isinstance(d, Direct)
         assert d.key == Key(neuron._networkSecretHex, neuron.nostrPubkey)
         assert d._send == neuron._networkSignal
-        assert d.supported  # aiortc's peer connection, from direct_rtc's seam
 
     async def test_with_the_flag_off_there_is_none(self, neuron):
         direct_links(False)

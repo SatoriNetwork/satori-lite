@@ -5,7 +5,6 @@ are handed in (the peer connection, the four crypto functions) and the defaults 
 
     d = Direct(key=Key(secret, pubkey), central=..., RTCPeerConnection=..., publish=..., now=..., onChange=...,
                relay=..., withheld=...)
-    d.supported                     a peer connection was given
     await d.iceServers()            central's STUN and TURN servers (central().ice()), or None: no new link this pass
     await d.dial(pubkey)            an offer through the relays -> the open data channel "nostr"
     d.filters()                     the REQ filter that brings the setup messages: kind 25050 with #p = us, since now
@@ -347,7 +346,7 @@ class _Link:
 
 
 class Direct:
-    def __init__(self, key, central, RTCPeerConnection=None, now=time.time, publish=None, onChange=lambda: None,
+    def __init__(self, key, central, RTCPeerConnection, now=time.time, publish=None, onChange=lambda: None,
                  signEvent=signEvent, verifyEvent=verifyEvent, nip04Encrypt=nip04Encrypt, nip04Decrypt=nip04Decrypt,
                  gatherMs=5000, answerMs=20_000, openMs=15_000, maxIn=16, offersPer=6, offerWindowS=600, skewS=120,
                  keepMax=1000, keepPerStream=50, subsPerLink=20, relay=lambda: None, withheld=None, pipeS=3):
@@ -368,10 +367,6 @@ class Direct:
         self._kept = {}  # event id -> event: what we published of our own streams, oldest first
 
     # -- the seam ---------------------------------------------------------------------------------------------------------
-
-    @property
-    def supported(self):
-        return bool(self.RTCPeerConnection)
 
     def filters(self):
         return [{'kinds': [KIND_SIGNAL], '#p': [self.key.pubkey], 'since': self._started}]
@@ -445,8 +440,6 @@ class Direct:
 
     async def dial(self, peer):
         """An offer through the relays -> the open data channel (a dial that fails closes its connection and raises)."""
-        if not self.RTCPeerConnection:
-            raise RuntimeError('This system has no WebRTC.')
         if not (isinstance(peer, str) and HEX64.fullmatch(peer)):
             raise ValueError('A link is made to a Nostr pubkey.')
         servers = await self.iceServers()
@@ -501,7 +494,7 @@ class Direct:
     async def onSignal(self, e):
         """A setup message from a relay: anything malformed, not for us, stale, repeated or failing verification is dropped."""
         try:
-            if (not isinstance(e, dict) or e.get('kind') != KIND_SIGNAL or not self.RTCPeerConnection or e.get('pubkey') == self.key.pubkey
+            if (not isinstance(e, dict) or e.get('kind') != KIND_SIGNAL or e.get('pubkey') == self.key.pubkey
                     or not self._fresh(e) or self._seen.has(e.get('id')) or not isinstance(e.get('tags'), list)
                     or not any(_isTag(x) and len(x) > 1 and x[0] == 'p' and x[1] == self.key.pubkey for x in e['tags'])
                     or not self.verifyEvent(e)):

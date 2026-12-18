@@ -365,7 +365,7 @@ class TestCopiesFromRealClients:
         from satorilib.satori_nostr.models import DatastreamMetadata
         keys = Keys.generate()
         secret, pub = keys.secret_key().to_hex(), keys.public_key().to_hex()
-        d = Direct(key=Key(secret, pub), central=lambda: None)
+        d = Direct(key=Key(secret, pub), central=lambda: None, RTCPeerConnection=fakeRTC().RTCPeerConnection)
         clients = []
         for i in range(n):
             c = SatoriNostr(SatoriNostrConfig(keys=secret, relay_urls=[f'wss://relay{i}.test'], follow_public=False, direct=True))
@@ -838,22 +838,6 @@ class TestSetup:
             await a.dial(b.key.pubkey)
         assert rtc.made[0].closed
 
-    async def test_a_system_without_webrtc_takes_no_links(self, realnet, clock):
-        net = realnet
-        sent = []
-
-        async def send(ev):
-            sent.append(ev)
-            return 1
-        d = Direct(key=net.newKey(), central=lambda: Ice(), RTCPeerConnection=None, now=clock, publish=send)
-        assert d.supported is False
-        with pytest.raises(RuntimeError):
-            await d.dial('f' * 64)
-        offer = net.offer(net.newKey(), d.key.pubkey)
-        made = len(net.rtc.made)
-        await d.onSignal(offer)
-        assert sent == [] and d.incoming() == [] and len(net.rtc.made) == made
-
     async def test_a_bad_answer_is_ignored_another_senders_with_the_right_session_a_wrong_session_not_for_us_not_signed_stale(self, realnet, rtc, clock):
         net = realnet
         a, b = net.party(answerMs=1500), net.party()  # the bad answers all reach it before it times out
@@ -1059,6 +1043,6 @@ def test_importing_direct_needs_neither_nostr_sdk_nor_aiortc():
     import sys
     here = Path(direct.__file__).resolve().parent.parent  # neuron-lite
     code = (f"import sys; sys.path.insert(0, {str(here)!r}); sys.modules['nostr_sdk'] = None; sys.modules['aiortc'] = None; "
-            "import satorineuron.direct as d; d.Direct(key=d.Key('a', 'b'), central=lambda: None)")
+            "import satorineuron.direct as d; d.Direct(key=d.Key('a', 'b'), central=lambda: None, RTCPeerConnection=object)")
     r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=120, env={**__import__('os').environ})
     assert r.returncode == 0, r.stderr

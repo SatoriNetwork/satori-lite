@@ -179,7 +179,7 @@ async def world(neuron, keys, realnet, rtc, strfry, clock, monkeypatch, agent, t
     h.market = SimpleNamespace(listing=lambda stream: None, deliver=mock.AsyncMock(return_value=True))
     h._networkLoop = asyncio.get_running_loop()
     h._networkDirectInit()
-    assert h._direct is not None and h._direct.supported and h._direct.withheld is not None
+    assert h._direct is not None and h._direct.withheld is not None
     realnet.parties[h.nostrPubkey] = h._direct
     relay = Relay(strfry, realnet.parties, realnet.tasks)
     client = client_of(keys, relay, on_signal=h._direct.onSignal, record=h._direct.record)
