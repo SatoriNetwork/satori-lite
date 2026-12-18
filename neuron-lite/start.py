@@ -876,6 +876,10 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self._directOff = 'config'
         if not self._directLinks():
             return
+        if str(config.get().get('logging level', 'info')).lower() != 'debug':
+            # aioice writes about 19 INFO lines for each link (every candidate, every check); a link's own line is direct.py's
+            import logging as stdlib_logging
+            stdlib_logging.getLogger('aioice').setLevel(stdlib_logging.WARNING)
         try:
             from satorineuron.direct import Direct, Key
             from satorineuron.direct_rtc import seam

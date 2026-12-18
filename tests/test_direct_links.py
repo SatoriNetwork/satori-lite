@@ -20,6 +20,7 @@ no longer followed; the backoff after a drop; every link closed in the loop's fi
 import asyncio
 import importlib.util
 import json
+import logging
 import os
 import re
 import sys
@@ -161,6 +162,25 @@ class TestInit:
         monkeypatch.setattr('satorineuron.direct.Direct', mock.Mock(side_effect=RuntimeError('no')))
         neuron._networkDirectInit()
         assert neuron._direct is None
+
+    @pytest.fixture
+    def aioice(self):
+        """aioice's logger, as the process has it (unset), and put back."""
+        logger = logging.getLogger('aioice')
+        was = logger.level
+        logger.setLevel(logging.NOTSET)
+        yield logger
+        logger.setLevel(was)
+
+    async def test_aioice_says_only_warnings_at_the_neurons_level_of_info(self, neuron, aioice):
+        """aioice writes about 19 INFO lines for each link (every candidate, every check); the link's own line is direct.py's."""
+        neuron._networkDirectInit()
+        assert aioice.level == logging.WARNING and not aioice.isEnabledFor(logging.INFO)
+
+    async def test_aioice_is_left_as_it_is_when_the_config_asks_for_debug(self, neuron, aioice):
+        start.config.get.return_value = {'logging level': 'debug'}
+        neuron._networkDirectInit()
+        assert aioice.level == logging.NOTSET
 
     async def test_the_ice_servers_are_centrals_asked_off_the_loop(self, neuron):
         neuron._networkDirectInit()
