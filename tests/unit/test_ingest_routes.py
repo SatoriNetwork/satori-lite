@@ -9,6 +9,7 @@ shows no Predict button for it.
 import base64
 import io
 import json
+import re
 import urllib.parse
 from types import SimpleNamespace
 from unittest import mock
@@ -172,6 +173,65 @@ def test_the_pub_sub_page_has_the_screen_by_the_data_sources(client):
     for part in ('ingestQr', 'ingestOpenLink', 'ingestUsername', 'ingestPassword'):
         assert f'id="{part}"' in page
     assert 'Show my code' in page
+
+
+APP_STORE = 'https://apps.apple.com/app/id692424691'                          # OwnTracks, where owntracks.org links it
+GOOGLE_PLAY = 'https://play.google.com/store/apps/details?id=org.owntracks.android'
+
+
+@pytest.fixture
+def panel(client):
+    """The 'Show my code' panel of the Pub/Sub page, as served."""
+    page = client.get('/p2p').get_data(as_text=True)
+    return page[page.index('id="ingestPanel"'):page.index('<!-- /ingestPanel -->')]
+
+
+def _anchors(html):
+    """Each <a> of `html`: (its attributes as a dict, its text)."""
+    from html.parser import HTMLParser
+
+    class Anchors(HTMLParser):
+        found, open_ = [], None
+
+        def handle_starttag(self, tag, attrs):
+            if tag == 'a':
+                self.open_ = (dict(attrs), [])
+                self.found.append(self.open_)
+
+        def handle_data(self, data):
+            if self.open_:
+                self.open_[1].append(data)
+
+        def handle_endtag(self, tag):
+            if tag == 'a':
+                self.open_ = None
+
+    parser = Anchors()
+    parser.found = []
+    parser.feed(html)
+    return [(attrs, ''.join(text).strip()) for attrs, text in parser.found]
+
+
+def test_the_panel_says_where_to_get_owntracks_with_a_link_to_each_store(panel):
+    links = {attrs['href']: (attrs, text) for attrs, text in _anchors(panel) if attrs.get('href', '').startswith('http')}
+    assert set(links) == {APP_STORE, GOOGLE_PLAY}
+    assert links[APP_STORE][1] == 'App Store' and links[GOOGLE_PLAY][1] == 'Google Play'
+
+
+def test_a_store_link_opens_beside_the_page_and_hands_it_nothing(panel):
+    """The page holds the code, in a window the person is in the middle of: a link away must not take it, nor reach it."""
+    stores = [attrs for attrs, _ in _anchors(panel) if attrs.get('href', '').startswith('http')]
+    assert len(stores) == 2
+    for attrs in stores:
+        assert attrs.get('target') == '_blank' and 'noopener' in attrs.get('rel', '').split()
+
+
+def test_the_panel_says_the_points_show_in_about_a_minute_and_then_in_my_life(panel):
+    text = ' '.join(re.sub(r'<[^>]+>', ' ', panel).split())
+    assert 'about a minute' in text
+    assert text.index('about a minute') < text.index('My life')
+    mine = [attrs for attrs, words in _anchors(panel) if words == 'My life']
+    assert len(mine) == 1 and mine[0]['href'] == '/my-life'
 
 
 def test_a_new_code_is_a_separate_button_that_says_it_cuts_off_every_phone_set_up_before(client):

@@ -423,6 +423,9 @@ cuts out of the rendered page and runs in node.
   changes nothing. The answer's `tz_taken: true` reloads the publications (a stream that was on UTC is on the person's
   zone now and its line says so); `false` shows `This neuron does not know your browser's time zone (X), so your days
   stay as they were.` in the panel, beside the code, which is shown as always.
+  The panel's text names where to get OwnTracks (links to the App Store and Google Play, opened in a new tab with
+  `rel="noopener"`), says its points show in about a minute (the neuron asks for a new code's points each minute), and
+  links to My life, where they then are.
 
 Its values table is the existing one (its Published At is the window end, for a derived stream). My life
 (`/my-life`) does not date a derived stream's latest value by that stamp, which reads as the next day: the stream's entry
