@@ -101,9 +101,20 @@ class RtcPeerConnection:
     def silent(self):
         """Whether the peer stopped answering: aioice's consent check (RFC 7675, a request every few seconds and six lost in a row) failed
         and closed the ICE connection, which this side had not. Read when the data channel closes. A peer that closes the channel or the
-        connection, even with only its DTLS close and no word over SCTP, has not closed the ICE connection when the channel closes."""
+        connection, even with only its DTLS close and no word over SCTP, has not closed the ICE connection when the channel closes.
+
+        What it reads is the consent check's own mark, not the connection's `_closed`. aioice's `query_consent` sets the connection's
+        `_query_consent_task` to None before it calls `close()` (aioice 0.10.2, ice.py; unchanged in 0.15), and every other close
+        leaves the task it cancelled: a consent task that is gone from a connection that did connect (a pair was nominated, which
+        stays in the check list) is the consent's end. `_closed` is the last thing `close()` sets, after each protocol has closed,
+        and a TURN allocation's close is a round trip to the server that deletes it; in 0.10 the channel closes as the first protocol
+        is lost, so with TURN in the ICE list `_closed` was still False when this was read, and a link of a peer that had gone was
+        said to be closed by it."""
         sctp = self._pc.sctp
-        return not self._closed and sctp is not None and sctp.transport.transport.iceGatherer._connection._closed
+        if self._closed or sctp is None:
+            return False
+        connection = sctp.transport.transport.iceGatherer._connection
+        return connection._query_consent_task is None and any(pair.nominated for pair in connection._check_list)
 
     def on(self, name, fn=None):
         return self._pc.on(name, fn) if fn else self._pc.on(name)
@@ -183,30 +194,48 @@ def _aioiceVersion():
         return None
 
 
+def _isAioice(module):
+    return module == 'aioice' or module.startswith('aioice.')
+
+
 def _fromAioice(frame):
     """Whether a frame of aioice is on the stack that `frame` ends."""
     while frame is not None:
-        module = frame.f_globals.get('__name__', '')
-        if module == 'aioice' or module.startswith('aioice.'):
+        if _isAioice(frame.f_globals.get('__name__', '')):
             return True
         frame = frame.f_back
     return False
 
 
+def _callbackOf(traceback):
+    """The module of the callback that a traceback of asyncio's own handle (its `_run`) ends in: the first frame that is not asyncio's."""
+    while traceback is not None:
+        module = traceback.tb_frame.f_globals.get('__name__', '')
+        if module != 'asyncio' and not module.startswith('asyncio.'):
+            return module
+        traceback = traceback.tb_next
+    return ''
+
+
 class _AioiceLeak(logging.Filter):
-    """Drops two of asyncio's records, and only these two and only when they are aioice's: what a closed connection's TURN sends
-    leave behind. aioice before 0.15 sends to its TURN server in tasks it does not keep (TurnTransport.sendto), and a connection
-    closed while one is out (a link replaced by a newer offer, a dial given up) leaves it running: its retransmissions write to
-    the closed socket (asyncio's 'socket.send() raised exception.', a WARNING for each write from the sixth, written from aioice's
-    own frame), and about a minute later it ends in aioice's TransactionTimeout that nobody reads ('Task exception was never
-    retrieved', an ERROR, written when the task is collected, whose error is aioice's). Neither says anything of a link."""
+    """Drops three of asyncio's records, and only these three and only when they are aioice's: what a closed connection's TURN sends
+    and a transaction's timer leave behind. aioice before 0.15 sends to its TURN server in tasks it does not keep (TurnTransport.sendto),
+    and a connection closed while one is out (a link replaced by a newer offer, a dial given up) leaves it running: its retransmissions
+    write to the closed socket (asyncio's 'socket.send() raised exception.', a WARNING for each write from the sixth, written from
+    aioice's own frame), and about a minute later it ends in aioice's TransactionTimeout that nobody reads ('Task exception was never
+    retrieved', an ERROR, written when the task is collected, whose error is aioice's). And a transaction's retry timer
+    (Transaction.__retry) that fires after the close cancelled its future sets an error on a future that is done: asyncio's 'Exception
+    in callback Transaction.__retry()', an ERROR with an InvalidStateError traceback whose callback, the first frame after asyncio's
+    own, is aioice's (0.15 returns when the future is done). None of the three says anything of a link."""
 
     def filter(self, record):
         if record.levelno == logging.WARNING and record.msg == 'socket.send() raised exception.':
             return not _fromAioice(sys._getframe())
         if record.levelno == logging.ERROR and str(record.msg).startswith('Task exception was never retrieved') and record.exc_info:
-            module = type(record.exc_info[1]).__module__
-            return not (module == 'aioice' or module.startswith('aioice.'))
+            return not _isAioice(type(record.exc_info[1]).__module__)
+        if record.levelno == logging.ERROR and str(record.msg).startswith('Exception in callback') and record.exc_info:
+            _, error, traceback = record.exc_info
+            return not (isinstance(error, asyncio.InvalidStateError) and _isAioice(_callbackOf(traceback)))
         return True
 
 
@@ -215,7 +244,7 @@ _aioiceLeak = _AioiceLeak()  # one, so that a second call does not stack another
 
 def quietLibraries():
     """What the libraries under a link write that says nothing of one. aioice writes about 19 INFO lines for each link (every
-    candidate, every check): its logger says warnings and up. And asyncio's two records of its TURN leak (`_AioiceLeak`), put on
+    candidate, every check): its logger says warnings and up. And asyncio's three records of its TURN and timer leaks (`_AioiceLeak`), put on
     only below aioice 0.15, where the leak is fixed: an image with the newer aioice runs this and changes nothing of asyncio's log,
     so this workaround is dead code there and goes with the image's move to Python 3.11. A version that cannot be read is
     taken as the newer."""

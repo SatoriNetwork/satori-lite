@@ -6,6 +6,7 @@ loopback address alone, so no network and no interface is needed and a link come
 """
 import asyncio
 import json
+import struct
 import threading
 import time
 from types import SimpleNamespace
@@ -152,6 +153,20 @@ RAISE = '''
 async def timeout():
     raise TransactionTimeout()
 '''
+LATE = '''
+def late(future):
+    future.set_exception(TransactionTimeout())
+'''
+
+
+async def fires(callback):
+    """A timer of the loop's that runs `callback(future)` on a future that is already done (cancelled: the close of the transaction that
+    owned it), as aioice 0.10's Transaction.__retry does when it fires late. asyncio writes what it raises, as it does of any callback."""
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+    future.cancel()
+    loop.call_later(0, callback, future)
+    await asyncio.sleep(0.05)
 
 
 @pytest.fixture
@@ -182,8 +197,9 @@ def said(caplog, text):
 
 class TestQuietLibraries:
     """aioice 0.10 (the image's Python 3.10 cannot take the 0.15 that fixes it) leaves its TURN send tasks running when a connection
-    closes: asyncio writes 'socket.send() raised exception.' for each task, then 'Task exception was never retrieved' ~60 s later.
-    Both are the library's, and say nothing of a link."""
+    closes: asyncio writes 'socket.send() raised exception.' for each task, then 'Task exception was never retrieved' ~60 s later; and a
+    transaction's timer that fires after its future was cancelled by the close ends in 'Exception in callback Transaction.__retry()' with
+    an InvalidStateError traceback. All three are the library's, and say nothing of a link."""
 
     async def test_aioice_says_only_warnings(self, quiet):
         logging.getLogger('aioice').setLevel(logging.NOTSET)
@@ -224,6 +240,37 @@ class TestQuietLibraries:
         del task
         gc.collect()
         assert len(said(caplog, 'Task exception was never retrieved')) == 1
+
+    async def test_a_timer_of_aioice_that_ends_in_an_error_on_a_future_already_done_is_not_said(self, quiet, caplog):
+        quiet()
+        scope = inAioice(LATE)
+        scope['TransactionTimeout'] = stun.TransactionTimeout
+        await fires(scope['late'])
+        assert said(caplog, 'Exception in callback') == []
+
+    async def test_the_same_timer_of_anything_else_is_said(self, quiet, caplog):  # also the control: the test does see the record
+        quiet()
+        scope = {'__name__': 'something.else', 'TransactionTimeout': stun.TransactionTimeout}
+        exec(compile(LATE, 'else.py', 'exec'), scope)
+        await fires(scope['late'])
+        [record] = said(caplog, 'Exception in callback')
+        assert record.exc_info[0] is asyncio.InvalidStateError
+
+    async def test_a_callback_of_ours_that_fails_in_a_call_into_aioice_is_said(self, quiet, caplog):
+        """An aioice frame is in its traceback, but the callback is ours: it is our error."""
+        quiet()
+        scope = inAioice(LATE)
+        scope['TransactionTimeout'] = stun.TransactionTimeout
+        ours = {'__name__': 'something.else', 'late': scope['late']}
+        exec(compile('def callback(future):\n    late(future)\n', 'else.py', 'exec'), ours)
+        await fires(ours['callback'])
+        assert len(said(caplog, 'Exception in callback')) == 1
+
+    async def test_another_error_of_a_timer_of_aioice_is_said(self, quiet, caplog):
+        quiet()
+        scope = inAioice('def tick(future):\n    raise ValueError("a bug")\n')
+        await fires(scope['tick'])
+        assert len(said(caplog, 'Exception in callback')) == 1
 
     async def test_every_other_record_of_asyncio_is_said_aioice_frame_and_error_or_not(self, quiet, caplog):
         quiet()
@@ -284,8 +331,9 @@ async def stunPort(monkeypatch):
 class Peers:
     """Two parties over fake relays (what one publishes, the other's onSignal gets), real aiortc and real NIP-04 and signatures."""
 
-    def __init__(self, port, **seamArgs):
+    def __init__(self, port, turn=None, **seamArgs):
         self.pcs = []
+        self.turn = turn  # a FakeTurn, or none
         self.parties = {}
         self.sent = []
         make = seam(**seamArgs)['RTCPeerConnection']
@@ -299,7 +347,11 @@ class Peers:
         self.tasks = []
 
     async def ice(self):
-        return {'ice_servers': [{'urls': [f'stun:127.0.0.1:{self.port}']}], 'ttl': 3600}
+        servers = [{'urls': [f'stun:127.0.0.1:{self.port}']}]
+        if self.turn is not None:  # as Central lists it: udp first, and the wrapper puts tcp first
+            servers.append({'urls': [f'turn:127.0.0.1:{self.turn.port}?transport=udp', f'turn:127.0.0.1:{self.turn.port}?transport=tcp'],
+                            'username': 'u', 'credential': 'c'})
+        return {'ice_servers': servers, 'ttl': 3600}
 
     def party(self, key=None, **limits):
         """A party with a key of its own, or `key` (a Key: a neuron that restarted keeps its key; the one it was is `stop()`ped)."""
@@ -335,6 +387,79 @@ async def peers(stunPort):
     p = Peers(stunPort)
     yield p
     await p.close()
+
+
+class FakeTurn:
+    """A TURN server (RFC 8656) as far as a link needs one, on the loopback and over tcp (the transport the wrapper puts first):
+    it allocates, deletes an allocation, and answers the permissions and channels asked of it. It relays nothing, and answers
+    without a login (a real one challenges first). `delay` is how long a REFRESH waits for its answer: the round trip aioice
+    makes to delete an allocation (to a TURN server across the internet, not next door)."""
+
+    def __init__(self, delay=0):
+        self.delay = delay
+        self.allocated = 0
+        self.deleted = 0
+        self.writers = []
+
+    async def start(self):
+        self.server = await asyncio.start_server(self.serve, '127.0.0.1', 0)
+        self.port = self.server.sockets[0].getsockname()[1]
+
+    async def serve(self, reader, writer):
+        self.writers.append(writer)
+        try:
+            while True:
+                head = await reader.readexactly(4)
+                kind, length = struct.unpack('!HH', head)
+                length += stun.padding_length(length)
+                if kind & 0xC000 == 0x4000:  # channel data: nothing is relayed
+                    await reader.readexactly(length)
+                    continue
+                message = stun.parse_message(head + await reader.readexactly(16 + length))
+                self.answer(message, writer)
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+
+    def answer(self, message, writer):
+        attributes = {}
+        if message.message_method == stun.Method.ALLOCATE:
+            self.allocated += 1
+            attributes = {'LIFETIME': 600, 'XOR-MAPPED-ADDRESS': writer.get_extra_info('peername'), 'XOR-RELAYED-ADDRESS': ('127.0.0.1', 9)}
+        elif message.message_method == stun.Method.REFRESH:
+            self.deleted += message.attributes.get('LIFETIME') == 0
+            attributes = {'LIFETIME': message.attributes.get('LIFETIME', 600)}
+        elif message.message_method not in (stun.Method.CREATE_PERMISSION, stun.Method.CHANNEL_BIND):
+            return
+        response = stun.Message(message.message_method, stun.Class.RESPONSE, message.transaction_id)
+        response.attributes.update(attributes)
+        asyncio.get_running_loop().call_later(self.delay if message.message_method == stun.Method.REFRESH else 0,
+                                              lambda: None if writer.is_closing() else writer.write(bytes(response)))
+
+    def stop(self):
+        self.server.close()
+        for writer in self.writers:
+            writer.close()
+
+
+@pytest.fixture
+async def peersWithTurn(stunPort):
+    """Peers whose ICE list has a TURN server too (the test's own, `.turn`): each connection makes an allocation on it."""
+    turn = FakeTurn(delay=0.3)
+    await turn.start()
+    p = Peers(stunPort, turn=turn)
+    yield p
+    await p.close()
+    turn.stop()
+
+
+@pytest.fixture
+def aioice010Close(monkeypatch):
+    """How aioice 0.10 (the image's) ends a connection, on the test venv's aioice 0.15: `recv()` ends as soon as any one of the
+    connection's protocols is lost, while close() goes on to the others (a TURN allocation's is a round trip to the server, which
+    deletes it) and sets `_closed` last: the data channel closes while the connection is not yet `_closed`. 0.15 ends `recv()` after
+    the last protocol and sets `_closed` in that same step. On the image's own aioice this does nothing."""
+    if (direct_rtc._aioiceVersion() or (0, 15)) >= (0, 15):
+        monkeypatch.setattr(aioice.ice.Connection, 'protocol_lost', lambda self, protocol: self._queue.put_nowait(None))
 
 
 def signed(party, kind, d, content, at):
@@ -469,6 +594,20 @@ class TestHowALinkEnds:
         assert direct.link_label(follower.key.pubkey) in line and 'the peer stopped answering' in line
         assert silent == [True]
 
+    async def test_a_peer_that_stopped_answering_is_said_so_with_a_turn_server_in_the_ice_list_too(self, peersWithTurn, aioice010Close, caplog, monkeypatch):
+        """Closing a connection that has a TURN allocation takes a round trip to the server (it deletes the allocation), and the data
+        channel closes before that is done: aioice has not set `_closed` yet when the channel's close is read (live, 2026-12-18: with
+        TURN in the ICE list the publisher said 'the channel closed' for a follower whose network was cut, without it 'the peer
+        stopped answering')."""
+        follower, publisher, channel, link, silent = await self.up(peersWithTurn, caplog, monkeypatch)
+        assert peersWithTurn.turn.allocated == 2  # both connections made one: this is the TURN case
+        self.killed(peersWithTurn.pcs[0])
+        await until(lambda: link.state == 'closed', 20)
+        [line] = self.told(caplog)
+        assert direct.link_label(follower.key.pubkey) in line and 'the peer stopped answering' in line
+        assert silent == [True]
+        await until(lambda: peersWithTurn.turn.deleted >= 1)  # and the allocation was deleted after: the close ran to its end
+
     async def test_a_peer_that_closed_the_channel_is_said_so_and_is_not_silent(self, peers, caplog, monkeypatch):
         follower, publisher, channel, link, silent = await self.up(peers, caplog, monkeypatch)
         channel.close()
@@ -509,6 +648,23 @@ class TestHowALinkEnds:
         pc = RtcPeerConnection({'iceServers': []})
         assert pc.silent is False
         pc.close()
+
+    async def test_a_connection_that_never_connected_is_not_silent(self):
+        """It has a data channel (so an SCTP transport) and no consent check to have failed: aioice has none until ICE completes."""
+        pc = RtcPeerConnection({'iceServers': []})
+        pc.createDataChannel('x')
+        assert pc._pc.sctp is not None and pc.silent is False
+        pc.close()
+
+    async def test_a_link_this_side_closed_after_the_consent_failed_is_not_silent_either(self, peers, caplog, monkeypatch):
+        """The consent check ended (aioice leaves its task None as it starts to close) and then this side closed: the end is told as ours."""
+        follower, publisher, channel, link, silent = await self.up(peers, caplog, monkeypatch)
+        connection = link.pc._pc.sctp.transport.transport.iceGatherer._connection
+        connection._query_consent_task.cancel()
+        connection._query_consent_task = None
+        assert link.pc.silent is True  # the control: this is what aioice leaves of a consent that expired
+        link.pc.close()
+        assert link.pc.silent is False
 
     async def test_a_link_replaced_by_a_newer_dial_is_said_so(self, peers, caplog, monkeypatch):
         follower, publisher, channel, link, silent = await self.up(peers, caplog, monkeypatch)
