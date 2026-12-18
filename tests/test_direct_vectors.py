@@ -510,7 +510,9 @@ async def kill_publisher(peers, r, channel):
     expiring, which the test shortens (CONSENT_INTERVAL, below): until then its channel is open. Returns `closes_after(channel)`."""
     took = closes_after(channel)
     for link in list(r.publisher._incoming.values()):
-        for protocol in link.pc._pc.sctp.transport.transport._connection._protocols:
+        connection = link.pc._pc.sctp.transport.transport._connection
+        connection._query_consent_task.cancel()  # a killed process runs nothing: left to run, it sends on the closed socket and dies of it, unread
+        for protocol in connection._protocols:
             protocol.transport.close()
     await stop_publisher(peers, r)
     assert channel.readyState == 'open'
