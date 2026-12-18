@@ -1,0 +1,182 @@
+"""Direct links, safety: what a stranger can make the neuron do (a review of the whole: the core satorineuron/direct.py, the glue
+direct_rtc.py, the bridge, start.py's hooks, the relays route and the settings page). Each test here began red against main
+ae997c4; its docstring-less name says what the neuron does now. The numbers of the bounds are direct.py's (MAX_MESSAGE,
+MAX_FILTERS, MAX_BUFFERED) and a relay's own: strfry takes 128 KB a message and 200 filters a REQ; a link takes 20 filters, as
+the follower's REQ is one filter for each 200 streams of the one publisher it follows."""
+import asyncio
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+from satorineuron import direct
+from satorineuron.direct import KIND_DATASTREAM_DATA, matches, select
+from tests.fake_direct import Emitter, until
+from tests.test_direct import net, own, rtc, clock, tick, up  # noqa: F401  (the fixtures)
+
+
+# --- the offers: a stranger's keys are free, the places are 16 ------------------------------------------------------------
+
+class TestOffers:
+    async def test_40_offers_at_once_from_40_keys_are_answered_16_times_not_40(self, net, rtc):
+        b = net.party(gatherMs=300, openMs=300)
+        offers = [net.offer(net.newKey(), b.key.pubkey, sid=f's{i}') for i in range(40)]
+        await asyncio.gather(*(b.onSignal(o) for o in offers))
+        assert len(net.sent) == 16  # the answers sent: the 17th and the rest were refused where they came
+
+    async def test_offers_that_fail_do_not_keep_their_places(self, net, rtc):
+        b = net.party(gatherMs=300, openMs=300)
+        bad = [net.offer(net.newKey(), b.key.pubkey, sid=f's{i}', sdp='v=0 offer nobody') for i in range(30)]
+        await asyncio.gather(*(b.onSignal(o) for o in bad))
+        assert net.sent == []
+        await asyncio.gather(*(b.onSignal(net.offer(net.newKey(), b.key.pubkey, sid=f'g{i}')) for i in range(16)))
+        assert len(net.sent) == 16  # all 16 places were free
+
+    async def test_one_sender_offering_again_while_its_first_gathers_is_one_place(self, net, rtc):
+        b = net.party(gatherMs=300, openMs=300)
+        a = net.newKey()
+        others = [net.offer(net.newKey(), b.key.pubkey, sid=f'o{i}') for i in range(15)]
+        again = [net.offer(a, b.key.pubkey, sid=f'a{i}') for i in range(3)]
+        await asyncio.gather(*(b.onSignal(o) for o in others + again))
+        assert len(net.sent) == 18  # 15 others and 3 of the one (its own place each time: 16 keys, not 18)
+
+
+# --- what a link says: bounded -----------------------------------------------------------------------------------------
+
+def _kept(party, n=1000, streams=20):
+    for i in range(n):
+        party.record(own(party, f's{i % streams}', i, at=party.now() + i))
+
+
+class TestWhatALinkSays:
+    async def test_a_message_over_128_KiB_ends_the_link(self, net):
+        link = await up(net)
+        link.send(json.dumps(['REQ', 'x', {'#d': ['a' * 100] * 1500}]))  # about 160 KB
+        await until(lambda: link.b.incoming() == [])
+        assert [m for m in link.got if m[0] in ('EVENT', 'EOSE')] == []
+
+    async def test_a_message_up_to_128_KiB_is_taken(self, net):
+        link = await up(net)
+        link.send(json.dumps(['REQ', 'x', {'#d': ['a' * 100] * 1200, 'kinds': [KIND_DATASTREAM_DATA]}]))  # about 120 KB
+        await until(lambda: [m[0] for m in link.got] == ['EOSE'])
+
+    async def test_a_req_of_21_filters_is_closed_not_answered_20_are_answered(self, net):
+        link = await up(net)
+        _kept(link.b, 5)
+        link.send(['REQ', 'many', *({'kinds': [KIND_DATASTREAM_DATA]} for _ in range(21))])
+        await until(lambda: link.got)
+        assert link.got == [['CLOSED', 'many', 'error: too many filters']]
+        assert 'many' not in link.b._incoming[link.a.key.pubkey].subs
+        link.got.clear()
+        link.send(['REQ', 'ok', *({'kinds': [KIND_DATASTREAM_DATA]} for _ in range(20))])
+        await until(lambda: any(m[0] == 'EOSE' for m in link.got))
+
+    def test_a_filter_of_10000_ids_against_1000_kept_events_is_no_wait(self):
+        pk = 'a' * 64
+        events = [{'id': f'{i:064x}', 'pubkey': pk, 'kind': 34601, 'created_at': 1000 + i, 'tags': [['d', f's{i % 20}']], 'content': ''}
+                  for i in range(1000)]
+        f = {'ids': [f'{i:064x}' for i in range(10_000, 20_000)], '#d': [f'x{i}' for i in range(10_000)]}
+        t = time.perf_counter()
+        assert select([f], events) == []
+        assert time.perf_counter() - t < 0.5  # 8 s on main: the whole network loop waited
+
+    def test_the_sets_answer_as_the_lists_did(self):
+        e = {'id': 'a' * 64, 'pubkey': 'b' * 64, 'kind': 34601, 'created_at': 5, 'tags': [['d', 's1']], 'content': ''}
+        yes = [{'ids': ['x', 'a' * 64]}, {'authors': ['b' * 64]}, {'kinds': [1, 34601.0]}, {'#d': ['s0', 's1']}, {'kinds': [34601, True, None]}]
+        no = [{'ids': ['x', 1]}, {'authors': ['c' * 64, None]}, {'kinds': [True, 34602, '34601']}, {'#d': [1, 's2']}, {'kinds': []},
+              {'kinds': [1, True]}]
+        assert all(matches(f, e) for f in yes) and not any(matches(f, e) for f in no)
+
+# What the neuron's process does with JSON nested deeper than it can read. py_ecc (imported with web3, so with `import start`) sets
+# the recursion limit to 100000, and at that limit json.loads of '[' * 60000 overflows the C stack: a segfault, the whole neuron
+# gone, not an exception. So each runs in a process of its own, with the limit the neuron has (and the default).
+SCRIPT = """
+import asyncio, json, sys
+sys.setrecursionlimit({limit})
+from tests.fake_direct import fakeRTC
+from tests.test_direct import Net, Clock
+
+async def main():
+    net = Net(fakeRTC(), Clock(), real={real})
+    errors = []
+    asyncio.get_running_loop().set_exception_handler(lambda loop, ctx: errors.append(ctx))
+    {body}
+    await asyncio.sleep(0.1)
+    print('OK' if not errors and ok() else 'NOT OK', errors[:1])
+    await net.close()
+
+asyncio.run(main())
+"""
+CHANNEL = """a, b = net.party(), net.party()
+    ch = await a.dial(b.key.pubkey)
+    await asyncio.sleep(0.05)
+    got = []
+    ch.on('message', got.append)
+    ch.send('[' * 70000)
+    await asyncio.sleep(0.1)
+    ch.send(json.dumps(['REQ', 'x', {'kinds': [34601]}]))
+    ok = lambda: any('EOSE' in m for m in got)"""
+SETUP = """b, a = net.party(), net.newKey()
+    from tests.fake_direct import fakeRTC
+    for depth in (70000, 5000):
+        await b.onSignal(net.message(a, b.key.pubkey, None, content=net.c.nip04Encrypt(a.secret, b.key.pubkey, '[' * depth)))
+    await b.onSignal(net.offer(a, b.key.pubkey))
+    await asyncio.sleep(0.2)
+    ok = lambda: len(net.sent) == 1"""
+
+
+def _runs(body, limit, real):
+    import os
+    import subprocess
+    import sys
+    root = str(Path(__file__).parent.parent)
+    done = subprocess.run([sys.executable, '-c', SCRIPT.format(limit=limit, real=real, body=body)], cwd=root, capture_output=True, text=True,
+                          timeout=120, env={**os.environ, 'PYTHONPATH': os.pathsep.join(sys.path)})
+    return done.returncode, done.stdout.strip(), done.stderr[-300:]
+
+
+class TestJsonTooDeep:
+    @pytest.mark.parametrize('limit', [1000, 100_000])
+    def test_a_message_over_a_link_nested_70000_deep_is_ignored_and_the_link_goes_on(self, limit):
+        assert _runs(CHANNEL, limit, False)[:2] == (0, 'OK []')
+
+    @pytest.mark.parametrize('limit', [1000, 100_000])
+    def test_a_setup_message_nested_70000_deep_is_ignored_and_the_next_offer_is_answered(self, limit):
+        pytest.importorskip('nostr_sdk')
+        assert _runs(SETUP, limit, True)[:2] == (0, 'OK []')
+
+
+# --- what a link is sent: a peer that does not read ------------------------------------------------------------------------
+
+class TestAPeerThatDoesNotRead:
+    async def test_a_link_with_over_1_MiB_unsent_is_ended_and_nothing_more_is_queued_for_it(self, net):
+        link = await up(net)
+        _kept(link.b, 200)
+        mine = link.ch.other  # the publisher's end
+        mine.bufferedAmount = 4 * 1024 * 1024
+        link.send(['REQ', 'x', {'kinds': [KIND_DATASTREAM_DATA]}])
+        await until(lambda: link.b.incoming() == [])
+        assert mine.sent == []
+
+    async def test_a_link_with_little_unsent_is_served_as_before(self, net):
+        link = await up(net)
+        _kept(link.b, 3)
+        link.ch.other.bufferedAmount = 1000
+        link.send(['REQ', 'x', {'kinds': [KIND_DATASTREAM_DATA]}])
+        await until(lambda: [m[0] for m in link.got] == ['EVENT', 'EVENT', 'EVENT', 'EOSE'])
+        assert len(link.b.incoming()) == 1
+
+
+# --- one link, one channel ---------------------------------------------------------------------------------------------------
+
+class TestOneChannel:
+    async def test_a_second_channel_of_the_same_label_is_closed_not_left_open(self, net):
+        link = await up(net)
+        pc = link.b._incoming[link.a.key.pubkey].pc
+        extra = Emitter()
+        extra.label, extra.closed = direct.CHANNEL, False
+        extra.close = lambda: setattr(extra, 'closed', True)
+        pc.emit('datachannel', extra)
+        assert extra.closed
+        assert [x['state'] for x in link.b.incoming()] == ['open']  # the first goes on
