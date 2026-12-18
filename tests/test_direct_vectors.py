@@ -109,14 +109,15 @@ def tapped(publisher, sentBy=None, fromRelayBy=None):
 async def real(peers, strfry):
     """`make(**limits)`: a follower as the neuron makes one for a link (`_networkLinkOpen`: a SatoriNostr of follow_public off on a
     real Bridge, dialing over real aiortc) and the publisher it follows, whose Direct has the relay `strfry` (a loopback websocket).
-    `make(publisher=r.publisher)`: another follower of the same publisher. Not started: `await r.go()` (the client's start() and a
+    `make(publisher=r.publisher)`: another follower of the same publisher; `make(publisher=r.publisher, key=r.follower.key)`: the
+    same follower after its neuron restarted (its key is kept, all else is new). Not started: `await r.go()` (the client's start() and a
     listener), so that the relay can hold what a test wants before the first REQ. `heard`: the observations the client yielded;
     `sent`: every frame the publisher sent down this follower's link, in order; `fromRelay`: every frame the relay sent the
     publisher for this follower's link."""
     made = []
 
-    async def make(publisher=None, **limits):
-        follower = peers.party()
+    async def make(publisher=None, key=None, **limits):
+        follower = peers.party(key=key)
         if publisher is None:
             limits.setdefault('pipeS', 30)
             limits.setdefault('relay', lambda: strfry.url)
@@ -649,3 +650,172 @@ class TestThePublisherIsDownWhileTheFollowerRedials:
             assert follower._pending == {}
         finally:
             await bridge.close()
+
+
+# ── seam 5, the follower restarts ──────────────────────────────────────
+
+def tasks_now():
+    """The asyncio tasks that have not ended."""
+    return {t for t in asyncio.all_tasks() if not t.done()}
+
+
+def timers_of(link):
+    """The timers still waiting that were set for the link (a subscription's pipeS: `_enqueue(link, ...)`)."""
+    return [h for h in asyncio.get_running_loop()._scheduled if not h.cancelled() and h._args and h._args[0] is link]
+
+
+async def stop_follower(r):
+    """The follower's neuron ends what it ran for the link: its listener, its client (nostr-sdk), its bridge (the socket, the dial
+    and the channel, which it closes)."""
+    r.task.cancel()
+    await asyncio.gather(r.task, return_exceptions=True)
+    await r.client.stop()
+    await r.bridge.close()
+
+
+async def kill_follower(r, channel, link):
+    """The follower's neuron is killed: its sockets are gone and nothing was said (no DTLS alert, no SCTP abort), then everything it
+    ran ends. The publisher can only find out by ICE consent (RFC 7675) expiring, which a test may shorten (CONSENT_INTERVAL): until
+    then its link is open."""
+    for protocol in channel.transport.transport.transport._connection._protocols:
+        protocol.transport.close()
+    await stop_follower(r)
+    await asyncio.sleep(1.0)  # less than six consent checks of 0.24 s at the least
+    assert link.state == 'open' and link.channel.readyState == 'open'
+
+
+async def is_ended_whole(r, link, pipe, strfry, before):
+    """What the publisher keeps for a follower that is gone: nothing. Its link and the connection of it closed, the websocket to the
+    relay (the relay has no connection of it), the worker, the timers, and no task left that the link made."""
+    await until(lambda: link.state == 'closed' and link.channel.readyState == 'closed', seconds=30)
+    assert link.pc.connectionState == 'closed'
+    assert link.pipe is None and pipe.closed
+    await until(lambda: strfry.connections == 0, seconds=15)
+    assert link.runner is None or link.runner.done()
+    assert timers_of(link) == [] and all(not sub.live for sub in link.subs.values())
+    await until(lambda: pipe._task.done() and tasks_now() <= before, seconds=10)
+
+
+class TestTheFollowerRestarts:
+    """A Lite on a user's box restarts often and hard. Its Direct side and its Bridge are gone with it: the publisher must keep nothing
+    for a link whose follower is gone, and the follower, back, must get its streams whole."""
+
+    @pytest.mark.parametrize('how', ['stops', 'is killed'])
+    async def test_the_publisher_keeps_nothing_for_a_follower_that_is_gone(self, real, strfry, peers, monkeypatch, how):
+        if how == 'is killed':
+            monkeypatch.setattr(aioice.ice, 'CONSENT_INTERVAL', 0.3)
+        r = await real()
+        channels = channels_of(r.bridge)
+        strfry.events += [obs(r.publisher, 'a', 1), obs(r.publisher, 'b', 2)]
+        before = tasks_now()
+        await r.go()
+        await follow_streams(r, 'a', 'b')
+        await until(lambda: sorted(streams_heard(r)) == ['a', 'b'], seconds=10)
+        link = r.publisher._incoming[r.follower.key.pubkey]
+        pipe = link.pipe
+        assert pipe is not None and strfry.connections == 1 and tasks_now() - before  # the link runs something for the follower
+        if how == 'stops':
+            await stop_follower(r)
+        else:
+            await kill_follower(r, channels[0], link)
+        await is_ended_whole(r, link, pipe, strfry, before)
+        assert r.publisher.incoming() == [] and r.publisher._incoming == {}
+
+    async def test_a_request_the_relay_has_not_answered_when_the_follower_is_killed_leaves_no_timer(self, real, strfry, peers, monkeypatch):
+        monkeypatch.setattr(aioice.ice, 'CONSENT_INTERVAL', 0.3)
+        r = await real()
+        channels = channels_of(r.bridge)
+        strfry.events += [obs(r.publisher, 'a', 1)]
+        before = tasks_now()
+        await r.go()
+        await follow_streams(r, 'a')
+        await until(lambda: streams_heard(r) == ['a'], seconds=10)
+        link = r.publisher._incoming[r.follower.key.pubkey]
+        pipe, asked = link.pipe, len(strfry.reqs())
+        strfry.delay = 8  # the relay is slow with the next REQ: its subscription waits for the relay's EOSE, with a timer (pipeS)
+        await follow_streams(r, 'a', 'b')
+        await until(lambda: len(strfry.reqs()) > asked and timers_of(link), seconds=10)
+        await kill_follower(r, channels[0], link)
+        await is_ended_whole(r, link, pipe, strfry, before)
+
+    async def test_a_follower_that_closes_only_its_channel_leaves_the_publisher_no_connection(self, peers, strfry):
+        """Lite's own follower closes the connection with the channel (the dial's hook), which ends the publisher's by itself. One that
+        does not (another client of the wire) leaves the publisher's connection up with nothing on it: `_gone` closes it."""
+        follower, publisher = peers.party(), peers.party(relay=lambda: strfry.url)
+        channel = await follower.dial(publisher.key.pubkey)
+        channel.send(REQ_ALL)
+        await until(lambda: strfry.connections == 1)
+        link = publisher._incoming[follower.key.pubkey]
+        channel.remove_all_listeners('close')  # the dial's `pc.close`
+        assert [pc.connectionState for pc in peers.pcs] == ['connected', 'connected']
+        channel.close()
+        await until(lambda: link.state == 'closed' and publisher.incoming() == [])
+        await until(lambda: link.pc.connectionState == 'closed' and strfry.connections == 0, seconds=10)
+
+    @pytest.mark.parametrize('how', ['stops', 'is killed'])
+    async def test_the_follower_back_is_a_fresh_link_and_hears_each_stream_once(self, real, strfry, peers, monkeypatch, how):
+        """Its neuron restarted with the same key: a new client, a new bridge, a new dial. The old link is over (the follower's close, or
+        consent expiry), so the new one is the first of its key again: its relay ids start from 1, the history is told again over it (from
+        the relay: the ring is empty after a restart too), and what is published after comes live."""
+        if how == 'is killed':
+            monkeypatch.setattr(aioice.ice, 'CONSENT_INTERVAL', 0.3)
+        r = await real()
+        channels = channels_of(r.bridge)
+        strfry.events += [obs(r.publisher, 'a', 1), obs(r.publisher, 'b', 2)]
+        await r.go()
+        await follow_streams(r, 'a', 'b')
+        await until(lambda: sorted(streams_heard(r)) == ['a', 'b'], seconds=10)
+        old = r.publisher._incoming[r.follower.key.pubkey]
+        if how == 'stops':
+            await stop_follower(r)
+        else:
+            await kill_follower(r, channels[0], old)
+        await until(lambda: old.state == 'closed' and r.publisher.incoming() == [], seconds=30)
+        strfry.events.append(obs(r.publisher, 'a', 3))  # published while the follower was away: the relay holds it
+        reqs, told = len(strfry.reqs()), len(r.sent)
+
+        back = await real(publisher=r.publisher, key=r.follower.key)
+        await back.go()
+        await follow_streams(back, 'a', 'b')
+        await until(lambda: len(back.heard) == 3, seconds=10)
+        new = r.publisher._incoming[r.follower.key.pubkey]
+        assert new is not old and new.n > old.n and new.state == 'open' and old.state == 'closed'
+        ids = [q[1] for q in strfry.reqs()[reqs:]]
+        assert ids and ids == [str(n) for n in range(1, new.rids + 1)] and strfry.connections == 1  # the relay's ids start from 1 again
+        assert new.subs and not set(new.subs.values()) & set(old.subs.values())  # its subscriptions are its own, none of the old link's
+        history = [(m[2]['tags'][0][1], m[2]['tags'][2][1]) for m in back.sent[told:] if m[0] == 'EVENT']
+        assert sorted(history) == [('a', '1'), ('a', '3'), ('b', '2')]  # told again, whole
+        await strfry.push(obs(r.publisher, 'b', 4))
+        await until(lambda: len(back.heard) == 4, seconds=10)
+        await asyncio.sleep(0.5)
+        assert sorted((o.stream_name, o.observation.seq_num) for o in back.heard) == [('a', 1), ('a', 3), ('b', 2), ('b', 4)]  # each once
+
+    async def test_the_follower_back_before_the_dead_links_consent_expires_replaces_it_whole(self, real, strfry, peers):
+        """No shortened timer: the killed follower's link still stands (consent expires after about 30 s) when the new dial of its key
+        comes. The new link replaces the old: the old one's connection, worker, timers and websocket to the relay are ended."""
+        r = await real()
+        channels = channels_of(r.bridge)
+        strfry.events += [obs(r.publisher, 'a', 1), obs(r.publisher, 'b', 2)]
+        before = tasks_now()
+        await r.go()
+        await follow_streams(r, 'a', 'b')
+        await until(lambda: sorted(streams_heard(r)) == ['a', 'b'], seconds=10)
+        old = r.publisher._incoming[r.follower.key.pubkey]
+        oldPipe = old.pipe
+        await kill_follower(r, channels[0], old)  # 1 s on: the publisher's link is still open, it knows nothing
+        back = await real(publisher=r.publisher, key=r.follower.key)
+        await back.go()
+        await follow_streams(back, 'a', 'b')
+        await until(lambda: len(back.heard) == 2, seconds=10)
+        new = r.publisher._incoming[r.follower.key.pubkey]
+        assert new is not old and new.state == 'open' and [x['state'] for x in r.publisher.incoming()] == ['open']
+        await until(lambda: old.state == 'closed' and old.channel.readyState == 'closed', seconds=10)  # long before consent could have expired
+        assert old.pc.connectionState == 'closed' and new.pc.connectionState != 'closed'
+        assert old.pipe is None and oldPipe.closed and new.pipe is not None and new.pipe is not oldPipe
+        assert old.runner is None or old.runner.done()
+        assert timers_of(old) == [] and all(not sub.live for sub in old.subs.values())
+        await until(lambda: oldPipe._task.done() and strfry.connections == 1, seconds=10)  # the new link's alone
+        await strfry.push(obs(r.publisher, 'b', 3))
+        await until(lambda: len(back.heard) == 3, seconds=10)
+        await asyncio.sleep(0.5)
+        assert sorted((o.stream_name, o.observation.seq_num) for o in back.heard) == [('a', 1), ('b', 2), ('b', 3)]
