@@ -4,6 +4,8 @@ import os
 # numpy's OpenBLAS starts a thread per core of the host and they spin on every small call: a
 # training turn cost 22 s of the process's CPU for 2.4 s of its own thread (tests/test_thread_pool_env.py).
 # OpenBLAS reads this when numpy loads, so it is set before any import below that loads it; the box's own wins.
+# Nothing may raise a pool once loaded: the image's scipy OpenBLAS 0.3.28 segfaults going from 1 to 3 or more
+# (TimesFM's load is pinned by tests/engine/test_timesfm_seams.py).
 os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
 import random
 import re
