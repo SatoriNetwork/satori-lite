@@ -761,9 +761,22 @@ class TestIceServers:
 
 # --- 1. the setup messages ---------------------------------------------------------------------------------------------
 
+def ivBeginningWith(first):
+    """direct.nip04Encrypt, asked again until the iv (the base64 after `?iv=`, random in nostr-sdk) begins with `first`."""
+    def encrypt(secret, peer, text):
+        while True:
+            content = direct.nip04Encrypt(secret, peer, text)
+            if content.split('?iv=')[1].startswith(first):
+                return content
+    return encrypt
+
+
 class TestSetup:
-    async def test_an_offer_and_an_answer_kind_25050_p_tagged_to_the_other_side_nip04_encrypted_paired_by_a_session_id_and_the_link_comes_up(self, realnet, rtc):
+    @pytest.mark.parametrize('iv', [None, '0'], ids=['any iv', 'an iv that begins with 0'])
+    async def test_an_offer_and_an_answer_kind_25050_p_tagged_to_the_other_side_nip04_encrypted_paired_by_a_session_id_and_the_link_comes_up(self, realnet, rtc, iv):
         net = realnet
+        if iv:
+            net.c.nip04Encrypt = ivBeginningWith(iv)
         a, b = net.party(), net.party()
         ch = await a.dial(b.key.pubkey)
         assert ch.readyState == 'open'
@@ -771,13 +784,14 @@ class TestSetup:
         assert [offer['kind'], offer['pubkey'], offer['tags']] == [KIND_SIGNAL, a.key.pubkey, [['p', b.key.pubkey]]]
         assert [answer['kind'], answer['pubkey'], answer['tags']] == [KIND_SIGNAL, b.key.pubkey, [['p', a.key.pubkey]]]
         assert offer['created_at'] == answer['created_at'] == T0
-        assert '?iv=' in offer['content'] and 'v=0' not in offer['content']  # NIP-04's, and no sdp in the clear
+        assert '?iv=' in offer['content'] and '?iv=' in answer['content']  # NIP-04's
         o = json.loads(direct.nip04Decrypt(b.key.secret, a.key.pubkey, offer['content']))
         r = json.loads(direct.nip04Decrypt(a.key.secret, b.key.pubkey, answer['content']))
         assert list(o) == ['v', 'type', 'sid', 'sdp'] and list(r) == ['v', 'type', 'sid', 'sdp']
         assert [o['v'], o['type'], r['v'], r['type'], o['sid'] == r['sid'], type(o['sid'])] == [1, 'offer', 1, 'answer', True, str]
         assert 0 < len(o['sid']) <= 64
         assert o['sdp'] == 'v=0 offer pc1' and r['sdp'] == 'v=0 answer pc2'
+        assert o['sdp'] not in offer['content'] and r['sdp'] not in answer['content']  # no sdp in the clear
         assert rtc.made[0].config == {'iceServers': ICE['ice_servers']}
         assert rtc.made[0].channel.label == CHANNEL == 'nostr'
         await until(lambda: [(x['peer'], x['state']) for x in b.incoming()] == [(a.key.pubkey, 'open')])
