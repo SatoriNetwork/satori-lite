@@ -579,3 +579,39 @@ class TestKmMovedEndToEnd:
         rig.run(D(13) + GRACE)
         assert [c[0] for c in rig.calls] == [1.0], 'only the one real day: the dark days and the jump make no value'
         assert rig.cursor == D(13)
+
+
+# ── The rules a person can be told ───────────────────────────────────────────
+
+class TestRules:
+    """`derived.rules`: how the windows of a stream are made, for the page that tells a person what to wait for."""
+
+    def test_a_derived_streams_rules_are_its_unit_its_zone_and_the_grace(self, rig):
+        rig.make(params={'tz': 'Asia/Tokyo'})
+        assert derived.rules(rig.db, KM) == {'unit': 'day', 'tz': 'Asia/Tokyo', 'grace': GRACE}
+
+    def test_the_zone_is_the_one_the_runner_cuts_days_in(self, rig):
+        rig.make()
+        assert derived.rules(rig.db, KM)['tz'] == 'UTC'
+        derived.update(rig.db, KM, {'tz': 'Europe/London'})
+        assert derived.rules(rig.db, KM)['tz'] == 'Europe/London'
+
+    def test_the_grace_is_the_one_run_pass_waits(self, rig):
+        import inspect
+        rig.make()
+        assert derived.rules(rig.db, KM)['grace'] == inspect.signature(run_pass).parameters['grace'].default
+
+    def test_the_unit_is_the_transforms_trigger(self, rig):
+        rig.make()
+        assert derived.rules(rig.db, KM)['unit'] == rig.probe.trigger
+
+    def test_a_stream_that_is_not_derived_has_no_rules(self, rig):
+        rig.make()
+        assert derived.rules(rig.db, 'lunch') is None
+        assert derived.rules(rig.db, LOC) is None
+
+    def test_a_removed_derived_stream_still_has_them(self, rig):
+        """Its values stay, so the day each covers can still be said."""
+        rig.make()
+        rig.db.remove_derived(KM)
+        assert derived.rules(rig.db, KM)['unit'] == 'day'

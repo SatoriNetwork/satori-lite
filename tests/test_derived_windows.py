@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from satorineuron.derived.windows import check_tz, next_boundary
+from satorineuron.derived.windows import check_tz, day_of, next_boundary
 
 HOUR = 3600
 
@@ -182,3 +182,31 @@ def test_check_tz_refuses_what_is_not_a_zone(bad):
 def test_next_boundary_refuses_a_bad_zone():
     with pytest.raises(ValueError):
         next_boundary(utc(2024, 6, 10), "Nowhere/Land")
+
+
+# ---- The day a window covers -----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("end, tz, day", [
+    (utc(2024, 6, 11), "UTC", "2024-06-10"),
+    (utc(2024, 6, 10, 15), "Asia/Tokyo", "2024-06-10"),          # 00:00 on the 11th in Tokyo (UTC+9)
+    (utc(2024, 6, 11, 4), "America/New_York", "2024-06-10"),     # 00:00 on the 11th in New York (UTC-4)
+    (utc(2024, 3, 31, 23), "Europe/London", "2024-03-31"),       # the 23 hour day: BST began at 01:00 UTC
+    (utc(2024, 10, 28), "Europe/London", "2024-10-27"),          # the 25 hour day: BST ended at 01:00 UTC
+    (utc(2024, 3, 1), "UTC", "2024-02-29"),                      # a leap day
+    (utc(2025, 1, 1), "UTC", "2024-12-31"),                      # a year's last day
+])
+def test_the_day_a_window_covers_is_the_local_date_of_its_last_second(end, tz, day):
+    assert day_of(end, tz) == day
+
+
+def test_the_day_is_the_one_the_window_began_on_and_never_the_one_it_ends_at():
+    """A value is dated at its window's end, which is the next midnight: that instant is the next day's first second."""
+    end = next_boundary(utc(2024, 6, 10, 13), "Asia/Tokyo")
+    assert datetime.fromtimestamp(end, ZoneInfo("Asia/Tokyo")).date().isoformat() == "2024-06-11"
+    assert day_of(end, "Asia/Tokyo") == "2024-06-10"
+
+
+def test_a_name_that_is_no_zone_is_refused_as_the_other_functions_refuse_it():
+    with pytest.raises(ValueError):
+        day_of(utc(2024, 6, 11), "Not/AZone")

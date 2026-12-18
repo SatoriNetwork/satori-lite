@@ -10,20 +10,26 @@ import json
 import re
 import shutil
 import subprocess
+from datetime import datetime
 from html import unescape
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from zoneinfo import ZoneInfo
 
+from satorineuron import derived, ingest
+from satorineuron.derived import Transform
 from satorineuron.relay_ids import relay_uuid
 from tests.unit.test_derived_page import function_source
 from tests.unit.test_own_routes import (  # noqa: F401  (the fixtures, and the builders of the world the reads are made on)
-    INGEST, KM, LOC, ME, agent, app, browser, folder, get, neuron, token, _obs, _predict, _predictions, _series, _world)
+    INGEST, KM, LOC, ME, RELAY, agent, app, browser, folder, get, neuron, token, _obs, _predict, _predictions, _series,
+    _world)
 from tests.unit.test_words import NEVER, TEMPLATES, visible_text
 
 
 needs_node = pytest.mark.skipif(shutil.which('node') is None, reason="no node here to run the page's function")
+DASHES = (chr(0x2014), chr(0x2013))                  # an em dash and an en dash: no word the page says has one
 
 
 def streams(browser):
@@ -140,7 +146,7 @@ def test_the_latest_is_the_newest_value_and_a_stream_with_none_has_none(neuron, 
     db = neuron.networkDB
     _world(neuron)
     listed = streams(browser)
-    assert listed[KM]['latest'] == {'text': '4.5', 'at': 2000}
+    assert listed[KM]['latest'] == {'text': '4.5', 'at': 2000, 'day': '1970-01-01'}      # a derived stream's: see below
     assert listed[LOC]['latest']['at'] == 300
     assert listed['lunch']['latest'] is None
 
@@ -151,6 +157,119 @@ def test_a_long_text_is_cut(neuron, browser):
     _obs(db, 'lunch', ME, 500, 'x' * 500)
     text = streams(browser)['lunch']['latest']['text']
     assert len(text) <= 200 and text.endswith('…')
+
+
+# ── A daily stream's value is dated by the day it covers ────────────
+# The runner stamps a day's value at its window's end, the next local midnight, so its `at` reads as the next day. The page
+# says the day the value is of: the date of the window's last second, in the zone the stream cuts its days in.
+
+def epoch(y, mo, d, h=0, tz='UTC'):
+    return int(datetime(y, mo, d, h, tzinfo=ZoneInfo(tz)).timestamp())
+
+
+def test_a_daily_streams_value_is_dated_by_the_day_it_covers_and_not_by_the_midnight_it_is_stamped_at(neuron, browser):
+    db = neuron.networkDB
+    _world(neuron)
+    derived.update(db, KM, {'tz': 'Asia/Tokyo'})
+    stamped = epoch(2026, 12, 18, tz='Asia/Tokyo')                       # the 17th's km, stamped at the end of the 17th
+    _obs(db, KM, ME, stamped, 14.09)
+    assert streams(browser)[KM]['latest'] == {'text': '14.09', 'at': stamped, 'day': '2026-12-17'}
+
+
+@pytest.mark.parametrize('tz, stamped, day', [
+    ('UTC', epoch(2026, 12, 18), '2026-12-17'),
+    ('America/New_York', epoch(2026, 12, 18, tz='America/New_York'), '2026-12-17'),
+    ('Europe/London', epoch(2026, 3, 30, tz='Europe/London'), '2026-03-29'),         # the 23 hour day
+    ('Europe/London', epoch(2026, 10, 26, tz='Europe/London'), '2026-10-25'),        # the 25 hour day
+])
+def test_the_day_is_in_the_zone_the_stream_cuts_its_days_in(neuron, browser, tz, stamped, day):
+    db = neuron.networkDB
+    _world(neuron)
+    derived.update(db, KM, {'tz': tz})
+    _obs(db, KM, ME, stamped, 3.2)
+    assert streams(browser)[KM]['latest']['day'] == day
+
+
+def test_every_windowed_derived_stream_is_dated_by_its_day_and_not_only_the_km_one(neuron, browser, monkeypatch):
+    class Steps(Transform):
+        name, arity, trigger, defaults = 'steps_a_day', 1, 'day', {'tz': 'UTC'}
+
+    monkeypatch.setitem(derived.REGISTRY, 'steps_a_day', Steps())
+    db = neuron.networkDB
+    _world(neuron)
+    derived.create(db, 'steps_a_day', [{'stream_name': LOC, 'provider_pubkey': INGEST}], ME, 'steps-a-day',
+                   params={'tz': 'America/New_York'})
+    stamped = epoch(2026, 12, 18, tz='America/New_York')
+    _obs(db, 'steps-a-day', ME, stamped, 8000)
+    assert streams(browser)['steps-a-day']['latest'] == {'text': '8,000', 'at': stamped, 'day': '2026-12-17'}
+
+
+@pytest.mark.parametrize('stream', [LOC, 'lunch'])
+def test_a_stream_that_is_not_derived_is_dated_by_its_time_and_has_no_day(neuron, browser, stream):
+    _world(neuron)
+    _obs(neuron.networkDB, 'lunch', ME, 500, 'a burrito')
+    assert 'day' not in streams(browser)[stream]['latest']
+
+
+# ── The wait for a daily stream's first value ───────────────────────
+# A person who scans the code on day 1 sees "No value yet" until the first whole day is over and the runner's grace has
+# passed. The card says so, in the runner's own numbers.
+
+FIRST = 'The first number is for the first whole day. It comes 3 hours after that day ends.'
+
+
+def km_with_no_value(neuron):
+    """A phone's location stream with points, and the km a day derived from it, which has no value yet."""
+    db = neuron.networkDB
+    db.set_meta(ingest.META_PUBKEY, INGEST)
+    db.subscribe({'stream_name': LOC, 'nostr_pubkey': INGEST, 'privacy': 'private'}, RELAY)
+    db.add_derived(KM, 'km_moved', [{'stream_name': LOC, 'provider_pubkey': INGEST}], {}, 'default', ME)
+    for at in (100, 200, 300):
+        _obs(db, LOC, INGEST, at, {'_type': 'location', 'lat': 1.0, 'lon': 2.0, 'tst': at})
+
+
+def test_a_daily_stream_with_no_value_says_when_its_first_one_comes(neuron, browser):
+    km_with_no_value(neuron)
+    km = streams(browser)[KM]
+    assert km['latest'] is None
+    assert km['waiting'] == FIRST
+
+
+@pytest.mark.parametrize('grace, span', [(2 * 3600, '2 hours'), (3600, '1 hour'), (5400, '90 minutes')])
+def test_the_wait_is_the_runners_grace_and_not_a_second_3_hours(neuron, browser, monkeypatch, grace, span):
+    from satorineuron.derived import runner
+    monkeypatch.setattr(runner, 'GRACE', grace)
+    km_with_no_value(neuron)
+    assert streams(browser)[KM]['waiting'] == f'The first number is for the first whole day. It comes {span} after that day ends.'
+
+
+def test_the_wait_names_the_window_the_transform_declares_and_not_a_second_day(neuron, browser, monkeypatch):
+    monkeypatch.setattr(derived.get('km_moved'), 'trigger', 'week')
+    km_with_no_value(neuron)
+    assert streams(browser)[KM]['waiting'] == (
+        'The first number is for the first whole week. It comes 3 hours after that week ends.')
+
+
+def test_a_daily_stream_with_a_value_says_nothing_of_waiting(neuron, browser):
+    _world(neuron)
+    assert streams(browser)[KM]['waiting'] is None
+
+
+def test_a_stream_that_is_not_derived_says_nothing_of_waiting_with_no_value_or_with_one(neuron, browser):
+    db = neuron.networkDB
+    _world(neuron)
+    db.add_publication('note', privacy='private')
+    listed = streams(browser)
+    assert listed['lunch']['latest'] is None and listed['lunch']['waiting'] is None
+    assert listed['note']['latest'] is None and listed['note']['waiting'] is None
+    assert listed[LOC]['waiting'] is None
+
+
+def test_the_words_of_the_wait_avoid_the_never_say_words_and_have_no_dash(neuron, browser):
+    km_with_no_value(neuron)
+    text = streams(browser)[KM]['waiting']
+    assert not [label for label, pattern in NEVER.items() if re.search(pattern, text, flags=re.I)]
+    assert not any(dash in text for dash in DASHES)
 
 
 # ── The next prediction ─────────────────────────────────────────────
@@ -389,6 +508,42 @@ def test_under_30_values_it_says_it_is_waiting_for_30_and_how_many_there_are(neu
         'text': f'Next prediction is repeating the last value: waiting for 30 values ({values} so far)'}
 
 
+LAST_WORDS = 'Next prediction is repeating the last value: only streams of numbers have a model'
+
+
+@pytest.mark.parametrize('engine', [None, SimpleNamespace(streamModels={})])
+def test_a_stream_of_words_says_its_next_prediction_is_the_last_value_repeated(neuron, browser, engine):
+    """The neuron cannot give a model words: it echoes the last one (start.py _networkRunEngine), so that is true whether
+    or not an engine has started, and the card says it as it does for a stream of numbers."""
+    neuron.aiengine = engine
+    lunch(neuron.networkDB, ['a salad', 'a burrito'], lambda i, v: v[i])
+    lunch_ = streams(browser)['lunch']
+    assert lunch_['next']['text'] == 'a burrito'
+    assert lunch_['made_with'] == {'adapter': 'last value', 'text': LAST_WORDS}
+    assert lunch_['accuracy']['state'] == 'only_numbers'           # the same cause as 'Only streams of numbers are scored'
+
+
+def test_a_stream_of_words_no_one_predicts_says_nothing_of_what_made_it(neuron, browser):
+    db = neuron.networkDB
+    db.add_publication('note', privacy='private')
+    _obs(db, 'note', ME, 500, 'hello')
+    assert made_with(browser, 'note') is None
+
+
+def test_a_stream_of_numbers_is_not_told_it_is_a_stream_of_words(neuron, browser):
+    a_stream(neuron, 40, None)
+    assert 'only streams of numbers' not in made_with(browser)['text']
+
+
+def test_the_words_for_a_stream_of_words_avoid_the_never_say_words_and_have_no_dash():
+    from web import my_life
+    for values in (0, 2, 40):
+        text = my_life.made_with_words('last value', values, numeric=False)['text']
+        assert text == LAST_WORDS
+        assert not [label for label, pattern in NEVER.items() if re.search(pattern, text, flags=re.I)]
+        assert not any(dash in text for dash in DASHES)
+
+
 def engine_streams(browser):
     """What Local predictions reads (/api/engine/streams), each model's stream by its observation stream's uuid."""
     r = browser.get('/api/engine/streams')
@@ -594,7 +749,7 @@ def test_the_empty_state_links_to_the_page_its_buttons_are_on(browser):
 def render(page, stream, now=1_000_000):
     """The page's own renderStream, run in node, for one stream of the answer; the HTML it makes."""
     script = '\n'.join([
-        'const timeText = (at) => "T" + at;',
+        'const timeText = (at) => "T" + at;', 'const dayText = (day) => "D" + day;',
         function_source(page, 'esc'), function_source(page, 'renderStream'),
         f'console.log(JSON.stringify(renderStream({json.dumps(stream)})));'])
     done = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=60)
@@ -645,6 +800,53 @@ def column_of(shown, label):
     after = shown.split(f'>{label}</div>', 1)[1]
     ends = [after.index(f'>{other}</div>') for other in labels if other != label and f'>{other}</div>' in after]
     return after[:min(ends)] if ends else after
+
+
+@needs_node
+def test_the_page_dates_a_daily_streams_value_by_its_day_and_other_values_by_their_time():
+    page = (TEMPLATES / 'my_life.html').read_text()
+    daily = column_of(render(page, an_answer(latest={'text': '14.09', 'at': 100, 'day': '2026-12-17'})), 'Latest')
+    assert '14.09' in daily and 'For D2026-12-17' in daily and 'T100' not in daily
+    other = column_of(render(page, an_answer(latest={'text': '14.09', 'at': 100})), 'Latest')
+    assert 'T100' in other and 'For' not in other and 'D2026' not in other
+
+
+@needs_node
+@pytest.mark.parametrize('tz', ['Pacific/Pago_Pago', 'UTC', 'Pacific/Kiritimati', 'America/Los_Angeles'])
+def test_the_day_reads_as_the_day_it_is_in_any_browser_zone(tz):
+    """'2026-12-17' made a Date at UTC midnight reads as the 16th west of Greenwich: the day is built at local midnight."""
+    page = (TEMPLATES / 'my_life.html').read_text()
+    script = '\n'.join([function_source(page, 'dayText'), "console.log(JSON.stringify(dayText('2026-12-17')));"])
+    done = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=60,
+                          env={'TZ': tz, 'PATH': '/usr/bin:/bin:/usr/local/bin'})
+    assert done.returncode == 0, done.stderr
+    numbers = set(re.findall(r'\d+', json.loads(done.stdout)))
+    assert {'17', '2026'} <= numbers and not numbers & {'16', '18'}
+
+
+@needs_node
+def test_the_page_says_under_no_value_yet_what_the_first_value_waits_for():
+    page = (TEMPLATES / 'my_life.html').read_text()
+    shown = unescape(render(page, an_answer(latest=None, waiting=FIRST)))
+    latest = column_of(shown, 'Latest')
+    assert 'No value yet' in latest and FIRST in latest and latest.index('No value yet') < latest.index(FIRST)
+    assert shown.count(FIRST) == 1
+
+
+@needs_node
+@pytest.mark.parametrize('answer', [an_answer(latest=None), an_answer(latest=None, waiting=None),
+                                    an_answer(latest={'text': '4', 'at': 100}, waiting=FIRST)])
+def test_the_page_says_nothing_of_waiting_without_words_for_it_or_once_there_is_a_value(answer):
+    page = (TEMPLATES / 'my_life.html').read_text()
+    latest = column_of(render(page, answer), 'Latest')
+    assert 'first number' not in latest
+
+
+@needs_node
+def test_the_page_puts_the_waiting_words_in_as_text_never_as_markup():
+    page = (TEMPLATES / 'my_life.html').read_text()
+    shown = render(page, an_answer(latest=None, waiting='<b>soon</b>'))
+    assert '<b>' not in shown and '&lt;b&gt;soon&lt;/b&gt;' in shown
 
 
 @needs_node
