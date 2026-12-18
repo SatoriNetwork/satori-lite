@@ -958,6 +958,11 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         for provider in sorted(takers & waiting, key=lambda p: (-counts[p], p))[:room]:
             await self._networkLinkOpen(provider, ConfigClass)
 
+    @property
+    def directOn(self) -> bool:
+        """Direct links are on: there is a Direct (the settings page's `on`, and the pipe's condition in the relay status)."""
+        return self._direct is not None
+
     def networkDirectSnapshot(self) -> dict:
         """What the settings page tells of direct links, as they are now: {on, off, links}. `off` is why there is no Direct
         (`_directOff`) and None when there is one; `links` a row for each link, {peer, label, direction, state}: the ones this
@@ -966,11 +971,11 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         from satorineuron.direct import link_label
         rows = [(peer, 'out', link.bridge.state if link.bridge is not None else 'connecting')
                 for peer, link in list(self._networkLinks.items())]
-        if self._direct is not None:
+        if self.directOn:
             rows += [(link['peer'], 'in', link['state']) for link in self._direct.incoming()]
         return {
-            'on': self._direct is not None,
-            'off': None if self._direct is not None else self._directOff,
+            'on': self.directOn,
+            'off': None if self.directOn else self._directOff,
             'links': [{'peer': peer, 'label': link_label(peer), 'direction': direction, 'state': state}
                       for peer, direction, state in sorted(rows, key=lambda r: (r[1] != 'out', r[0]))]}
 

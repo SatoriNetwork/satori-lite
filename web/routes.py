@@ -587,7 +587,7 @@ def register_routes(app):
         status['private_url_hint'] = f'ws://{private_host}:{status["private_port"]}'
         status['nostr_pubkey'] = startup.nostrPubkey
         # The pipe is in play: direct links are on and the relay runs (the Direct asks for its address at each REQ).
-        status['direct_links'] = bool(status.get('running')) and bool(startup.networkDirectSnapshot()['on'])
+        status['direct_links'] = bool(status.get('running')) and startup.directOn
         return status
 
     """Register all routes with the Flask app."""
