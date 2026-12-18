@@ -854,11 +854,11 @@
                             </div>
                             <ul>
                                 <li>Forecasts from a large pretrained model</li>
-                                <li>Used on a stream only where it has beaten the last value on that stream's own history. Everywhere else the stream runs as Automatic</li>
+                                <li>Used on a stream only where it has beaten the last value on that stream's own history. Where it has not, the stream uses the daily pattern where that has beaten the last value, and the last value where it has not (ETS and Related streams are tried only on Automatic)</li>
                                 <li>In tests it helped a little on some small coin streams and made no difference on large coins or hourly temperature</li>
                             </ul>
                             <div style="margin-top:0.6rem;padding-top:0.6rem;border-top:1px solid var(--border-color);font-size:0.74rem;color:var(--text-muted);">
-                                <strong style="color:var(--text-secondary);">Requirements:</strong> Needs 4 GB of free memory (swap does not count) and at least {{ timesfmMinValues }} values per stream. Streams below that (or nodes with less memory, or too slow for it) use Automatic until they qualify, so you can select it safely now.
+                                <strong style="color:var(--text-secondary);">Requirements:</strong> Needs 4 GB of free memory (swap does not count) and at least {{ timesfmMinValues }} values per stream. Streams below that (or nodes with less memory, or too slow for it) are not forecast with it until they qualify: they use the daily pattern or the last value, so you can select it safely now.
                             </div>
                         </div>
                     </div>
