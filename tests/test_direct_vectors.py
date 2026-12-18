@@ -548,3 +548,70 @@ class TestAClosedLinkServesNothing:
         finally:
             del link.pc.close
             close()
+
+
+# ── seam 5, the publisher is down when the follower dials ──────────────
+
+from websockets.asyncio.client import connect as wsconnect  # noqa: E402
+
+
+def a_publisher_that_is_down(peers):
+    """The key of a neuron that is not running: a setup message sent to it reaches no one."""
+    down = peers.party()
+    peers.parties.pop(down.key.pubkey)
+    return down.key
+
+
+async def knock(bridge, to=10):
+    """One socket of nostr-sdk's redial to the bridge, read to its end (the dial fails and the bridge closes it)."""
+    ws = await wsconnect(bridge.url)
+    await asyncio.wait_for(ws.wait_closed(), to)
+
+
+class TestThePublisherIsDownWhileTheFollowerRedials:
+    """nostr-sdk dials the bridge again about 13 s after each drop, and each socket makes one dial. A neuron that was restarted (or is
+    off) answers none: each dial fails after `answerMs`, and `maxFails` of them in a row end the bridge, once."""
+
+    async def test_each_failed_dial_closes_its_connection_and_leaves_nothing_pending_and_the_bridge_is_ended_once(self, peers):
+        follower = peers.party(answerMs=300)
+        key = a_publisher_that_is_down(peers)
+        drops, opens = [], []
+        bridge = await Bridge.open(key.pubkey, follower.dial, onDrop=lambda: drops.append(1), onOpen=lambda: opens.append(1), maxFails=3)
+        try:
+            for n in range(1, 6):
+                await knock(bridge)
+                await until(lambda: len(peers.pcs) == n and all(pc.connectionState == 'closed' for pc in peers.pcs))  # one connection each, closed
+                assert follower._pending == {} and bridge._tasks == set() and bridge.state == 'connecting'
+                assert len(drops) == (1 if n >= 3 else 0)  # the third knock ends the bridge, and no later one does it again
+            assert opens == [] and len([e for e in peers.sent if e['kind'] == direct.KIND_SIGNAL]) == 5  # an offer for each knock, no answer to any
+        finally:
+            await bridge.close()
+
+    async def test_the_publisher_back_before_the_third_knock_opens_the_link_and_the_count_starts_again(self, peers):
+        follower = peers.party(answerMs=300)
+        key = a_publisher_that_is_down(peers)
+        drops, opens = [], []
+        bridge = await Bridge.open(key.pubkey, follower.dial, onDrop=lambda: drops.append(1), onOpen=lambda: opens.append(1), maxFails=3)
+        try:
+            await knock(bridge)
+            await knock(bridge)
+            assert drops == [] and opens == []
+            publisher = peers.party(key=key)  # the neuron is back
+            follower.answerMs = 8000
+            ws = await wsconnect(bridge.url)
+            await ws.send(REQ_ALL)
+            assert json.loads(await asyncio.wait_for(ws.recv(), 10)) == ['EOSE', 'x']  # the link is up and serves
+            assert opens == [1] and drops == [] and bridge.state == 'open'
+            await ws.close()
+            await until(lambda: bridge.state == 'connecting' and publisher.incoming() == [])
+            peers.parties.pop(key.pubkey)  # down again
+            publisher.stop()
+            follower.answerMs = 300
+            await knock(bridge)
+            await knock(bridge)
+            assert drops == []  # two in a row since the link that opened: not three
+            await knock(bridge)
+            assert drops == [1]
+            assert follower._pending == {}
+        finally:
+            await bridge.close()
