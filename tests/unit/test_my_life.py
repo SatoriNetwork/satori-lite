@@ -811,6 +811,19 @@ def test_the_ets_card_gives_what_ets_was_tested_on_and_not_every_stream():
     assert 'expect nearly every stream' not in card and 'on prices and hourly temperature' not in card
 
 
+@pytest.mark.parametrize('path', ['/my-life', '/local-predictions'])
+def test_a_page_names_its_icon_and_the_icon_is_served(browser, path):
+    """A browser asked the server for /favicon.ico on every page load, and got a 404 (base.html named no icon): the head
+    names the logo the navbar shows, and the file is served."""
+    r = browser.get(path)
+    assert r.status_code == 200
+    icon = re.search(r'<link rel="icon" type="image/svg\+xml" href="([^"]+)"', r.get_data(as_text=True))
+    assert icon, 'the page names no icon'
+    served = browser.get(icon.group(1))
+    assert served.status_code == 200 and served.mimetype == 'image/svg+xml'
+    assert b'<svg' in served.get_data()
+
+
 def test_the_automatic_card_names_what_it_tries_in_the_engines_order_and_my_lifes_words(browser):
     """The card said Automatic tries ETS and then TimesFM, when the engine tries ETS, Neighbours, TimesFM (engine.AUTO_EXTRAS,
     in that order): each is named in My life's words for it (my_life.MADE_WITH), in the engine's order. Where torch is not
