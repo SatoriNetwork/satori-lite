@@ -747,6 +747,15 @@ def test_the_automatic_card_names_each_model_by_the_name_the_engine_line_gives_i
     assert '(Neighbours)' not in card and 'Neighbours' not in card
 
 
+def test_the_automatic_card_says_beaten_the_last_value_once_and_then_that_it_uses_the_first_that_does():
+    """The card said 'has beaten the last value' of the daily pattern and again of the models tried after it: the second
+    is 'and uses the first that does'."""
+    card = a_card('adapterCardAuto')
+    assert card.count('beaten the last value') == 1
+    assert 'and uses the first that does ' in card + ' '
+    assert 'uses it only where it has beaten the last value on that stream\'s own history' in card
+
+
 def test_the_automatic_card_names_what_it_tries_in_the_engines_order_and_my_lifes_words(browser):
     """The card said Automatic tries ETS and then TimesFM, when the engine tries ETS, Neighbours, TimesFM (engine.AUTO_EXTRAS,
     in that order): each is named in My life's words for it (my_life.MADE_WITH), in the engine's order. Where torch is not
