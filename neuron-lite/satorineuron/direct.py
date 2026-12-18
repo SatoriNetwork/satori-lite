@@ -28,6 +28,10 @@ EOSE, its drop, or `pipeS`. The relay may hold none of our events (the neuron ne
 the same. What a link carries, from either, is one rule: `_carried` (what never changes) and not `withheld(stream)` (checked when
 it goes out, off the loop; failing to tell is withheld).
 
+What a stranger's link may cost: a message of up to MAX_MESSAGE characters (past it the link is ended), a REQ of up to MAX_FILTERS filters
+(past it, CLOSED), `subsPerLink` subscriptions, and no more than MAX_BUFFERED bytes unsent to it (past it the link is ended); a filter's
+lists are sets while it is applied. A link past maxIn is refused where its offer comes, counting the offers still being answered.
+
 What is handed in (the shape of aiortc's, which direct_rtc.py gives; the tests' fake is tests/fake_direct.py):
     RTCPeerConnection(config)   config {'iceServers': [...]}; createDataChannel(label), async createOffer / createAnswer /
                                 setLocalDescription(d) / setRemoteDescription(d) with d.type and d.sdp, iceGatheringState,
@@ -59,6 +63,9 @@ KIND_SIGNAL = 25050
 SERVED = [KIND_DATASTREAM_ANNOUNCE, KIND_DATASTREAM_DATA]
 HEX64 = re.compile(r'[0-9a-f]{64}')  # used with fullmatch: `$` would let a trailing newline through
 MAX_SAFE = 2 ** 53 - 1  # JavaScript's Number.MAX_SAFE_INTEGER
+MAX_MESSAGE = 128 * 1024  # characters a link may send in one message: strfry takes 128 KB. A link that sends more is ended.
+MAX_FILTERS = 20  # a REQ's filters: the follower asks one for each 200 streams of the one publisher it follows (strfry takes 200)
+MAX_BUFFERED = 1024 * 1024  # bytes a link may have unsent, queued for a peer that does not read: past it the link is ended
 
 
 class Key(NamedTuple):
@@ -130,19 +137,6 @@ def _isSafeInteger(x):
     return abs(x) <= MAX_SAFE
 
 
-def _same(a, b):
-    """JavaScript's `includes` equality: 1 is not True, 2 is 2.0, "1" is not 1."""
-    if isinstance(a, bool) or isinstance(b, bool):
-        return a is b
-    if _isNumber(a) and _isNumber(b):
-        return a == b
-    return a is b or (isinstance(a, str) and isinstance(b, str) and a == b)
-
-
-def _includes(items, x):
-    return any(_same(y, x) for y in items)
-
-
 def _isTag(t):
     return isinstance(t, list) and len(t) > 0
 
@@ -157,28 +151,52 @@ def _tag(e, name):
 
 # --- the filter (src/nostr/filter.js) ---------------------------------------------------------------------------------------
 
+def _key(x):
+    """What filter.js's `includes` takes for equal (1 is not True, 2 is 2.0, "1" is not 1), as a key a set can hold: a string is itself,
+    a number and a bool are tagged, None is its own; a NaN equals nothing, and a list or a dict (equal only to itself) is no key: None."""
+    if isinstance(x, bool):
+        return ('bool', x)
+    if _isNumber(x):
+        return ('number', x) if x == x else None
+    if isinstance(x, str):
+        return x
+    return ('none',) if x is None else None
+
+
+def _keys(items):
+    return {k for k in map(_key, items) if k is not None}
+
+
+def _compile(f):
+    """The filter as a function of an event: its lists are sets, made once, so that a filter costs an event the length of its tags and
+    not of its lists (a REQ of 10000 ids over 1000 events took 8 s as lists). The answer is a list's `includes`, as the app's filter.js has it."""
+    if not isinstance(f, dict):
+        return lambda e: False
+    ids, authors, kinds = (_keys(f[k]) if isinstance(f.get(k), list) else None for k in ('ids', 'authors', 'kinds'))
+    since = f['since'] if _isFinite(f.get('since')) else None
+    until = f['until'] if _isFinite(f.get('until')) else None
+    wanted = [(k[1], _keys(want)) for k, want in f.items() if isinstance(k, str) and len(k) == 2 and k[0] == '#' and isinstance(want, list)]
+
+    def test(e):
+        if ids is not None and _key(e.get('id')) not in ids:
+            return False
+        if authors is not None and _key(e.get('pubkey')) not in authors:
+            return False
+        if kinds is not None and _key(e.get('kind')) not in kinds:
+            return False
+        if since is not None and e['created_at'] < since:
+            return False
+        if until is not None and e['created_at'] > until:
+            return False
+        tags = e.get('tags') if isinstance(e.get('tags'), list) else []
+        return all(any(_isTag(t) and len(t) > 1 and t[0] == name and _key(t[1]) in values for t in tags) for name, values in wanted)
+    return test
+
+
 def matches(f, e):
     """A NIP-01 filter against an event, as a relay reads it: ids, authors, kinds, since, until and "#x" tag lists, each field
     AND-ed."""
-    if not isinstance(f, dict):
-        return False
-    if isinstance(f.get('ids'), list) and not _includes(f['ids'], e.get('id')):
-        return False
-    if isinstance(f.get('authors'), list) and not _includes(f['authors'], e.get('pubkey')):
-        return False
-    if isinstance(f.get('kinds'), list) and not _includes(f['kinds'], e.get('kind')):
-        return False
-    if _isFinite(f.get('since')) and e['created_at'] < f['since']:
-        return False
-    if _isFinite(f.get('until')) and e['created_at'] > f['until']:
-        return False
-    tags = e.get('tags') if isinstance(e.get('tags'), list) else []
-    for k, want in f.items():
-        if not (isinstance(k, str) and len(k) == 2 and k[0] == '#' and isinstance(want, list)):
-            continue
-        if not any(_isTag(t) and len(t) > 1 and t[0] == k[1] and _includes(want, t[1]) for t in tags):
-            return False
-    return True
+    return _compile(f)(e)
 
 
 def select(filters, events, max=500):
@@ -186,7 +204,8 @@ def select(filters, events, max=500):
     `limit` kept (a filter without a usable limit, or past `max`, gets `max`). The events and the filters are left as they are."""
     out = {}
     for f in filters:
-        hit = sorted((e for e in events if matches(f, e)), key=lambda e: e['created_at'], reverse=True)
+        test = _compile(f)
+        hit = sorted((e for e in events if test(e)), key=lambda e: e['created_at'], reverse=True)
         limit = f['limit'] if isinstance(f, dict) and _isSafeInteger(f.get('limit')) and f['limit'] >= 0 else max
         for e in hit[:int(min(limit, max))]:
             out[e['id']] = e
@@ -756,6 +775,16 @@ class Direct:
             sub.timer = asyncio.get_running_loop().call_later(self.pipeS, self._enqueue, link, self._timedOut, sub)
         self._enqueue(link, self._answer, sub, list(reversed(select(filters, self.kept()))))  # oldest first, as a relay answers
 
+    @staticmethod
+    def _unsub(link, id_):
+        sub = link.subs.pop(id_, None)
+        if sub is not None:
+            sub.live = False
+            if sub.timer is not None:
+                sub.timer.cancel()
+            if sub.pipe is not None:
+                sub.pipe.send(['CLOSE', sub.rid])
+
     def _serve(self, link):
         """The relay half over one link: REQ, CLOSE, and a refusal of EVENT."""
         ch = link.channel
@@ -767,6 +796,8 @@ class Direct:
         def onMessage(data):
             if link.state == 'closed' or not isinstance(data, str):  # ended (`_stopLink`): the connection's close is a task, the channel reads till it ends
                 return
+            if len(data) > MAX_MESSAGE:  # the work a message costs is its length: a peer that sends more than a relay takes is not served
+                return self._gone(link)
             try:
                 m = json.loads(data, parse_constant=_noConstant)
             except (ValueError, RecursionError):  # not JSON, or nested past the limit: a bad message, as any other
@@ -775,17 +806,14 @@ class Direct:
                 return
             type_, id_, filters = m[0], m[1], m[2:]
             if type_ == 'REQ' and isinstance(id_, str) and len(id_) <= 64:
+                if len(filters) > MAX_FILTERS:
+                    self._unsub(link, id_)  # CLOSED ends a subscription of that id, an earlier one too
+                    return self._reply(link, ['CLOSED', id_, 'error: too many filters'])
                 if id_ not in link.subs and len(link.subs) >= self.subsPerLink:
                     return self._reply(link, ['CLOSED', id_, 'error: too many subscriptions'])
                 self._req(link, id_, filters)
             elif type_ == 'CLOSE' and isinstance(id_, str):
-                sub = link.subs.pop(id_, None)
-                if sub is not None:
-                    sub.live = False
-                    if sub.timer is not None:
-                        sub.timer.cancel()
-                    if sub.pipe is not None:
-                        sub.pipe.send(['CLOSE', sub.rid])
+                self._unsub(link, id_)
             elif type_ == 'EVENT' and isinstance(id_, dict) and isinstance(id_.get('id'), str):
                 self._reply(link, ['OK', id_['id'], False, "blocked: this link carries the publisher's own streams"])
 
