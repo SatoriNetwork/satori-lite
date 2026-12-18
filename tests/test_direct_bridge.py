@@ -392,6 +392,113 @@ async def test_onOpen_is_called_for_each_link_that_opened_and_not_for_one_that_f
     assert opened == [1]
 
 
+# --- onEnd(why): a link that was up has ended, and which end ended it --------------------------------------------------------
+
+async def test_onEnd_says_the_channel_closed_when_the_channel_ended_the_link_and_once(made, dial):
+    ended = []
+    ws = await link(await made(onEnd=ended.append), dial)
+    dial.channels[0].emit('close')
+    await until(lambda: ended)
+    await tick(0.1)
+    assert ended == ['the channel closed']
+    await ws.wait_closed()
+
+
+async def test_onEnd_says_its_socket_closed_when_nostr_sdks_socket_ended_the_link(made, dial):
+    ended = []
+    ws = await link(await made(onEnd=ended.append), dial)
+    await ws.close()
+    await until(lambda: ended)
+    await tick(0.1)
+    assert ended == ['its socket closed']
+
+
+async def test_onEnd_says_the_channel_closed_when_the_channel_cannot_send(made, dial):
+    ended = []
+    ws = await link(await made(onEnd=ended.append), dial)
+    dial.channels[0].broken = True
+    await ws.send('x')
+    await until(lambda: ended)
+    assert ended == ['the channel closed']
+
+
+async def test_onEnd_says_its_socket_closed_when_a_frame_for_the_socket_finds_it_closed(made, dial, monkeypatch):
+    # The channel's frame reaches the bridge as nostr-sdk's socket closes: the send raises ConnectionClosed (a real close race is not
+    # deterministic, so the send is made to fail once, as the library's does).
+    from websockets.asyncio.server import ServerConnection
+
+    async def closed(self, message):
+        raise ConnectionClosed(None, None)
+    ended = []
+    ws = await link(await made(onEnd=ended.append), dial)
+    monkeypatch.setattr(ServerConnection, 'send', closed)
+    dial.channels[0].emit('message', 'x')
+    await until(lambda: ended)
+    await tick(0.1)
+    assert ended == ['its socket closed']
+    await ws.close()
+
+
+async def test_onEnd_is_not_called_for_a_dial_that_failed_or_one_that_was_given_up(made, dial):
+    ended = []
+    bridge = await made(onEnd=ended.append)
+    dial.fail = RuntimeError('x')
+    await fails(bridge, dial, 2)
+    dial.fail, dial.hold = None, asyncio.Event()
+    ws = await connect(bridge.url)
+    await until(lambda: len(dial.calls) == 3)
+    await ws.close()  # the socket goes while the dial is out: no link was up
+    await tick(0.1)
+    assert ended == []
+
+
+async def test_onEnd_is_called_for_each_link_that_was_up_and_ended(made, dial):
+    ended = []
+    bridge = await made(onEnd=ended.append)
+    first = await link(bridge, dial)
+    await first.close()
+    await until(lambda: len(ended) == 1)
+    second = await link(bridge, dial, 2)
+    dial.channels[1].emit('close')
+    await until(lambda: len(ended) == 2)
+    assert ended == ['its socket closed', 'the channel closed']
+    await second.wait_closed()
+
+
+async def test_a_new_socket_ends_the_earlier_link_while_its_own_dial_is_out_and_onEnd_says_so_once(made, dial):
+    ended, opened = [], []
+    bridge = await made(onEnd=ended.append, onOpen=lambda: opened.append(len(ended)))
+    await link(bridge, dial)
+    dial.hold = asyncio.Event()  # nostr-sdk's dial again: the earlier end goes at once, the new link comes when its dial does
+    await connect(bridge.url)
+    await until(lambda: ended)
+    assert ended == ['its socket closed'] and bridge.state == 'connecting'
+    dial.hold.set()
+    await until(lambda: bridge.state == 'open')
+    await tick(0.1)
+    assert ended == ['its socket closed'] and opened == [0, 1]  # the end was told before the return
+
+
+async def test_onEnd_is_not_called_for_a_link_whose_replacement_is_open_already(made, dial):
+    """A dial that answers at once makes the newer link open before the earlier handler has run its end: the link is up, and what
+    would be said ('ended') would be the last word on a link that is not."""
+    ended = []
+    bridge = await made(onEnd=ended.append)
+    await link(bridge, dial)
+    await link(bridge, dial, 2)
+    await tick(0.1)
+    assert ended == [] and bridge.state == 'open'
+
+
+async def test_close_calls_no_onEnd_for_a_live_link(dial):
+    ended = []
+    bridge = await Bridge.open(PEER, dial, onEnd=ended.append)
+    await link(bridge, dial)
+    await bridge.close()
+    await tick(0.1)
+    assert ended == []
+
+
 async def test_a_callback_that_raises_does_not_end_the_bridge(made, dial):
     def boom():
         raise RuntimeError('the callback broke')
@@ -403,6 +510,18 @@ async def test_a_callback_that_raises_does_not_end_the_bridge(made, dial):
     await fails(bridge, dial, 1)
     dial.fail = None
     await link(bridge, dial, 2)
+
+
+async def test_an_onEnd_that_raises_leaves_the_channel_and_the_socket_closed_and_the_bridge_going(made, dial):
+    def boom(why):
+        raise RuntimeError('the callback broke')
+    bridge = await made(onEnd=boom)
+    ws = await link(bridge, dial)
+    await ws.close()
+    await until(lambda: dial.channels[0].closed)
+    again = await link(bridge, dial, 2)
+    dial.channels[1].emit('message', 'still works')
+    assert await asyncio.wait_for(again.recv(), 5) == 'still works'
 
 
 # --- its state: what the settings page tells of a link ----------------------------------------------------------------------

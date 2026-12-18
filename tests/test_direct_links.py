@@ -1039,6 +1039,100 @@ class TestBackoff:
         assert neuron._networkLinks == {pub(1): link}
 
 
+class TestWhatTheLogSays:
+    """The dialer's own lines for a link, in the words of `_networkLinkOpen`'s others ('Network: direct link to <label>' when it is
+    followed, '... dropped' when the bridge gives up): from then on, when the link ends and why, and when it is back. The first open
+    is the open line alone, and a link this neuron ended itself is not said to have ended."""
+
+    @pytest.fixture
+    def said(self, monkeypatch):
+        lines = []
+        monkeypatch.setattr('satorineuron.logging.info', lambda text, **k: lines.append((text, k.get('color'))))
+        return lines
+
+    @staticmethod
+    def told(said, link):
+        return [line for line in said if link.label in line[0]]
+
+    class Channels(list):
+        """The channels a link's dials opened; `fail`, an error for its dials to raise instead (the bridge was given the dial at its
+        making, so the test cannot swap it later)."""
+        fail = None
+
+    @staticmethod
+    async def up(neuron, dialer):
+        """A link whose dials open a channel (`made` has them), and nostr-sdk's first socket on it, once it is open."""
+        follow(neuron, pub(1), 'a')
+        neuron._networkClients = {'ws://a': relay(pub(1))}
+        made = TestWhatTheLogSays.Channels()
+
+        async def dial(peer):
+            if made.fail is not None:
+                raise made.fail
+            channel = Emitter()
+            channel.send, channel.close = mock.Mock(), mock.Mock()
+            made.append(channel)
+            return channel
+        neuron._direct.dial = dial
+        await dial_pass(neuron)
+        link = neuron._networkLinks[pub(1)]
+        ws = await connect(link.bridge.url)
+        await until(lambda: link.bridge.state == 'open')
+        return link, made, ws
+
+    async def test_the_first_open_is_the_open_line_alone(self, neuron, dialer, said):
+        link, made, ws = await self.up(neuron, dialer)
+        await asyncio.sleep(0.1)
+        assert self.told(said, link) == [(f'Network: direct link to {link.label}', 'cyan')]
+
+    @pytest.mark.parametrize('how, why', [('channel', 'the channel closed'), ('socket', 'its socket closed')])
+    async def test_a_link_that_ended_says_why_in_yellow(self, neuron, dialer, said, how, why):
+        link, made, ws = await self.up(neuron, dialer)
+        if how == 'channel':
+            made[0].emit('close')
+        else:
+            await ws.close()
+        await until(lambda: len(self.told(said, link)) == 2)
+        await asyncio.sleep(0.1)
+        assert self.told(said, link)[1:] == [(f'Network: direct link to {link.label} ended: {why}', 'yellow')]
+
+    async def test_the_link_that_opens_again_says_it_is_back_in_cyan_each_time(self, neuron, dialer, said):
+        link, made, ws = await self.up(neuron, dialer)
+        for n in (1, 2):
+            made[-1].emit('close')
+            await until(lambda: link.bridge.state == 'connecting')
+            ws = await connect(link.bridge.url)  # nostr-sdk's dial again
+            await until(lambda: link.bridge.state == 'open')
+        await asyncio.sleep(0.1)
+        ended, back = (f'Network: direct link to {link.label} ended: the channel closed', 'yellow'), (f'Network: direct link to {link.label} is back', 'cyan')
+        assert self.told(said, link)[1:] == [ended, back, ended, back]
+
+    async def test_a_redial_that_does_not_open_says_nothing_of_a_return(self, neuron, dialer, said):
+        link, made, ws = await self.up(neuron, dialer)
+        made[0].emit('close')
+        await until(lambda: len(self.told(said, link)) == 2)
+        made.fail = RuntimeError('No answer came through the relays.')
+        await knock(link)
+        await asyncio.sleep(0.1)
+        assert [t for t, _ in self.told(said, link)][1:] == [f'Network: direct link to {link.label} ended: the channel closed']
+
+    async def test_a_link_this_neuron_ended_is_not_said_to_have_ended(self, neuron, dialer, said):
+        link, made, ws = await self.up(neuron, dialer)
+        await neuron._networkLinkEnd(pub(1))
+        await asyncio.sleep(0.1)
+        assert self.told(said, link) == [(f'Network: direct link to {link.label}', 'cyan')]
+
+    async def test_nor_when_its_socket_closes_after_the_link_left_the_table(self, neuron, dialer, said):
+        """_networkLinkEnd takes the link out of the table first, then stops the client, which closes nostr-sdk's socket: the end it
+        hears of is ours."""
+        link, made, ws = await self.up(neuron, dialer)
+        del neuron._networkLinks[pub(1)]
+        await ws.close()
+        await asyncio.sleep(0.1)
+        assert self.told(said, link) == [(f'Network: direct link to {link.label}', 'cyan')]
+        neuron._networkLinks[pub(1)] = link  # for the fixture to close
+
+
 class Behind:
     """Our one relay, and a publisher's Direct behind it, joined as a relay joins them: a setup message the neuron's Direct signs reaches
     the publisher's onSignal, and its answer the neuron's. `down` is an outage of ours: the relay takes no setup message. `deaf` is a

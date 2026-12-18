@@ -1017,13 +1017,14 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         from satorineuron.direct import link_label
         from satorineuron.direct_bridge import Bridge
         link = SimpleNamespace(
-            provider=provider, label=link_label(provider), bridge=None, client=None, task=None)
+            provider=provider, label=link_label(provider), bridge=None, client=None, task=None, wasUp=False)
         try:
             # In the table before the client starts: its drop may come from then on.
             link.bridge = await Bridge.open(
                 provider, self._direct.dial,
                 onDrop=lambda: self._networkLinkDropped(provider),
-                onOpen=lambda: self._networkDirectBackoff.pop(provider, None))
+                onOpen=lambda: self._networkLinkUp(link),
+                onEnd=lambda why: self._networkLinkDown(link, why))
             self._networkLinks[provider] = link
             link.client = SatoriNostr(ConfigClass(
                 keys=self._networkSecretHex,
@@ -1048,6 +1049,20 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         except Exception as e:
             logging.warning(f'Network: no direct link to {link.label}: {e}')
             await self._networkLinkEnd(provider, link)
+
+    def _networkLinkUp(self, link) -> None:
+        """The bridge's: a channel opened. The first is the link's open line (written by _networkLinkOpen once the link is
+        followed); a later one comes after an end, and says it is back."""
+        self._networkDirectBackoff.pop(link.provider, None)
+        if link.wasUp:
+            logging.info(f'Network: direct link to {link.label} is back', color='cyan')
+        link.wasUp = True
+
+    def _networkLinkDown(self, link, why: str) -> None:
+        """The bridge's: the channel that was up has ended, and nostr-sdk dials again in about 13 s (a link that does not come
+        up is dropped, below). Not said when the link is no longer in the table: it is this neuron that ended it."""
+        if self._networkLinks.get(link.provider) is link:
+            logging.info(f'Network: direct link to {link.label} ended: {why}', color='yellow')
 
     def _networkLinkDropped(self, provider: str) -> None:
         """The bridge's: the link does not come up. End it, and not dial this
