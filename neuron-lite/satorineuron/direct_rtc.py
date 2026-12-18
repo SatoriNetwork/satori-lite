@@ -33,7 +33,6 @@ holds the TURN server alone.
 """
 import asyncio
 import logging
-from types import SimpleNamespace
 
 from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
 from aiortc.rtcdtlstransport import RTCCertificate
@@ -145,22 +144,6 @@ class RtcPeerConnection:
             await self._pc.close()
         except Exception as err:
             log.info('direct link: closing a peer connection failed: %s', err)
-
-    # -- what proofs read ---------------------------------------------------------------------------------------------------
-
-    def selectedPair(self):
-        """The ICE pair the link runs over, (local, remote), each SimpleNamespace(type, host, port, transport), or None before one
-        is chosen. From aioice's nominated pair, which aiortc keeps but does not expose."""
-        try:
-            pair = self._pc.sctp.transport.transport._connection._nominated.get(1)
-        except AttributeError:
-            return None
-        if pair is None:
-            return None
-
-        def of(c):
-            return SimpleNamespace(type=c.type, host=c.host, port=c.port, transport=c.transport)
-        return of(pair.local_candidate), of(pair.remote_candidate)
 
     # -- relay-only ---------------------------------------------------------------------------------------------------------
 

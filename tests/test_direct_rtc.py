@@ -24,6 +24,21 @@ from satorineuron.direct import Direct, Key  # noqa: E402
 from satorineuron.direct_rtc import RtcPeerConnection, _servers, seam, tcpFirst  # noqa: E402
 from tests.fake_direct import until  # noqa: E402
 
+
+def selectedPair(pc):
+    """The ICE pair a link runs over, (local, remote), each SimpleNamespace(type, host, port, transport), or None before one is
+    chosen. From aioice's nominated pair, which aiortc keeps but does not expose."""
+    try:
+        pair = pc._pc.sctp.transport.transport._connection._nominated.get(1)
+    except AttributeError:
+        return None
+    if pair is None:
+        return None
+
+    def of(c):
+        return SimpleNamespace(type=c.type, host=c.host, port=c.port, transport=c.transport)
+    return of(pair.local_candidate), of(pair.remote_candidate)
+
 CENTRAL = [{'urls': ['stun:stun.test:19302']},
            {'urls': ['turn:turn.test:3478?transport=udp', 'turn:turn.test:3478?transport=tcp'], 'username': 'u', 'credential': 'c'}]
 
@@ -244,15 +259,15 @@ class TestLoopback:
         follower, publisher = peers.party(), peers.party()
         await follower.dial(publisher.key.pubkey)
         for pc in peers.pcs:
-            local, remote = pc.selectedPair()
+            local, remote = selectedPair(pc)
             assert local.type in ('host', 'srflx') and remote.type in ('host', 'srflx')
             assert (local.host, remote.host) == ('127.0.0.1', '127.0.0.1') and local.transport == 'udp'
 
     async def test_there_is_no_pair_before_a_link_is_up(self, stunPort):
         pc = RtcPeerConnection({'iceServers': []})
-        assert pc.selectedPair() is None  # no data channel yet, so no transport
+        assert selectedPair(pc) is None  # no data channel yet, so no transport
         pc.createDataChannel('x')
-        assert pc.selectedPair() is None  # not connected
+        assert selectedPair(pc) is None  # not connected
         pc.close()
 
     async def test_a_dial_to_a_publisher_that_does_not_answer_fails_and_its_connection_closes(self, peers):
