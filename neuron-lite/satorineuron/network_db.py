@@ -247,9 +247,17 @@ class NetworkDB:
                 value TEXT NOT NULL,
                 observed_at INTEGER,
                 created_at INTEGER NOT NULL,
-                published INTEGER NOT NULL DEFAULT 0
+                published INTEGER NOT NULL DEFAULT 0,
+                low REAL,
+                high REAL
             )
         """)
+        # Migration: the range sent with a prediction (existing DBs)
+        try:
+            conn.execute("SELECT low FROM predictions LIMIT 1")
+        except sqlite3.OperationalError:
+            conn.execute("ALTER TABLE predictions ADD COLUMN low REAL")
+            conn.execute("ALTER TABLE predictions ADD COLUMN high REAL")
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_pred_stream
             ON predictions(stream_name, provider_pubkey, created_at DESC)
@@ -995,17 +1003,20 @@ class NetworkDB:
 
     def save_prediction(self, stream_name: str, provider_pubkey: str,
                         value: str, observation_seq: int = None,
-                        observed_at: int = None) -> int:
-        """Save a prediction. Returns row id."""
+                        observed_at: int = None,
+                        range_: tuple = None) -> int:
+        """Save a prediction, with the range (low, high) sent beside it if
+        any. Returns row id."""
+        low, high = range_ or (None, None)
         conn = self._get_conn()
         conn.execute("""
             INSERT INTO predictions
                 (stream_name, provider_pubkey, observation_seq,
-                 value, observed_at, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+                 value, observed_at, created_at, low, high)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             stream_name, provider_pubkey, observation_seq,
-            value, observed_at, int(time.time()),
+            value, observed_at, int(time.time()), low, high,
         ))
         conn.commit()
         return conn.execute("SELECT last_insert_rowid()").fetchone()[0]

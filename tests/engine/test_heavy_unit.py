@@ -537,7 +537,7 @@ class TestXgbVerdict:
                                    ({'xgboost': 0.99, 'same time': 0.97}, 'same time', False)):
             adapter = XgbAdapter()
             with mock.patch.object(XgbAdapter, '_check', staticmethod(
-                    lambda x, y, times, targets, seed, kind: (errors[kind], 5))), \
+                    lambda x, y, times, targets, seed, kind, misses: (errors[kind], 5))), \
                     mock.patch.object(XgbAdapter, 'kinds', BOTH):
                 adapter.fit(data=data, horizonSeconds=DAY)
             assert (adapter.kind, adapter.belowFloor, adapter.modelError) == (kind, not used, errors[kind])

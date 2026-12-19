@@ -16,6 +16,7 @@ from satoriengine.veda.data import StreamForecast
 from satoriengine.veda.adapters import (
     ModelAdapter, StarterAdapter, XgbAdapter, XgbTreesAdapter, XgbChronosAdapter, ETSAdapter,
     TimesFmAdapter, NeighboursAdapter, beatsLastValue)
+from satoriengine.veda.adapters.ranges import changeRange, rangeAround
 from satoriengine.veda.storage import EngineStorageManager
 
 
@@ -227,6 +228,12 @@ class StreamModel:
     # Kept over a restart by its model file and its _passedPath file.
     extra: Union[ModelAdapter, None] = None
     _extraHorizon: Union[int, None] = None
+    # The range of the chosen adapter's misses in its check (_checkStable), for
+    # one that does not check itself: each training makes it a new model.
+    _checkedRange: Union[tuple, None] = None
+    # (low, high): the 80% range around the forecast predictForRelay last gave,
+    # None where it has none (_rangeAround).
+    relayRange: Union[tuple, None] = None
     # What the last training turn that finished trained on: how many values,
     # the newest one's time, the horizon and the pilot
     # (_single_training_iteration).
@@ -408,18 +415,37 @@ class StreamModel:
 
         Returns:
             The forecast value as a string, or None if no forecast could be made.
+            Its 80% range is left in relayRange.
         """
         try:
             with self._modelLock:
+                self.relayRange = None
                 self._ingestData(data)
                 forecast = self._runForecast(self.stable)
                 if isinstance(forecast, pd.DataFrame):
                     value = str(StreamForecast.firstPredictionOf(forecast))
                     self._keepPrediction(value, str(datetimeToUnixTimestamp(now())))
+                    self.relayRange = self._rangeAround(float(value))
                     return value
                 return None
         except Exception as e:
             error(f"Relay prediction failed for stream {self.streamUuid}: {e}")
+            return None
+
+    def _rangeAround(self, forecast: float) -> Union[tuple, None]:
+        """The 80% range around the forecast the stable model just gave
+        (ranges.py): from its own misses, else (the last value, or a model
+        loaded at a start and not checked yet) from the stream's changes over
+        the horizon. Callers hold self._modelLock. A range that cannot be made
+        never costs the forecast."""
+        try:
+            misses = None
+            if self.forecastsWith() is not None:
+                model = self._forecaster(self.stable)
+                misses = model.missRange if model.checksItself or model is self.extra else self._checkedRange
+            return rangeAround(forecast, misses or changeRange(self.data, self.horizonSeconds))
+        except Exception as e:
+            warning(f"No range for stream {self.streamUuid}: {e}")
             return None
 
     def ingestForRelay(self, data: pd.DataFrame) -> None:
@@ -630,7 +656,9 @@ class StreamModel:
                 if getattr(adapter, 'checksItself', False):
                     passed = model.model is not None and not model.belowFloor
                 else:
-                    passed = beatsLastValue(copy.deepcopy(model), data, horizon)
+                    checked = copy.deepcopy(model)
+                    passed = beatsLastValue(checked, data, horizon)
+                    model.missRange = checked.missRange
             except Exception as e:
                 warning(f"{adapter.__name__} could not be tried for {self.streamUuid[:8]}: {e}")
                 continue
@@ -783,6 +811,7 @@ class StreamModel:
             fallback = None
         with self._modelLock:
             self._passedCheck = type(model) if passed else None
+            self._checkedRange = model.missRange if passed else None
             self.fallback = fallback or self.fallback
         try:
             path = self._passedPath(type(model))

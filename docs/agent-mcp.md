@@ -127,7 +127,7 @@ it is subscribed to by that name. None: 404. More than one: 400 that lists them.
 followed. `actual` is the next observation strictly after it (a second value at the same second is not it), `null` for
 the open one. `error` is `value - actual` when both are numbers, else `null` (a word stream has words and no error).
 
-**There is no confidence number.** The engine keeps one point forecast per value and nothing of its spread, so
+**There is no confidence number.** The engine gives no probability with a forecast, so
 `confidence` is `null` and `confidence_note` says where "how sure" is read instead:
 
 - `track_record {scored, mean_abs_error, last_value_mean_abs_error, skill}`: a pair is scored when the forecast, its
@@ -251,4 +251,5 @@ library's own argument pre-parse, before the server runs. Other text, `"12"` inc
 - A confidence interval. The TimesFM adapter compiles with the continuous quantile head on, and `predictMany` keeps only
   the point forecast (`point, _ = model.forecast(...)`: the quantile forecast is dropped on that line). A quantile would be
   in the normalized units (the context's last value and step), so it would need `last + q * step` as the point does.
-  Nothing keeps it today; a stored interval would let `confidence` be a number.
+  What the neuron keeps is the 80% range of a prediction whose game asks for one (`low` and `high` in
+  `predictions`, engine-lite/adapters/ranges.py), made of past misses; giving it here would let `confidence` be a number.

@@ -26,6 +26,7 @@ from satoriengine.veda.adapters.interface import (
     ModelAdapter, TrainingResult,
     CHECK_MIN_ROWS as _MIN_FIT, CHECK_PERIODS as _PERIODS,
     CHECK_MAX_ERROR as _MAX_ERROR, CHECK_MIN_WINS as _MIN_WINS, CHECK_HISTORY as _HISTORY)
+from satoriengine.veda.adapters.ranges import missRange
 from satoriengine.veda.adapters.xgboost.xgb import XgbAdapter
 
 # Bumped when the saved model's meaning changes.
@@ -203,18 +204,21 @@ def _search(T: dict, fit: np.ndarray, candidates: list, rows: np.ndarray) -> tup
     return _say(T, chosen, weights, rows), chosen, weights
 
 
-def _checked(T: dict, fit: np.ndarray, candidates: list) -> tuple:
+def _checked(T: dict, fit: np.ndarray, candidates: list, misses: Union[list, None] = None) -> tuple:
     """The engine's check (XgbAdapter._check's way), on the whole procedure,
     the screen included: the newest half of the rows in _PERIODS periods, each forecast by a search
     of only the rows answered by its start. (Whether it passed: the error at
     most _MAX_ERROR of the last value's and lower in _MIN_WINS of the
     periods; the error as a share of the last value's over the periods it
-    looked at; the periods won.) It stops once it can no longer pass."""
+    looked at; the periods won.) It stops once it can no longer pass.
+    `misses` gets how far each forecast was off."""
     error_, last, wins = 0.0, 0.0, 0
     for done, period in enumerate(np.array_split(fit[len(fit) // 2:], _PERIODS), 1):
         known = fit[T['targetNs'][fit] <= T['rowNs'][period[0]]]
         said = _search(T, known, candidates, period)[0]
         y = T['y'][period]
+        if misses is not None:
+            misses.extend(y - said)
         periodError, periodLast = float(np.abs(y - said).sum()), float(np.abs(y).sum())
         error_, last, wins = error_ + periodError, last + periodLast, wins + (periodError < periodLast)
         if done - wins > _PERIODS - _MIN_WINS:
@@ -336,7 +340,9 @@ class NeighboursAdapter(ModelAdapter):
         if len(fit) < _MIN_FIT:
             return TrainingResult(1, self)
         candidates = list(range(len(uuids)))
-        passed, self.modelError, self.wins = _checked(T, fit, candidates)
+        misses = []
+        passed, self.modelError, self.wins = _checked(T, fit, candidates, misses)
+        self.missRange = missRange(misses)
         _, chosen, weights = _search(T, fit, candidates, fit[:0])
         self.belowFloor = not passed or weights is None
         if weights is not None:

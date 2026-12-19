@@ -2074,7 +2074,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         Numeric streams run through the unified engine (StreamModel + adapters /
         training) via predictForRelay; non-numeric streams echo the last value
         (the engine cannot store non-numeric values). The forecast is saved to
-        the predictions table and published on the {stream}_pred publication.
+        the predictions table and published on the {stream}_pred publication,
+        with its 80% range where the game it is for asks for one.
         """
         import json
 
@@ -2101,13 +2102,22 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             method = 'echo'
 
         try:
+            # One of central's streams: the prediction names the game it was
+            # made by, so central counts it in that game's contests.
+            game, rules = (self._networkGame(stream_name)
+                           if self._networkIsCentrals(provider_pubkey) else (None, {}))
+            ranged = {}
+            if method == 'engine' and rules.get('range') is True:
+                range_ = self._relayRange(stream_name, provider_pubkey)
+                ranged = {'range_': range_} if range_ is not None else {}
             pred_id = await asyncio.to_thread(
                 self.networkDB.save_prediction,
                 stream_name,
                 provider_pubkey,
                 value=value_str,
                 observation_seq=observation.seq_num,
-                observed_at=observation.timestamp)
+                observed_at=observation.timestamp,
+                **ranged)
             logging.info(
                 f'Network: prediction #{pred_id} for {stream_name} '
                 f'({method})', color='cyan')
@@ -2117,11 +2127,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                     self.networkDB.is_private_publication, pred_stream):
                 return
             # Publish prediction to all connected relays
-            # One of central's streams: the prediction names the game it was
-            # made by, so central counts it in that game's contests.
-            game = (self._networkGame(stream_name)[0]
-                    if self._networkIsCentrals(provider_pubkey) else None)
-            await self._networkPublishObservation(pred_stream, value_str, game=game)
+            await self._networkPublishObservation(pred_stream, value_str, game=game, **ranged)
             await asyncio.to_thread(
                 self.networkDB.mark_prediction_published, pred_id)
         except Exception as e:
@@ -2219,7 +2225,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         seconds: `target_delay_seconds`, how far ahead a prediction is judged;
         `period_seconds`, the period a peer's first prediction counts for;
         `prediction_window_seconds`, how long after a value a prediction of it
-        counts. They are those of the stream's first game (central names its
+        counts; and `range`, true when it asks for an 80% range with the
+        prediction. They are those of the stream's first game (central names its
         default one first), of central's default game when the stream names
         none (/peer/relay-config: `game_types`, `default_game`, a stream's
         `games`). When central tells none that can be used (an older
@@ -2342,6 +2349,14 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             model.ingestForRelay(frame)
             return None
         return model.predictForRelay(frame)
+
+    def _relayRange(self, stream_name: str, provider_pubkey: str) -> Union[tuple, None]:
+        """(low, high), the 80% range around the forecast the stream's model
+        just gave (StreamModel.relayRange), or None."""
+        from satorineuron.relay_ids import relay_stream_ids
+        engine = self.ensureEngine()
+        model = engine.streamModels.get(relay_stream_ids(stream_name, provider_pubkey)[0].uuid)
+        return getattr(model, 'relayRange', None)
 
     def _createRelayModel(self, engine, stream_name: str, provider_pubkey: str,
                           sub_id, pub_id):
@@ -2654,11 +2669,13 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
 
     async def _networkPublishObservation(self, stream_name: str, value,
                                          game: Union[str, None] = None, *,
+                                         range_: Union[tuple, None] = None,
                                          timestamp: Optional[int] = None,
                                          round_num: Optional[int] = None,
                                          predict: bool = True) -> int:
         """Publish an observation to all connected relays. `game` is the
-        game a prediction of one of central's streams is for (_networkGame).
+        game a prediction of one of central's streams is for (_networkGame),
+        `range_` the (low, high) sent with it when that game asks for one.
         A derived stream's value (satorineuron.derived) is dated `timestamp`
         (the end of its window, not now), saved under `round_num` (the
         window's identity), and forecast only if `predict`; a caller that
@@ -2705,7 +2722,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             timestamp=ts,
             value=value,
             seq_num=seq_num,
-            **({'game': game} if game else {}))
+            **({'game': game} if game else {}),
+            **({'range': list(range_)} if range_ else {}))
         source = {}
         if pub.get('source_stream_name'):
             source['source_stream_name'] = pub['source_stream_name']
