@@ -530,6 +530,23 @@ def _extract_error_detail(resp):
     return str(body)
 
 
+WALLET_LOCK_CHOICES = (5, 30, 60, 0)  # minutes; 0 is never
+WALLET_LOCK_DEFAULT = 30
+
+
+def wallet_lock_minutes():
+    """Minutes of an untouched page after which its wallet locks (0: never).
+    Missing or not one of the choices reads as the default."""
+    try:
+        from satorineuron import config
+        minutes = config.get().get('wallet lock minutes', WALLET_LOCK_DEFAULT)
+    except Exception:
+        return WALLET_LOCK_DEFAULT
+    if type(minutes) is int and minutes in WALLET_LOCK_CHOICES:
+        return minutes
+    return WALLET_LOCK_DEFAULT
+
+
 def login_required(f):
     """Decorator to require login for a route."""
     @wraps(f)
@@ -1783,6 +1800,25 @@ def register_routes(app):
             read = sorted(_read_notification_ids() | set(ids))[-200:]
             config.add(data={'notifications read': read})
         return jsonify({'success': True})
+
+    @app.route('/api/settings/wallet-lock', methods=['GET'])
+    @login_required
+    def api_get_wallet_lock():
+        """Minutes of an untouched page after which its wallet locks."""
+        return jsonify({'minutes': wallet_lock_minutes()})
+
+    @app.route('/api/settings/wallet-lock', methods=['POST'])
+    @login_required
+    def api_set_wallet_lock():
+        """Save the minutes: 5, 30, 60 or 0 (never). Pages rendered after
+        this use it; one already open keeps its timer."""
+        from satorineuron import config
+        data = request.get_json(silent=True) or {}
+        minutes = data.get('minutes')
+        if type(minutes) is not int or minutes not in WALLET_LOCK_CHOICES:
+            return jsonify({'error': 'minutes must be 5, 30, 60 or 0 (never)'}), 400
+        config.add(data={'wallet lock minutes': minutes})
+        return jsonify({'minutes': minutes})
 
     @app.route('/api/settings/base-predict', methods=['GET'])
     @login_required

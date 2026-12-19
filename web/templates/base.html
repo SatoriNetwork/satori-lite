@@ -2126,7 +2126,9 @@
             const countdownEl = document.getElementById('sessionCountdown');
             if (!countdownEl) return;
 
-            const timeoutSeconds = 300; // 5 minutes
+            // Settings > Lock the wallet after; 0 is never (no navbar countdown, so we returned above)
+            const timeoutSeconds = {{ (wallet_lock_minutes | default(30)) * 60 }};
+            if (!timeoutSeconds) return;
             const warningThreshold = 20;
             let remaining = timeoutSeconds;
             let intervalId = null;

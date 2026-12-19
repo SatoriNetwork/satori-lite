@@ -14,9 +14,11 @@
     <div class="satori-status-chip">
         <span class="status-indicator status-online" id="statusIndicator"></span>
         <span id="statusText" class="d-none d-sm-inline">Connected</span>
+        {% if wallet_lock_minutes %}
         <span class="satori-countdown d-none d-lg-inline" id="sessionCountdownLabel">
-            · <span id="sessionCountdown">05:00</span>
+            · <span id="sessionCountdown">{{ '%02d' % wallet_lock_minutes }}:00</span>
         </span>
+        {% endif %}
     </div>
 
     <!-- ── Primary navigation (segmented pill) ────────────── -->

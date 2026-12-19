@@ -59,6 +59,12 @@ def create_app(testing=False):
     from web.routes import register_routes
     register_routes(app)
 
+    @app.context_processor
+    def wallet_lock_for_pages():
+        """Every page's timer (base.html) and navbar read the wallet lock."""
+        from web.routes import wallet_lock_minutes
+        return {'wallet_lock_minutes': wallet_lock_minutes()}
+
     @app.after_request
     def name_an_empty_error(response):
         """Many routes answer {'error': str(e)}, and some failures have no

@@ -838,6 +838,29 @@
             </div>
         </div>
 
+        <!-- ── Wallet lock ───────────────────────────────── -->
+        <div class="card">
+            <div class="card-header set-card-head">
+                <h5><i class="material-icons">lock_clock</i>Wallet lock</h5>
+            </div>
+            <div class="card-body">
+                <div class="set-section">
+                    <label class="set-label" for="walletLockMinutes">Lock the wallet after</label>
+                    <select class="form-select" id="walletLockMinutes" onchange="saveWalletLock()">
+                        <option value="5"{% if wallet_lock_minutes == 5 %} selected{% endif %}>5 minutes</option>
+                        <option value="30"{% if wallet_lock_minutes == 30 %} selected{% endif %}>30 minutes</option>
+                        <option value="60"{% if wallet_lock_minutes == 60 %} selected{% endif %}>1 hour</option>
+                        <option value="0"{% if wallet_lock_minutes == 0 %} selected{% endif %}>Never</option>
+                    </select>
+                    <div class="set-help">
+                        Locks this page's wallet when you leave it untouched; the neuron keeps running.
+                        A change applies from the next page you open.
+                    </div>
+                    <div class="set-help" id="walletLockStatus"></div>
+                </div>
+            </div>
+        </div>
+
         <!-- ── Local Relay Server ────────────────────────── -->
         <div class="card">
             <div class="card-header set-card-head">
@@ -1123,7 +1146,25 @@
 
 {% block extra_js %}
 <script>
-    // Text from the network (a stream's name, a relay's address, a pool's
+    async function saveWalletLock() {
+        const statusEl = document.getElementById('walletLockStatus');
+        const minutes = parseInt(document.getElementById('walletLockMinutes').value, 10);
+        try {
+            const resp = await fetch('/api/settings/wallet-lock', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({minutes})
+            });
+            const data = await resp.json();
+            if (!resp.ok) throw new Error(data.error || 'Failed to save');
+            statusEl.className = 'set-help text-success';
+            statusEl.textContent = 'Saved. It applies from the next page you open.';
+        } catch (err) {
+            statusEl.className = 'set-help text-danger';
+            statusEl.textContent = err.message;
+        }
+    }
+        // Text from the network (a stream's name, a relay's address, a pool's
     // name) is whatever its author wrote: made safe before it goes in markup.
     function esc(s) {
         return String(s ?? '').replace(/[&<>"']/g, c => (
