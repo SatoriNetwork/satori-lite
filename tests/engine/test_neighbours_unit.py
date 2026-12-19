@@ -4,7 +4,8 @@ The search was tested offline before it was written into the engine (tasks/todo.
 forecast-data/results/inputs-search-2). TestTheTestedSearch pins answers that tested file gave.
 A neighbour read in its own steps and the screen before the rounds were measured on 2026-12-10
 (forecast-data/results/inputs-search-3); the answers pinned for them are that measured file's
-(inputs-search-3/same_as_tested3.py).
+(inputs-search-3/same_as_tested3.py). How a daily stream reads hourly ones was measured on 2026-12-19
+(forecast-data/results/inputs-cadence-2); same_as_built.py there holds this adapter to that file's answers.
 """
 
 from types import SimpleNamespace
@@ -284,6 +285,101 @@ class TestTheSameValuesGiveTheSameModel:
                      'belowFloor': False, 'wins': 5}, path)       # one saved before neighbours were read in their own steps
         assert NeighboursAdapter(uid='mine').load(path) is None
         assert NeighboursAdapter(uid='mine').load(str(tmp_path / 'none.joblib')) is None
+
+
+class TestADailyStreamAndHourlyInputs:
+    """A stream slower than hourly reads a faster one once a step of its own, and is searched again on the days
+    the two share. Nothing here touches an hourly stream."""
+
+    HORIZON = 2 * DAY
+    NAMES = [f'n{k:03d}' for k in range(6)]
+
+    def _made(self, share=0.8, days=1000, hours=5000):
+        """A daily stream, 80% of whose change repeats the move n003 made over the day before it, and 6 hourly
+        walks as a neuron holds them (5,000 values)."""
+        rng = np.random.default_rng(5)
+        end = pd.Timestamp('2026-12-18 00:00:01', tz='UTC')
+        t, h = pd.date_range(end=end, periods=days, freq='D'), pd.date_range(end=end, periods=hours, freq='h')
+        moves = [rng.normal(0, np.sqrt(1 / 24), hours) for _ in self.NAMES]
+        walk = np.cumsum(moves[3])
+        at = walk[hours - 2::-24][::-1]                 # 23:00 of each day: the newest a row of 00:00 may read
+        lead = np.diff(at, prepend=at[0])
+        change = np.sqrt(1 - share) * rng.normal(0, 1, days)
+        change[-len(lead) + 1:] += np.sqrt(share) * lead[:-1]
+        held = {n: _frame(h, 100 + np.cumsum(m)) for n, m in zip(self.NAMES, moves)}
+        return _frame(t, 100 + np.cumsum(change)), held
+
+    def _fit(self, data, held, others):
+        others(held)
+        adapter = NeighboursAdapter(uid='mine')
+        adapter.fit(data=data, horizonSeconds=self.HORIZON)
+        return adapter
+
+    def _said(self, adapter, data):
+        return float(adapter.predict(data=data, horizonSeconds=self.HORIZON)['pred'].iloc[0])
+
+    def test_it_finds_the_hourly_stream_that_leads_and_has_a_range_of_its_own(self, others):
+        data, held = self._made()
+        adapter = self._fit(data, held, others)
+        assert not adapter.belowFloor and adapter.neighbours[0] == 'n003' and adapter.modelError <= 0.9
+        assert adapter.missRange[0] < 0 < adapter.missRange[1]
+        assert self._said(adapter, data) != float(data['value'].iloc[-1])
+
+    def test_with_nothing_to_find_it_gives_the_last_value(self, others):
+        data, held = self._made(share=0.0)
+        adapter = self._fit(data, held, others)
+        assert adapter.belowFloor and self._said(adapter, data) == float(data['value'].iloc[-1])
+
+    def test_with_too_few_shared_days_it_is_not_searched_on_them(self, others):
+        data, held = self._made(hours=24 * 140)
+        assert self._fit(data, held, others).belowFloor
+
+    def test_what_the_input_does_later_changes_nothing(self, others):
+        data, held = self._made()
+        one = self._fit(data, held, others)
+        first = self._said(one, data)
+        after = data['date_time'].iloc[-1] - pd.Timedelta(minutes=30)
+        for frame in held.values():
+            frame.loc[frame['date_time'] > after, 'value'] += 50.0
+        two = self._fit(data, held, others)
+        assert two.neighbours == one.neighbours and self._said(two, data) == first
+
+    def test_an_hourly_input_is_read_once_a_day_for_a_daily_stream(self):
+        hours = pd.date_range('2026-01-01 00:00:01', periods=24 * 10, freq='h', tz='UTC').asi8
+        marks, row = np.arange(240.0) ** 2, hours[[24 * 8]]
+        newest = 24 * 8 - 1                              # 23:00, the newest over 30 minutes old
+        day = [newest ** 2 - (newest - 24 * k) ** 2 for k in (1, 2, 3)]
+        assert module._changes(hours, marks, row, 24 * HOUR_NS)[0].tolist() == [*day, day[0]]
+        hour = [newest ** 2 - (newest - k) ** 2 for k in (1, 2, 3, 24)]
+        assert module._changes(hours, marks, row)[0].tolist() == hour       # for an hourly stream, as before
+
+    def test_saved_and_loaded(self, others, tmp_path):
+        import joblib
+        data, held = self._made()
+        adapter, path = self._fit(data, held, others), str(tmp_path / 'NeighboursAdapter.joblib')
+        assert adapter.save(path) and joblib.load(path)['schema_version'] == 3
+        loaded = NeighboursAdapter(uid='mine')
+        assert loaded.load(path) is not None and self._said(loaded, data) == self._said(adapter, data)
+
+    def test_one_saved_before_gives_the_last_value_until_it_is_fitted_again(self, others, tmp_path):
+        import joblib
+        data, held = self._made()
+        adapter, path = self._fit(data, held, others), str(tmp_path / 'NeighboursAdapter.joblib')
+        adapter.save(path)
+        saved = joblib.load(path)
+        del saved['step']
+        joblib.dump({**saved, 'schema_version': 2}, path)       # its weights are for changes over hours
+        loaded = NeighboursAdapter(uid='mine')
+        assert loaded.load(path) is not None and self._said(loaded, data) == float(data['value'].iloc[-1])
+
+    def test_an_hourly_streams_file_is_as_before(self, others, tmp_path):
+        import joblib
+        values, peers = _lead(48001, n=2000, m=21)
+        adapter, _ = _fitted(values, peers, 2000, others)
+        path = str(tmp_path / 'NeighboursAdapter.joblib')
+        adapter.save(path)
+        saved = joblib.load(path)
+        assert saved['schema_version'] == 2 and 'step' not in saved
 
 
 class TestInTheEngine:

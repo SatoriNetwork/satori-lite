@@ -15,6 +15,12 @@ read in its own steps, so a stream with a value a day can be an input (an
 hourly or faster one is read as before), and with more than _KEEP other
 streams a screen picks the _KEEP that go through the rounds, which holds
 the search's quality and time at 1,000 of them.
+
+Two more measured on 2026-12-19 (forecast-data/results/inputs-cadence-2, its
+changes.py: 'BC at'), both for a stream slower than hourly alone, as the pulse
+streams are: it reads a faster input once a step of its own (_changes), and
+where the search finds nothing on its whole past it runs again on the days the
+faster inputs cover (fit), as a neuron holds about 208 days of an hourly one.
 """
 from typing import Callable, Union
 import os
@@ -29,8 +35,10 @@ from satoriengine.veda.adapters.interface import (
 from satoriengine.veda.adapters.ranges import missRange
 from satoriengine.veda.adapters.xgboost.xgb import XgbAdapter
 
-# Bumped when the saved model's meaning changes.
+# Bumped when the saved model's meaning changes. A model of a stream slower than
+# hourly has its own, so that an hourly stream's saved before it still loads.
 _SCHEMA_VERSION = 2
+_SLOW_SCHEMA_VERSION = 3
 
 _HOUR = 3600 * 10 ** 9
 _MINUTE = 60 * 10 ** 9
@@ -51,6 +59,8 @@ _MAX_INPUTS = 3         # neighbours in one model
 _MIN_GAIN = 0.01        # a round must lower the error over the stretches by this share
 _BLOCKS = 5             # stretches a candidate is judged on
 _MIN_ROWS = 200         # fewer full rows to fit on: not tried
+_SHARED_MIN_ROWS = 60   # the same, and the rows in all, for the search on the
+_SHARED_MIN_FIT = 150   # days a slow stream shares with its faster inputs
 _KEEP = 100             # with more other streams than this, the ones a screen ranks first go through the rounds
 
 
@@ -77,12 +87,15 @@ def _asOf(pt: np.ndarray, pv: np.ndarray, at: np.ndarray, fresh: int) -> np.ndar
     return np.where(has & (at - pt[j] <= fresh), pv[j], np.nan)
 
 
-def _changes(pt: np.ndarray, pv: np.ndarray, rowNs: np.ndarray) -> np.ndarray:
+def _changes(pt: np.ndarray, pv: np.ndarray, rowNs: np.ndarray, step: int = _HOUR) -> np.ndarray:
     """(rows, len(_LAGS)): the stream's change over its last 1, 2, 3 units
-    and over the last 24 hours, as known _DELAY before each row's time."""
+    and over the last 24 hours, as known _DELAY before each row's time.
+    `step` is the unit of the stream that is forecast: where it is longer, the
+    changes are over 1, 2, 3 of those."""
     at = rowNs - _DELAY
     unit = _unit(pt)
     fresh = _FRESH * unit
+    unit = max(unit, step)
     now = _asOf(pt, pv, at, fresh)
     spans = [lag * unit for lag in _LAGS[:3]] + [_LAGS[3] * _HOUR]
     return np.stack([now - _asOf(pt, pv, at - span, fresh) for span in spans], axis=1)
@@ -98,7 +111,7 @@ def _ridge(T: dict, chosen: list, train: np.ndarray) -> Union[np.ndarray, None]:
     the fit. None with too few full rows."""
     x = _x(T, chosen, train)
     full = np.isfinite(x).all(axis=1)
-    if full.sum() < _MIN_ROWS:
+    if full.sum() < T.get('minRows', _MIN_ROWS):
         return None
     x, y = x[full], T['y'][train][full]
     spread = x.std(axis=0)
@@ -150,7 +163,7 @@ def _screen(T: dict, fit: np.ndarray, candidates: list) -> list:
     for c in candidates:
         x = T['nb'][fit, c]
         full = np.isfinite(x).all(axis=1)
-        if full.sum() < _MIN_ROWS:
+        if full.sum() < T.get('minRows', _MIN_ROWS):
             continue
         x, r = x[full], left[full]
         spread = x.std(axis=0)
@@ -169,7 +182,7 @@ def _select(T: dict, fit: np.ndarray, candidates: list) -> list:
     _MIN_GAIN lower than the best so far (the last value or the ridge on the
     own inputs alone, whichever is better)."""
     candidates, chosen = sorted(candidates), []
-    if len(fit) < _MIN_ROWS + _BLOCKS:
+    if len(fit) < T.get('minRows', _MIN_ROWS) + _BLOCKS:
         return chosen
     candidates = _screen(T, fit, candidates)
     stretches = _stretches(T, fit)
@@ -251,6 +264,8 @@ class NeighboursAdapter(ModelAdapter):
         # It did not beat the last value (_checked): it gives the last value.
         self.belowFloor: bool = False
         self.wins: int = 0
+        # The unit of the stream it was fitted on (_unit): an hour, or longer.
+        self.step: int = _HOUR
 
     # What is saved beside the weights.
     _SAVED = ('modelError', 'neighbours', 'horizonSeconds', 'belowFloor', 'wins')
@@ -258,11 +273,13 @@ class NeighboursAdapter(ModelAdapter):
     def load(self, modelPath: str, **kwargs) -> Union[None, np.ndarray]:
         try:
             saved = joblib.load(modelPath)
-            if saved.get('schema_version') != _SCHEMA_VERSION or saved.get('inputs') != (_OWN, _LAGS):
+            step = saved.get('step', _HOUR)
+            version = _SLOW_SCHEMA_VERSION if step > _HOUR else _SCHEMA_VERSION
+            if saved.get('schema_version') != version or saved.get('inputs') != (_OWN, _LAGS):
                 warning(f"Refusing to load a model of other inputs. Will retrain. Path: {modelPath}")
                 return None
             state = {name: saved[name] for name in self._SAVED}
-            self.model = saved['weights']
+            self.model, self.step = saved['weights'], step
             for name, value in state.items():
                 setattr(self, name, value)
             return self.model
@@ -275,6 +292,8 @@ class NeighboursAdapter(ModelAdapter):
             os.makedirs(os.path.dirname(modelpath), exist_ok=True)
             state = {name: getattr(self, name) for name in self._SAVED}
             state.update(weights=self.model, inputs=(_OWN, _LAGS), schema_version=_SCHEMA_VERSION)
+            if self.step > _HOUR:
+                state.update(step=self.step, schema_version=_SLOW_SCHEMA_VERSION)
             joblib.dump(state, modelpath)
             return True
         except Exception as e:
@@ -318,17 +337,20 @@ class NeighboursAdapter(ModelAdapter):
         rowNs = _ns(own._rowTimes)
         y = dataset['tomorrow'].to_numpy(dtype=float)
         targetNs = np.where(np.isfinite(y), _ns(own._targetTimes), np.iinfo('int64').max)
-        uuids = sorted(held)
+        uuids, step = sorted(held), _unit(rowNs)
         return dict(
+            step=step,
             own=dataset[_OWN].to_numpy(dtype=float), y=y, rowNs=rowNs, targetNs=targetNs,
-            nb=(np.stack([_changes(*held[u], rowNs) for u in uuids], axis=1) if uuids
+            nb=(np.stack([_changes(*held[u], rowNs, step) for u in uuids], axis=1) if uuids
                 else np.zeros((len(y), 0, len(_LAGS))))), uuids, own._lastObservedValue
 
     def fit(self, data: pd.DataFrame, horizonSeconds: Union[int, None] = None, **kwargs) -> TrainingResult:
         """
         Search the other streams on the stream's past, check the whole search
         there, then fit on all of it. No model without a horizon, with no
-        other stream, or with too few answered values.
+        other stream, or with too few answered values. A stream slower than
+        hourly that finds nothing that way is searched and checked once more
+        on the days its faster inputs cover.
         """
         self.model, self.neighbours, self.belowFloor = None, [], False
         self.horizonSeconds = horizonSeconds
@@ -336,14 +358,18 @@ class NeighboursAdapter(ModelAdapter):
         if not held:
             return TrainingResult(1, self)
         T, uuids, _ = self._table(data, horizonSeconds, held)
+        self.step = T['step']
         fit = np.flatnonzero(np.isfinite(T['y']))[-_HISTORY:]
-        if len(fit) < _MIN_FIT:
+        shared = self._sharedRows(T, fit, [held[u][0] for u in uuids])
+        if len(fit) < _MIN_FIT and shared is None:
             return TrainingResult(1, self)
         candidates = list(range(len(uuids)))
-        misses = []
-        passed, self.modelError, self.wins = _checked(T, fit, candidates, misses)
-        self.missRange = missRange(misses)
-        _, chosen, weights = _search(T, fit, candidates, fit[:0])
+        passed, chosen, weights = False, [], None
+        if len(fit) >= _MIN_FIT:
+            passed, chosen, weights = self._searchAndCheck(T, fit, candidates)
+        if shared is not None and (not passed or weights is None):
+            fit = shared
+            passed, chosen, weights = self._searchAndCheck(dict(T, minRows=_SHARED_MIN_ROWS), fit, candidates)
         self.belowFloor = not passed or weights is None
         if weights is not None:
             self.model, self.neighbours = weights, [uuids[c] for c in chosen]
@@ -354,6 +380,27 @@ class NeighboursAdapter(ModelAdapter):
             + (f"; uses {', '.join(u[:8] for u in self.neighbours)}" if not self.belowFloor else ''),
             color='green')
         return TrainingResult(1, self)
+
+    def _searchAndCheck(self, T: dict, fit: np.ndarray, candidates: list) -> tuple:
+        """(whether the search passed its check on these rows, the neighbours
+        it uses, the weights), and the check's numbers kept."""
+        misses = []
+        passed, self.modelError, self.wins = _checked(T, fit, candidates, misses)
+        self.missRange = missRange(misses)
+        _, chosen, weights = _search(T, fit, candidates, fit[:0])
+        return passed, chosen, weights
+
+    @staticmethod
+    def _sharedRows(T: dict, fit: np.ndarray, times: list) -> Union[np.ndarray, None]:
+        """For a stream slower than hourly, the rows since its faster inputs
+        begin (the middle of their first values, as they are held about as
+        long). None for any other stream, with no faster input, or with too
+        few rows."""
+        begins = [pt[0] for pt in times if _unit(pt) < T['step']] if T['step'] > _HOUR else []
+        if not begins:
+            return None
+        rows = fit[T['rowNs'][fit] >= np.median(begins)]
+        return rows if len(rows) >= _SHARED_MIN_FIT else None
 
     def predict(self, data: pd.DataFrame, horizonSeconds: Union[int, None] = None, **kwargs) -> Union[pd.DataFrame, None]:
         """The last value plus the change the ridge expects, from the stream's
@@ -372,9 +419,16 @@ class NeighboursAdapter(ModelAdapter):
         dataset, _ = own._manageData(data, horizonSeconds)
         if dataset is None or own._lastObservedValue is None:
             return None
-        rowNs = _ns(own._rowTimes)[-1:]
+        rowNs = _ns(own._rowTimes)
+        step, rowNs = _unit(rowNs), rowNs[-1:]
+        if step != self.step:
+            # Its weights are for changes over other steps: the last value
+            # until the next turn fits it again.
+            return pd.DataFrame({
+                'date_time': [pd.Timestamp(dataset.index[-1]) + pd.Timedelta(seconds=horizonSeconds)],
+                'pred': [own._lastObservedValue]})
         x = np.concatenate([dataset[_OWN].to_numpy(dtype=float)[-1]] + [
-            _changes(*held[u], rowNs)[0] if u in held else np.full(len(_LAGS), np.nan)
+            _changes(*held[u], rowNs, step)[0] if u in held else np.full(len(_LAGS), np.nan)
             for u in self.neighbours])
         change = float(np.nan_to_num(x) @ self.model)
         return pd.DataFrame({
