@@ -54,8 +54,9 @@ def nextLook(key: str, listed, predicted, explored: dict, now: float, hinted=(),
     gives it as an input of this neuron's streams} (`scores`). A stream
     never looked at is due. Of the due: first those it predicts, then the
     inputs its models use, then the hinted, the highest score first, then
-    the others, those with a score under 0 last; each in the neuron's own
-    order where nothing else tells them apart.
+    the others, those with a score under 0 last (also one hinted a step
+    further); each in the neuron's own order where nothing else tells them
+    apart.
     With none due: the one looked at longest ago, once that is SOON ago. A
     look then costs a relay the index and the piece that grew, and a short
     list is kept about a day fresh, where a long one is still being read."""
@@ -67,7 +68,7 @@ def nextLook(key: str, listed, predicted, explored: dict, now: float, hinted=(),
             if name in first:
                 return name
     for first in hinted:
-        of = [name for name in due if name in first]
+        of = [name for name in due if name in first and scores.get(name, 0.0) >= 0]    # one under 0 is no hint
         if of:
             return max(of, key=lambda name: scores.get(name, 0.0))      # the first of the highest
     if due:

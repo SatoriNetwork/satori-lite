@@ -122,6 +122,19 @@ class TestTheNextLook:
         explored = {'btc': {'next': NOW + WEEK}, first: {'used': NOW - HOUR}}
         assert explore.nextLook(KEY, LISTED, {'btc'}, explored, NOW, scores={first: -1.0}) == first
 
+    def test_one_under_nothing_is_last_also_where_it_is_hinted_a_step_further(self):
+        """Found on a real central (12-20): an input that lost for this neuron's stream was still an input hinted
+        for one of its hints, and so was read before the streams no one hints."""
+        streams = [{'name': 'btc', 'inputs': ['eth'], 'input_scores': {'eth': {'score': 0.3}, 'gold': {'score': -0.4}}},
+                   {'name': 'eth', 'inputs': ['gold'], 'input_scores': {'gold': {'score': 0.2}}}]
+        hinted, scores = explore.hints(streams, {'btc'}), explore.scores(streams, {'btc'})
+        assert hinted == ({'eth'}, {'gold'}) and scores == {'eth': 0.3, 'gold': -0.4}
+        explored, looks = {'btc': {'next': NOW + WEEK}}, []
+        for _ in range(3):
+            looks.append(explore.nextLook(KEY, LISTED, {'btc'}, explored, NOW, hinted, scores))
+            explored[looks[-1]] = {'next': NOW + WEEK}
+        assert looks == ['eth', 'silver', 'gold']
+
     def test_an_input_a_model_uses_comes_before_the_hinted(self):
         explored = {'btc': {'next': NOW + WEEK}, 'gold': {'used': NOW - HOUR}}
         assert explore.nextLook(KEY, LISTED, {'btc'}, explored, NOW, hinted=[{'eth', 'silver'}]) == 'gold'
