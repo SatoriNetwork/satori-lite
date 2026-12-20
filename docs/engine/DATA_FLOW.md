@@ -406,9 +406,27 @@ streams it went from 0.964 to 0.965, and with nothing to find it stayed
 unused. A search costs more for it: 11.9 s in place of 7.6 among 115 other
 streams, 28.9 s in place of 11.4 among 1,000; a prediction made during one is
 as fast as before (`forecast-data/results/rank-istreams/prediction-first`).
+The lead is a try and takes nothing away (2026-12-20): `fit` makes the search
+twice, without the lead (the 4 newest changes alone) and with it, and of
+those that pass the check with a model, the one with the lower error in it is
+kept; level, the one without. A model kept without the lead has `leads` None
+and is saved and read as one from before the lead. The lead alone had a
+cost that its first measurement did not look for: one more column a stream
+made a model near the check's limit fail it, and on made hourly streams that
+take up a daily input the error rose from 0.876 to 0.918. Measured before it
+was built (`forecast-data/results/rank-istreams/wider/weekly/x3`, limits
+fixed before the run, made streams no run had seen): with the try that kind
+is at 0.879, the made streams with a lead keep 0.662, weather goes from
+0.965 to 0.961, pulse stays at 0.809, and no kind is worse by more than
+0.001. The two searches take 15.6 s among 115 other streams and 39.5 s among
+1,000; a prediction made during them is as fast as before.
 Measured there and not built, as each missed a limit or gained too little:
 all 7 leads as columns, a slower stream's age, proportional changes, no
 screen with 6 inputs, and inputs on a stream whose default model passes.
+Also measured and not built (`wider/weekly`): two columns of the stream's own
+weekly cycle. Alone they took the real daily streams from 0.869 to 0.814 of
+the last value's error, but each of three rules with them missed one or two
+of its limits, and the real streams were the same in all three runs.
 Which streams: each round tries every other
 stream as one more input and keeps the one with the lowest error over 5
 stretches of the past (each forecast from the others), while that is at least

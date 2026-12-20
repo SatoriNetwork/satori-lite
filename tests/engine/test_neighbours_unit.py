@@ -252,7 +252,10 @@ class TestTheScreen:
         adapter, data = _fitted(values, peers, 2901, others)
         assert adapter.neighbours == ['n002', 'n007', 'n020']
         assert not adapter.belowFloor and adapter.wins >= 4
-        assert _forecast(adapter, data) - values[2900] == pytest.approx(2.402820462, abs=1e-6)     # 1.871674508 before the lead
+        # The search without the lead has the lower error in its check here and is the one kept (the lead is a
+        # try): the forecast is the one from before the lead. With the lead it was 2.402820462.
+        assert adapter.leads is None
+        assert _forecast(adapter, data) - values[2900] == pytest.approx(1.871674508, abs=1e-6)
 
     def test_the_screen_keeps_the_planted_streams_and_a_hundred_in_all(self, others):
         values, peers = _lead(63200, n=1500, m=300)

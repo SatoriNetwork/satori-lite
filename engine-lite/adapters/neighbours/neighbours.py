@@ -569,6 +569,12 @@ class NeighboursAdapter(ModelAdapter):
         other stream, or with too few answered values. A stream slower than
         hourly that finds nothing that way is searched and checked once more
         on the days its faster inputs cover.
+
+        The lead is a try and takes nothing away: the search is made without
+        it (each stream's newest changes alone) and with it, and of those
+        that passed the check with a model, the one with the lower error in
+        it is kept (the default adapter's rule for its kinds). One more
+        column a stream makes a model near the check's limit fail it.
         """
         self.model, self.neighbours, self.belowFloor, self.ownError = None, [], False, None
         self.leads = None
@@ -583,13 +589,14 @@ class NeighboursAdapter(ModelAdapter):
         if len(fit) < _MIN_FIT and shared is None:
             return TrainingResult(1, self)
         candidates = list(range(len(uuids)))
-        passed, chosen, weights, leads = False, [], None, None
-        if len(fit) >= _MIN_FIT:
-            passed, chosen, weights, leads = self._searchAndCheck(T, fit, candidates)
-        if shared is not None and (not passed or weights is None):
-            fit = shared
-            passed, chosen, weights, leads = self._searchAndCheck(dict(T, minRows=_SHARED_MIN_ROWS), fit, candidates)
-        self.belowFloor = not passed or weights is None
+        without = self._tried(dict(T, nb=T['nb'][:, :, :len(_LAGS)], streams=None), fit, shared, candidates)
+        found = self._tried(T, fit, shared, candidates)
+        if without['inUse'] and not (found['inUse'] and found['modelError'] < without['modelError']):
+            found = without
+        chosen, weights, fit = found.pop('chosen'), found.pop('weights'), found.pop('rows')
+        passed, self.belowFloor, leads = found.pop('passed'), not found.pop('inUse'), found.pop('leads')
+        for name, value in found.items():
+            setattr(self, name, value)
         if weights is not None:
             self.model, self.neighbours, self.leads = weights, [uuids[c] for c in chosen], leads
         info(
@@ -619,16 +626,29 @@ class NeighboursAdapter(ModelAdapter):
         overlap = max(1, int(round(horizon / gap))) if gap > 0 else 1
         return _profile(left, T['rowNs'][fit] - _DELAY, held, max(horizon, T['step']), overlap)
 
-    def _searchAndCheck(self, T: dict, fit: np.ndarray, candidates: list) -> tuple:
-        """(whether the search passed its check on these rows, the neighbours
-        it uses, the weights, the lead each neighbour is read at), and the
-        check's numbers kept."""
+    def _tried(self, T: dict, fit: np.ndarray, shared: Union[np.ndarray, None], candidates: list) -> dict:
+        """One search and its check (_searchAndCheck) on the stream's rows,
+        and where that gives no model in use, on the days a slow stream
+        shares with its faster inputs."""
+        found = self._searchAndCheck(T, fit, candidates) if len(fit) >= _MIN_FIT else None
+        if shared is not None and (found is None or not found['inUse']):
+            found = self._searchAndCheck(dict(T, minRows=_SHARED_MIN_ROWS), shared, candidates)
+        return found
+
+    @staticmethod
+    def _searchAndCheck(T: dict, fit: np.ndarray, candidates: list) -> dict:
+        """What a search on these rows gives: whether it passed its check,
+        whether it is in use (it passed and found a neighbour), the
+        neighbours it uses, the weights, the lead each neighbour is read at
+        (None where the table holds no streams to read one from), the rows,
+        and the check's numbers as the model keeps them."""
         misses = []
-        passed, self.modelError, self.wins = _checked(T, fit, candidates, misses)
-        self.missRange = missRange(misses)
+        passed, error_, wins = _checked(T, fit, candidates, misses)
         _, chosen, weights, leads = _searched(T, fit, candidates, fit[:0])
-        self.ownError = _ownChecked(T, fit) if passed and weights is not None else None
-        return passed, chosen, weights, leads
+        inUse = bool(passed and weights is not None)
+        return dict(passed=passed, inUse=inUse, chosen=chosen, weights=weights, leads=leads, rows=fit,
+                    modelError=error_, wins=wins, missRange=missRange(misses),
+                    ownError=_ownChecked(T, fit) if inUse else None)
 
     @staticmethod
     def _reads(stream: Union[tuple, None], lead: Union[int, None], rowNs: np.ndarray, step: int, horizonSeconds: int) -> np.ndarray:

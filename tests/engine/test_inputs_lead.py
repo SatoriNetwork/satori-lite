@@ -91,6 +91,96 @@ class TestALead:
         _fitted(monkeypatch, data, held)
         assert len(stepped) >= 6 * len(held)            # the check's five searches and the one on all of it
 
+    def test_both_searches_step_aside(self, monkeypatch):
+        data, held = _led(5)
+        stepped = {True: 0, False: 0}
+        real = module._select
+
+        def select(T, fit, candidates):
+            before = len(steps)
+            out = real(T, fit, candidates)
+            stepped[bool(T.get('streams'))] += len(steps) - before
+            return out
+        steps = []
+        monkeypatch.setattr(module, 'stepAside', lambda: steps.append(1))
+        monkeypatch.setattr(module, '_select', select)
+        _fitted(monkeypatch, data, held)
+        # With the lead: the check's five searches and the one on all of it. Without it the check stops after
+        # the second period it loses (the move is a week old), then the search on all of it.
+        assert stepped[True] >= 6 * len(held) and stepped[False] >= 3 * len(held)
+
+
+class TestTheLeadIsATry:
+    """Measured before it was written here (forecast-data/results/rank-istreams/wider/weekly/x3, 2026-12-20: rule
+    L2 passed every limit fixed before the run). One more column a stream made a model near the check's limit
+    fail it, so the lead took models away. Now the search is made without the lead and with it, and of those that
+    pass the check with a model the one with the lower error in it is kept."""
+
+    @staticmethod
+    def _checks(monkeypatch, without, with_):
+        """The check's verdict set for each of the two searches: (passed, its error) or None for the real one."""
+        real = module._checked
+
+        def checked(T, fit, candidates, misses=None):
+            passed, share, wins = real(T, fit, candidates, misses)
+            verdict = with_ if T.get('streams') else without
+            return (passed, share, wins) if verdict is None else (verdict[0], verdict[1], 5 if verdict[0] else 0)
+        monkeypatch.setattr(module, '_checked', checked)
+
+    def test_where_the_search_with_the_lead_fails_its_check_the_one_without_it_is_used(self, monkeypatch, tmp_path):
+        data, held = _led(5, back=2)        # the leader's newest change is the move of the day after
+        self._checks(monkeypatch, None, (False, 1.2))
+        model = _fitted(monkeypatch, data, held)
+        assert not model.belowFloor and model.neighbours[0] == 'leader' and model.leads is None
+        assert model.modelError < 0.9 and model.adds() > 0
+        assert len(model.model) == len(module._OWN) + len(model.neighbours) * len(module._LAGS)
+        said = _forecast(model, data)
+        assert np.isfinite(said) and said != float(data['value'].iloc[-1])
+        path = str(tmp_path / 'NeighboursAdapter.joblib')
+        assert model.save(path)
+        loaded = NeighboursAdapter(uid='mine')
+        assert loaded.load(path) is not None and loaded.leads is None and _forecast(loaded, data) == said
+
+    def test_where_the_search_without_the_lead_fails_its_check_the_one_with_it_is_used(self, monkeypatch):
+        data, held = _led(5, back=2)
+        self._checks(monkeypatch, (False, 1.2), None)
+        model = _fitted(monkeypatch, data, held)
+        assert not model.belowFloor and model.neighbours[0] == 'leader' and model.leads is not None
+        assert len(model.model) == len(module._OWN) + len(model.neighbours) * (len(module._LAGS) + 1)
+
+    @pytest.mark.parametrize('without, with_, lead', [(0.6, 0.5, True), (0.5, 0.6, False), (0.5, 0.5, False)])
+    def test_of_two_that_pass_the_one_with_the_lower_error_in_the_check_is_kept(self, monkeypatch, without, with_, lead):
+        """Level: the one without the lead, the fewer columns."""
+        data, held = _led(5, back=2)
+        self._checks(monkeypatch, (True, without), (True, with_))
+        model = _fitted(monkeypatch, data, held)
+        assert not model.belowFloor and (model.leads is not None) == lead
+        assert model.modelError == min(without, with_)
+
+    def test_where_neither_passes_the_last_value_is_forecast(self, monkeypatch):
+        data, held = _led(5, back=2)
+        self._checks(monkeypatch, (False, 1.1), (False, 1.2))
+        model = _fitted(monkeypatch, data, held)
+        assert model.belowFloor and model.adds() is None
+        assert _forecast(model, data) == float(data['value'].iloc[-1])
+
+    def test_a_move_only_the_lead_finds_is_still_found(self, monkeypatch):
+        data, held = _led(5)                # repeated a week later: the newest changes alone do not find it
+        model = _fitted(monkeypatch, data, held)
+        assert not model.belowFloor and model.leads == [2]
+
+    def test_one_search_does_not_write_into_the_other(self, monkeypatch):
+        """The two read one table: the search with the lead fills its column in place, the other must not see it."""
+        data, held = _led(5, back=2)
+        self._checks(monkeypatch, None, (False, 1.2))
+        first = _fitted(monkeypatch, data, held)
+        monkeypatch.setattr(module, '_MORE', ())                    # an engine with no lead at all
+        monkeypatch.setattr(module, '_withLeads', lambda *a, **k: None)
+        monkeypatch.setattr(module, '_checked', module._checked)
+        alone = _fitted(monkeypatch, data, held)
+        assert alone.neighbours == first.neighbours and np.array_equal(alone.model, first.model)
+        assert alone.modelError == first.modelError
+
 
 class TestAModelSavedBefore:
 
