@@ -204,6 +204,20 @@ The process performs wallet initialization, registers with the central
 server, starts the embedded relay, launches the engine, and serves the
 operator web interface at `https://localhost:24601`.
 
+### Updates
+
+Neurons installed with `install.sh` or the `satori` command update themselves:
+`satori` starts one small updater container, `satori-updater`
+([Watchtower](https://github.com/nicholas-fedor/watchtower), the maintained
+fork), which checks once a day for a new image. When there is one it pulls it,
+recreates the neuron with the same name, ports, settings and data folders, and
+removes the old image. It only touches containers `satori` labeled for it, and
+one updater serves every instance. To update at once, run `satori restart`. To
+turn automatic updates off, run `SATORI_AUTO_UPDATE=0 satori restart` (this
+removes the updater and the label); `satori restart` without it turns them back
+on. Local mode (`satori local`) never auto-updates. To follow a different tag
+(for example a `stable` one), set `SATORI_IMAGE_TAG` when you run `satori`.
+
 ### Opening the web interface from another computer
 
 The web interface is served over HTTPS, so the passphrase and keys cross the

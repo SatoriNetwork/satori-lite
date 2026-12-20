@@ -22,6 +22,14 @@ set IMAGE_TAG=latest
 set IMAGE=satorinet/satori-lite:%IMAGE_TAG%
 set BASE_PORT=24601
 
+:: Automatic updates: one Watchtower container (satori-updater) serves every
+:: instance. It checks daily and recreates only containers labeled
+:: com.centurylinklabs.watchtower.enable=true. SATORI_AUTO_UPDATE=0 turns it off.
+if not defined SATORI_AUTO_UPDATE set SATORI_AUTO_UPDATE=1
+set UPDATER_NAME=satori-updater
+set UPDATER_IMAGE=nickfedor/watchtower:1.25.1
+set UPDATER_ARGS=--label-enable --cleanup --interval 86400
+
 if not defined SATORI_RELAY_PUBLIC_BASE_PORT set SATORI_RELAY_PUBLIC_BASE_PORT=7777
 if not defined SATORI_RELAY_PRIVATE_BASE_PORT set SATORI_RELAY_PRIVATE_BASE_PORT=7171
 
@@ -104,8 +112,13 @@ goto :unknown
     docker rm -f satori-local-relay-%PORT%-public-nginx satori-local-relay-%PORT%-public-strfry satori-local-relay-%PORT%-private-nginx satori-local-relay-%PORT%-private-strfry >nul 2>&1
     docker network rm satori-local-relay-%PORT%-public-net satori-local-relay-%PORT%-private-net >nul 2>&1
 
+    :: Only a pulled image is updated by the updater, and only when it is on
+    set UPDATE_LABEL_ARG=
+    if "%LOCAL_MODE%"=="false" if not "%SATORI_AUTO_UPDATE%"=="0" set UPDATE_LABEL_ARG=--label com.centurylinklabs.watchtower.enable=true
+
     docker run -d --name %CONTAINER_NAME% ^
         --restart unless-stopped ^
+        %UPDATE_LABEL_ARG% ^
         -p %UI_PUBLISH% ^
         -p %PUBLIC_RELAY_PORT%:%PUBLIC_RELAY_PORT% ^
         -p %PRIVATE_RELAY_PORT%:%PRIVATE_RELAY_PORT% ^
@@ -125,6 +138,36 @@ goto :unknown
         echo Error: Failed to create container. Is Docker running?
         exit /b 1
     )
+
+    call :ensure_updater
+    exit /b 0
+
+:ensure_updater
+    :: A locally built image has nothing to pull
+    if "%LOCAL_MODE%"=="true" exit /b 0
+
+    if "%SATORI_AUTO_UPDATE%"=="0" (
+        docker inspect %UPDATER_NAME% >nul 2>&1
+        if !errorlevel! equ 0 (
+            docker rm -f %UPDATER_NAME% >nul 2>&1
+            echo Automatic updates are off: removed %UPDATER_NAME%
+        )
+        exit /b 0
+    )
+
+    docker inspect %UPDATER_NAME% >nul 2>&1
+    if !errorlevel! equ 0 (
+        :: Already there: leave it, but start it if it is stopped
+        docker start %UPDATER_NAME% >nul 2>&1
+        exit /b 0
+    )
+
+    docker run -d --name %UPDATER_NAME% --restart unless-stopped -v /var/run/docker.sock:/var/run/docker.sock %UPDATER_IMAGE% %UPDATER_ARGS% >nul 2>&1
+    if !errorlevel! equ 0 (
+        echo Automatic updates on: %UPDATER_NAME% checks daily ^(SATORI_AUTO_UPDATE=0 turns it off^)
+    ) else (
+        echo Warning: could not start the updater %UPDATER_NAME%; run 'satori restart' to update by hand.
+    )
     exit /b 0
 
 :help
@@ -139,6 +182,7 @@ echo Environment overrides:
 echo   SATORI_FORCE_ENV   Force container SATORI_ENV (e.g. prod)
 echo   SATORI_CENTRAL_URL Override central URL
 echo   SATORI_API_URL     Alias override for central URL
+echo   SATORI_AUTO_UPDATE Set to 0 to turn off daily automatic updates
 echo   SATORI_UI_BIND     Address the web UI port opens on (127.0.0.1: only this
 echo                      machine and SSH tunnels reach it)
 echo.
@@ -153,7 +197,7 @@ echo Commands:
 echo   (none)      Enter interactive CLI
 echo   start       Start the neuron container
 echo   stop        Stop the neuron container
-echo   restart     Restart the neuron container
+echo   restart     Pull the latest image and recreate the neuron container
 echo   logs        Show container logs
 echo   status      Show container status
 echo   --help      Show this help

@@ -35,6 +35,17 @@ fi
 IMAGE_TAG="${SATORI_IMAGE_TAG:-latest}"
 IMAGE="satorinet/satori-lite:${IMAGE_TAG}"
 
+# Automatic updates: one Watchtower container (satori-updater) serves every
+# instance. It checks daily and recreates only containers labeled
+# com.centurylinklabs.watchtower.enable=true, which this script sets on the
+# neuron container. SATORI_AUTO_UPDATE=0 turns it off (and removes the updater).
+# The image is the maintained fork of containrrr/watchtower (archived 2025-12).
+AUTO_UPDATE="${SATORI_AUTO_UPDATE:-1}"
+UPDATER_NAME="satori-updater"
+UPDATER_IMAGE="nickfedor/watchtower:1.25.1"
+# --interval 86400 = once a day, counted from when the updater starts.
+UPDATER_ARGS=(--label-enable --cleanup --interval 86400)
+
 CONTAINER_NAME="satori-${INSTANCE}"
 PORT=$((BASE_PORT + INSTANCE - 1))
 PUBLIC_RELAY_PORT="${SATORI_RELAY_PUBLIC_PORT:-$((PUBLIC_RELAY_BASE_PORT + INSTANCE - 1))}"
@@ -47,6 +58,36 @@ create_data_dirs() {
     mkdir -p "${DATA_DIR}/wallet"
     mkdir -p "${DATA_DIR}/models"
     mkdir -p "${DATA_DIR}/data"
+}
+
+# Function to make sure the updater container runs (never fails the caller)
+ensure_updater() {
+    # A locally built image has nothing to pull
+    [ "$LOCAL_MODE" = true ] && return 0
+
+    if [ "$AUTO_UPDATE" = "0" ]; then
+        if docker inspect "$UPDATER_NAME" >/dev/null 2>&1; then
+            docker rm -f "$UPDATER_NAME" >/dev/null 2>&1
+            echo "Automatic updates are off: removed ${UPDATER_NAME}"
+        fi
+        return 0
+    fi
+
+    if docker inspect "$UPDATER_NAME" >/dev/null 2>&1; then
+        # Already there: leave it, but start it if it is stopped
+        docker start "$UPDATER_NAME" >/dev/null 2>&1
+        return 0
+    fi
+
+    if docker run -d --name "$UPDATER_NAME" \
+        --restart unless-stopped \
+        -v /var/run/docker.sock:/var/run/docker.sock \
+        "$UPDATER_IMAGE" "${UPDATER_ARGS[@]}" >/dev/null; then
+        echo "Automatic updates on: ${UPDATER_NAME} checks daily (SATORI_AUTO_UPDATE=0 turns it off)"
+    else
+        echo "Warning: could not start the updater ${UPDATER_NAME}; run 'satori restart' to update by hand."
+    fi
+    return 0
 }
 
 # Function to create and start container
@@ -75,9 +116,16 @@ create_container() {
         satori-local-relay-${PORT}-private-nginx satori-local-relay-${PORT}-private-strfry >/dev/null 2>&1
     docker network rm satori-local-relay-${PORT}-public-net satori-local-relay-${PORT}-private-net >/dev/null 2>&1
 
+    # Only a pulled image is updated by the updater, and only when it is on
+    UPDATE_LABEL=""
+    if [ "$LOCAL_MODE" = false ] && [ "$AUTO_UPDATE" != "0" ]; then
+        UPDATE_LABEL="com.centurylinklabs.watchtower.enable=true"
+    fi
+
     # Production mode: mount data only
     docker run -d --name $CONTAINER_NAME \
         --restart unless-stopped \
+        ${UPDATE_LABEL:+--label ${UPDATE_LABEL}} \
         -p ${SATORI_UI_BIND:+${SATORI_UI_BIND}:}${PORT}:${PORT} \
         -p ${PUBLIC_RELAY_PORT}:${PUBLIC_RELAY_PORT} \
         -p ${PRIVATE_RELAY_PORT}:${PRIVATE_RELAY_PORT} \
@@ -95,6 +143,8 @@ create_container() {
         echo "Error: Failed to create container. Is Docker running?"
         exit 1
     }
+
+    ensure_updater
 }
 
 # Help
@@ -110,6 +160,7 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "  SATORI_FORCE_ENV   Force container SATORI_ENV (e.g. prod)"
     echo "  SATORI_CENTRAL_URL Override central URL"
     echo "  SATORI_API_URL     Alias override for central URL"
+    echo "  SATORI_AUTO_UPDATE Set to 0 to turn off daily automatic updates"
     echo "  SATORI_UI_BIND     Address the web UI port opens on (127.0.0.1: only this"
     echo "                     machine and SSH tunnels reach it)"
     echo ""
@@ -124,7 +175,7 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "  (none)      Enter interactive CLI"
     echo "  start       Start the neuron container"
     echo "  stop        Stop the neuron container"
-    echo "  restart     Restart the neuron container"
+    echo "  restart     Pull the latest image and recreate the neuron container"
     echo "  logs        Show container logs"
     echo "  status      Show container status"
     echo "  --help      Show this help"
