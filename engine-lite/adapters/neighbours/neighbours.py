@@ -21,7 +21,14 @@ changes.py: 'BC at'), both for a stream slower than hourly alone, as the pulse
 streams are: it reads a faster input once a step of its own (_changes), and
 where the search finds nothing on its whole past it runs again on the days the
 faster inputs cover (fit), as a neuron holds about 208 days of an hourly one.
+
+The correlation profile (profileOf, 2026-12-20) forecasts nothing: for each other
+stream it says how strongly its changes go with what the stream's own past
+leaves, how far ahead it moves, which way, and whether that holds over the
+stream's past. Correlation proposes, the search's check decides. Every reading
+of another stream, the search's and the profile's, goes through `uniform`.
 """
+from statistics import NormalDist
 from typing import Callable, Union
 import os
 import joblib
@@ -63,6 +70,14 @@ _MIN_ROWS = 200         # fewer full rows to fit on: not tried
 _SHARED_MIN_ROWS = 60   # the same, and the rows in all, for the search on the
 _SHARED_MIN_FIT = 150   # days a slow stream shares with its faster inputs
 _KEEP = 100             # with more other streams than this, the ones a screen ranks first go through the rounds
+# The profile: a stream's change over one span (the horizon, or the forecast
+# stream's step where that is longer) is tried this many spans back; 0 is the
+# newest change that can be read.
+LEADS = tuple(range(8))
+PROFILED = 10           # entries a profile keeps, the strongest first
+_CHANCE = 0.05          # how seldom the strongest of unrelated streams passes the chance level
+_PROFILE_MIN_ROWS = 60  # fewer rows with a value at a lead: no correlation there
+_BLOCK_MIN_ROWS = 10    # the same, for one stretch of the past
 
 
 def _ns(times) -> np.ndarray:
@@ -88,18 +103,96 @@ def _asOf(pt: np.ndarray, pv: np.ndarray, at: np.ndarray, fresh: int) -> np.ndar
     return np.where(has & (at - pt[j] <= fresh), pv[j], np.nan)
 
 
+def uniform(pt: np.ndarray, pv: np.ndarray, at: np.ndarray, back: int, over: int) -> np.ndarray:
+    """The one way a stream is read on another stream's clock, whatever the two
+    cadences: its change over `over` ns as it was known at each time `at`
+    less `back` ns. Each end is the stream's newest value by then, and NaN
+    where that is older than _FRESH of the stream's own units: a slower stream
+    is held, a faster one is read at the two ends, one that went quiet gives
+    nothing. No value from after `at` is read."""
+    fresh = _FRESH * _unit(pt)
+    return _asOf(pt, pv, at - back, fresh) - _asOf(pt, pv, at - back - over, fresh)
+
+
 def _changes(pt: np.ndarray, pv: np.ndarray, rowNs: np.ndarray, step: int = _HOUR) -> np.ndarray:
     """(rows, len(_LAGS)): the stream's change over its last 1, 2, 3 units
     and over the last 24 hours, as known _DELAY before each row's time.
     `step` is the unit of the stream that is forecast: where it is longer, the
     changes are over 1, 2, 3 of those."""
     at = rowNs - _DELAY
-    unit = _unit(pt)
-    fresh = _FRESH * unit
-    unit = max(unit, step)
-    now = _asOf(pt, pv, at, fresh)
+    unit = max(_unit(pt), step)
     spans = [lag * unit for lag in _LAGS[:3]] + [_LAGS[3] * _HOUR]
-    return np.stack([now - _asOf(pt, pv, at - span, fresh) for span in spans], axis=1)
+    return np.stack([uniform(pt, pv, at, 0, span) for span in spans], axis=1)
+
+
+def chance(tries: int, rows: int, overlap: int = 1) -> float:
+    """How strong a correlation must be to count: the level the strongest of
+    `tries` unrelated streams passes _CHANCE of the time, on `rows` rows.
+    `overlap`: how many rows in a row share their answer's hours (a day ahead
+    on hourly values: 24), which count as one. 1.0, never passed, with too
+    little to go on."""
+    rows = rows // max(1, overlap)
+    if rows < 2 or tries < 1:
+        return 1.0
+    return min(1.0, NormalDist().inv_cdf(1 - _CHANCE / (2 * tries)) / float(np.sqrt(rows)))
+
+
+def _together(a: np.ndarray, b: np.ndarray) -> float:
+    """How far two columns go together, from -1 to 1: the correlation of
+    their ranks, so that one large move does not speak for all. 0 where one
+    of them does not move."""
+    a, b = pd.Series(a).rank().to_numpy(), pd.Series(b).rank().to_numpy()
+    a, b = a - a.mean(), b - b.mean()
+    spread = float(np.sqrt((a @ a) * (b @ b)))
+    return float(a @ b) / spread if spread > 0 else 0.0
+
+
+def _profile(left: np.ndarray, at: np.ndarray, held: dict, span: int, overlap: int) -> list:
+    """The profile of the other streams (`held`: {uuid: (times, values)})
+    against `left`, what the stream's own past leaves of each answer, read at
+    the times `at`. For each stream, its lead with the strongest correlation:
+    {uuid, score, strength, lead, sign, steady, tries, rows}.
+
+    strength: that correlation's size. lead: how many spans back the change
+    is (LEADS). sign: 1 where the two move the same way, -1 the other way.
+    steady: in how many of the _BLOCKS stretches of the past the correlation
+    has that sign and at least half that size. tries: every stream at every
+    lead, what the chance level is set for. rows: the rows it stands on, an
+    answer's shared hours counted once. score: the strength above the
+    chance level, times the share of stretches it is steady in; 0 for what
+    chance alone gives. The PROFILED strongest, the highest score first."""
+    tries = len(held) * len(LEADS)
+    entries = []
+    for uuid in sorted(held):
+        stepAside()     # prediction first: a new value's forecast is made before the next stream
+        pt, pv = held[uuid]
+        best = None
+        for lead in LEADS:
+            x = uniform(pt, pv, at, lead * span, span)
+            has = np.isfinite(x)
+            if has.sum() < _PROFILE_MIN_ROWS:
+                continue
+            together = _together(left[has], x[has])
+            if best is None or abs(together) > abs(best[0]):
+                best = (together, lead, x, has)
+        if best is None or best[0] == 0:
+            continue
+        together, lead, x, has = best
+        steady = 0
+        for block in np.array_split(np.arange(len(left)), _BLOCKS):
+            rows = block[has[block]]
+            if len(rows) >= _BLOCK_MIN_ROWS:
+                there = _together(left[rows], x[rows])
+                steady += there * together > 0 and abs(there) >= abs(together) / 2
+        rows = int(has.sum())
+        strength = abs(together)
+        entries.append(dict(
+            uuid=uuid,
+            score=max(0.0, strength - chance(tries, rows, overlap)) * steady / _BLOCKS,
+            strength=strength, lead=lead, sign=1 if together > 0 else -1, steady=int(steady),
+            tries=tries, rows=rows // max(1, overlap)))
+    entries.sort(key=lambda entry: (-entry['score'], -entry['strength'], entry['uuid']))
+    return entries[:PROFILED]
 
 
 def _x(T: dict, chosen: list, rows: np.ndarray) -> np.ndarray:
@@ -384,6 +477,25 @@ class NeighboursAdapter(ModelAdapter):
             + (f"; uses {', '.join(u[:8] for u in self.neighbours)}" if not self.belowFloor else ''),
             color='green')
         return TrainingResult(1, self)
+
+    def profileOf(self, data: pd.DataFrame, horizonSeconds: Union[int, None] = None) -> list:
+        """The correlation profile of this stream and the other streams the
+        neuron holds (_profile), on the values the search would read. It fits
+        nothing and changes nothing here. [] without a horizon, with no other
+        stream or with too few answered values."""
+        held = self._held() if horizonSeconds is not None else {}
+        if not held:
+            return []
+        T, _, _ = self._table(data, horizonSeconds, {})
+        fit = np.flatnonzero(np.isfinite(T['y']))[-_HISTORY:]
+        if len(fit) < _SHARED_MIN_FIT:
+            return []
+        own = _ridge(T, [], fit)
+        left = T['y'][fit] - (_say(T, [], own, fit) if own is not None else 0.0)
+        horizon = int(horizonSeconds) * 10 ** 9
+        gap = float(np.median(np.diff(T['rowNs'][fit])))
+        overlap = max(1, int(round(horizon / gap))) if gap > 0 else 1
+        return _profile(left, T['rowNs'][fit] - _DELAY, held, max(horizon, T['step']), overlap)
 
     def _searchAndCheck(self, T: dict, fit: np.ndarray, candidates: list) -> tuple:
         """(whether the search passed its check on these rows, the neighbours
