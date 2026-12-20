@@ -440,18 +440,35 @@ relay plan with the engine on "Automatic" explores.
 **What neurons tell each other through central** (`_networkReportInputs`,
 `explore.inUse`, `explore.toReport`). A neuron tells central which inputs the
 models of the streams it predicts forecast with (`POST /api/v1/inputs/report`,
-`{stream: [inputs]}`, with its login): when that changes, and again each week
-while in use, never at every step. A restart takes nothing back: a report is
-taken back only by a model that is there and takes no input, or when the
-neuron no longer predicts the stream. Central hands back, on a stream of its
-list, the `inputs` enough neurons reported for it (central-lite
-`src/utils/inputs.py`). A neuron uses the hints for one thing, the order of
-its reading (`explore.hints`, `explore.nextLook`): after the streams it
+with its login): when that changes, and again each week while in use, never
+at every step. A restart takes nothing back: a report is taken back only by a
+model that is there and takes no input, or when the neuron no longer predicts
+the stream. With the inputs goes what the neuron measured (satorilib
+`reportInputs(uses, more)`; an older central is told the inputs alone):
+`error`, the model's check with its inputs over its check without them
+(`NeighboursAdapter.adds`: the same ridge on the stream's own past alone, or
+the last value where that does better, so an input that only rides beside a
+predictable stream claims nothing), and `profile`, what goes with the stream
+by the engine's correlation profile (`StreamModel.inputsProfile`: for each
+other stream held its strength, lead, sign and steadiness, the 13 strongest
+that pass the chance level, by name). A stream with a profile is told though
+its model takes no input, once and again each week.
+
+Central makes a score of each pair (central-lite `src/utils/inputs.py`): what
+the reports claim, the neurons paid at one address counted as one voice, and
+central's own record of how the neurons that use the input did on the
+contests since (`input_proofs`), which counts for more with each target and
+can take a score under 0. It hands back, on a stream of its list, `inputs`
+(the names with a score above 0) and `input_scores` (each one's score, lead
+and sign). A neuron uses them for one thing, the order of its reading
+(`explore.hints`, `explore.scores`, `explore.nextLook`): after the streams it
 predicts and the inputs its models use come the hinted inputs of the streams
-it predicts, then the streams one step further (the inputs hinted for those
-inputs, and the streams hinted to take one of its streams as an input), then
-the rest. Whether a model takes a hinted
-stream is still decided by its own check on the neuron's own data.
+it predicts, the highest score first, then the streams one step further (the
+inputs hinted for those inputs, and the streams hinted to take one of its
+streams as an input), then the rest, those with a score under 0 last. A
+stream with a minus score is still read and still searched: a hint may add a
+try, it never removes one. Whether a model takes a hinted stream is still
+decided by its own check on the neuron's own data.
 
 **When TimesFM loads** (`adapters/timesfm/timesfm_adapter.py`). Building the
 adapter loads nothing, and until the model is there its forecast is the last

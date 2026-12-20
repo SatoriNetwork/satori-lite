@@ -14,20 +14,24 @@ NeighboursAdapter), so the neuron gets to know the rest of central's list:
 - a stream that a model in use takes as an input is followed on the relays as
   an input alone: its values are kept, with no model and no prediction of it;
 - the neuron tells central which inputs its models use, and central hands
-  back, with its stream list, the inputs enough neurons reported for a stream:
-  hints, which only decide what is read first.
+  back, with its stream list, the inputs neurons reported for a stream, each
+  with a score: hints, which only decide what is read first. A score under 0
+  (an input whose users did worse than the others, by central's own record)
+  puts a stream last in the reading; it is still read and still searched.
 
 Only the rules are here; start.py does the reading and the following.
 """
 
 import bisect
 import hashlib
+import math
 
 EXPLORE_EVERY = 600.0               # seconds between looks at a stream: the pace of the whole network's reading of history
 AGAIN_AFTER = 7 * 86400.0           # a stream is looked at again this long after a look that took all there was
 SOON = 86400.0                      # and this long after one that found no history of it, or not all of it;
                                     # with no stream due, one is looked at again once its last look is this old
 PIECES_A_LOOK = 20                  # pieces a look asks for: one request to a relay
+PROFILE_TOLD = 13                   # the streams of a stream's correlation profile told to central, the strongest
 KEEP_FOLLOWING = 7 * 86400.0        # an input stays followed this long after a model last used it
 SAME_VALUE = 30.0                   # central's time of a value and the publisher's own may be seconds apart: one value
 
@@ -39,27 +43,35 @@ def order(key: str, names) -> list:
         f'explore-stream|{key}|{name}'.encode()).digest())
 
 
-def nextLook(key: str, listed, predicted, explored: dict, now: float, hinted=()):
+def nextLook(key: str, listed, predicted, explored: dict, now: float, hinted=(), scores=None):
     """The stream to look at now, or None for none.
 
     listed: the names on central's list. predicted: those this neuron
     predicts. explored: {name: {'next': when it is due again, 'looked': when
     it was last looked at, 'seen': {piece: the values it held when taken},
     'used': when a model last took it as an input}}. hinted: central's
-    hints, the nearest first (`hints`). A stream never looked at is due.
-    Of the due: first those it predicts, then the inputs its models use,
-    then the hinted, then the others, each in the neuron's own order.
+    hints, the nearest first (`hints`). scores: {name: the score central
+    gives it as an input of this neuron's streams} (`scores`). A stream
+    never looked at is due. Of the due: first those it predicts, then the
+    inputs its models use, then the hinted, the highest score first, then
+    the others, those with a score under 0 last; each in the neuron's own
+    order where nothing else tells them apart.
     With none due: the one looked at longest ago, once that is SOON ago. A
     look then costs a relay the index and the piece that grew, and a short
     list is kept about a day fresh, where a long one is still being read."""
     names = order(key, listed)
     due = [name for name in names if now >= ((explored.get(name) or {}).get('next') or 0)]
-    for first in (predicted, followed(explored, predicted, now), *hinted):
+    scores = scores or {}
+    for first in (predicted, followed(explored, predicted, now)):
         for name in due:
             if name in first:
                 return name
+    for first in hinted:
+        of = [name for name in due if name in first]
+        if of:
+            return max(of, key=lambda name: scores.get(name, 0.0))      # the first of the highest
     if due:
-        return due[0]
+        return min(due, key=lambda name: scores.get(name, 0.0) < 0)     # the first with no score under 0
 
     def looked(name: str) -> float:
         return (explored.get(name) or {}).get('looked') or 0
@@ -82,6 +94,24 @@ def hints(streams, predicted) -> tuple:
     return near, further
 
 
+def scores(streams, predicted) -> dict:
+    """{input: its score} from central's stream list, for the streams this
+    neuron predicts: each stream's `input_scores` ({input: {'score': ...}});
+    where several of its streams name one input, the highest. An older
+    central tells none."""
+    mine, told = set(predicted), {}
+    for stream in streams or ():
+        if not isinstance(stream, dict) or stream.get('name') not in mine:
+            continue
+        given = stream.get('input_scores')
+        for name, said in (given.items() if isinstance(given, dict) else ()):
+            score = said.get('score') if isinstance(said, dict) else None
+            if (isinstance(name, str) and isinstance(score, (int, float)) and not isinstance(score, bool)
+                    and math.isfinite(score)):
+                told[name] = max(told.get(name, -math.inf), float(score))
+    return told
+
+
 def inUse(known: dict, predicted, reported: dict) -> dict:
     """{stream: [inputs]} as it stands now, to compare with what central was
     told. known: the streams this neuron predicts that have a model now,
@@ -95,31 +125,44 @@ def inUse(known: dict, predicted, reported: dict) -> dict:
     return uses
 
 
-def toReport(uses: dict, reported: dict, now: float):
+def toReport(uses: dict, reported: dict, now: float, profiled=()):
     """What to tell central now of the inputs this neuron's models use, as
     {stream: [inputs]} (an empty list: none any more), or None for nothing.
 
     uses: {stream: [inputs]} now. reported: {'uses': what central last took,
-    'again': when all of it is said again, 'next': no call before this}.
+    'again': when all of it is said again, 'next': no call before this,
+    'profiled': {stream: when its profile is said again}}.
     A change is told when it happens; what is still in use is told again
-    every AGAIN_AFTER, since central counts a report for two weeks."""
+    every AGAIN_AFTER, since central counts a report for two weeks.
+    profiled: the streams with a correlation profile to tell, which goes
+    with whatever is said of its stream: one not told in the last
+    AGAIN_AFTER is said, with the inputs its model uses (often none)."""
     if now < (reported.get('next') or 0):
         return None
     before = reported.get('uses') or {}
-    changed = {stream: uses.get(stream, []) for stream in {*uses, *before}
-               if uses.get(stream, []) != before.get(stream, [])}
+    report = {stream: uses.get(stream, []) for stream in {*uses, *before}
+              if uses.get(stream, []) != before.get(stream, [])}
     if uses and now >= (reported.get('again') or 0):
-        return dict(uses, **changed)
-    return changed or None
+        report = dict(uses, **report)
+    again = reported.get('profiled') or {}
+    report.update({stream: uses.get(stream, []) for stream in profiled
+                   if stream not in report and now >= (again.get(stream) or 0)})
+    return report or None
 
 
-def reportNoted(reported: dict, uses: dict, taken: bool, now: float) -> None:
+def reportNoted(reported: dict, uses: dict, taken: bool, now: float, profiled=()) -> None:
     """Writes into `reported` how a report went: central took it, or did not
     (central down, or an older central that does not know the call), which
-    is tried again after SOON."""
+    is tried again after SOON. profiled: the streams whose profile went
+    with it."""
     if taken:
+        again = {stream: when for stream, when in (reported.get('profiled') or {}).items() if when > now}
+        again.update({stream: now + AGAIN_AFTER for stream in profiled})
         reported.update(uses={stream: list(inputs) for stream, inputs in uses.items() if inputs},
                         again=now + AGAIN_AFTER, next=0)
+        reported.pop('profiled', None)
+        if again:
+            reported['profiled'] = again
     else:
         reported['next'] = now + SOON
 

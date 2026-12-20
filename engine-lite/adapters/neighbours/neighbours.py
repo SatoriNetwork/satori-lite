@@ -27,6 +27,12 @@ stream it says how strongly its changes go with what the stream's own past
 leaves, how far ahead it moves, which way, and whether that holds over the
 stream's past. Correlation proposes, the search's check decides. Every reading
 of another stream, the search's and the profile's, goes through `uniform`.
+
+What the inputs add (adds, 2026-12-20): the model is a ridge on the stream's own
+changes too, so on a stream whose own past is predictable it beats the last
+value with an unrelated stream beside it (forecast-data/results/rank-istreams/
+wider: on such streams with nothing planted its inputs added under 1%). The
+check's error against the same ridge with no input says what the inputs give.
 """
 from statistics import NormalDist
 from typing import Callable, Union
@@ -336,6 +342,20 @@ def _checked(T: dict, fit: np.ndarray, candidates: list, misses: Union[list, Non
     return bool(done == _PERIODS and share <= _MAX_ERROR and wins >= _MIN_WINS), share, wins
 
 
+def _ownChecked(T: dict, fit: np.ndarray) -> float:
+    """The error, as a share of the last value's, of the ridge on the stream's
+    own inputs alone, over the periods _checked forecasts and from the same
+    rows. Where it cannot be fitted it says the last value."""
+    error_, last = 0.0, 0.0
+    for period in np.array_split(fit[len(fit) // 2:], _PERIODS):
+        known = fit[T['targetNs'][fit] <= T['rowNs'][period[0]]]
+        weights = _ridge(T, [], known) if len(known) else None
+        y = T['y'][period]
+        error_ += float(np.abs(y - (_say(T, [], weights, period) if weights is not None else 0.0)).sum())
+        last += float(np.abs(y).sum())
+    return error_ / last if last > 0 else np.inf
+
+
 class NeighboursAdapter(ModelAdapter):
 
     checksItself = True     # _checked, inside fit
@@ -360,6 +380,9 @@ class NeighboursAdapter(ModelAdapter):
         # It did not beat the last value (_checked): it gives the last value.
         self.belowFloor: bool = False
         self.wins: int = 0
+        # The check's error of the same ridge with no input (_ownChecked);
+        # None where it did not pass, or in a file from before it was kept.
+        self.ownError: Union[float, None] = None
         # The unit of the stream it was fitted on (_unit): an hour, or longer.
         self.step: int = _HOUR
 
@@ -376,6 +399,7 @@ class NeighboursAdapter(ModelAdapter):
                 return None
             state = {name: saved[name] for name in self._SAVED}
             state['missRange'] = saved.get('missRange')     # none in a file from before it was saved
+            state['ownError'] = saved.get('ownError')       # the same
             self.model, self.step = saved['weights'], step
             for name, value in state.items():
                 setattr(self, name, value)
@@ -387,7 +411,7 @@ class NeighboursAdapter(ModelAdapter):
     def save(self, modelpath: str, **kwargs) -> bool:
         try:
             os.makedirs(os.path.dirname(modelpath), exist_ok=True)
-            state = {name: getattr(self, name) for name in (*self._SAVED, 'missRange')}
+            state = {name: getattr(self, name) for name in (*self._SAVED, 'missRange', 'ownError')}
             state.update(weights=self.model, inputs=(_OWN, _LAGS), schema_version=_SCHEMA_VERSION)
             if self.step > _HOUR:
                 state.update(step=self.step, schema_version=_SLOW_SCHEMA_VERSION)
@@ -403,6 +427,16 @@ class NeighboursAdapter(ModelAdapter):
     def score(self, **kwargs) -> float:
         """ The error of its check over the last value's: below 1 is better. """
         return np.inf if self.modelError is None else self.modelError
+
+    def adds(self) -> Union[float, None]:
+        """What the inputs add, as a share: how far the check's error is
+        under the better of the last value's and that of the same ridge with
+        no input, over the same periods. 0.2: a fifth less error with the
+        inputs than without. None where it is not known: no model in use, or
+        one from a file saved before this was kept."""
+        if self.model is None or self.belowFloor or self.modelError is None or self.ownError is None:
+            return None
+        return 1.0 - self.modelError / min(1.0, self.ownError)
 
     def _held(self, only: Union[list, None] = None) -> dict:
         """{uuid: (times in ns, values)} of the other streams this neuron
@@ -449,7 +483,7 @@ class NeighboursAdapter(ModelAdapter):
         hourly that finds nothing that way is searched and checked once more
         on the days its faster inputs cover.
         """
-        self.model, self.neighbours, self.belowFloor = None, [], False
+        self.model, self.neighbours, self.belowFloor, self.ownError = None, [], False, None
         self.horizonSeconds = horizonSeconds
         held = self._held() if horizonSeconds is not None else {}
         if not held:
@@ -504,6 +538,7 @@ class NeighboursAdapter(ModelAdapter):
         passed, self.modelError, self.wins = _checked(T, fit, candidates, misses)
         self.missRange = missRange(misses)
         _, chosen, weights = _search(T, fit, candidates, fit[:0])
+        self.ownError = _ownChecked(T, fit) if passed and weights is not None else None
         return passed, chosen, weights
 
     @staticmethod
