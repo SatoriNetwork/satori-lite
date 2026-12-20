@@ -393,6 +393,22 @@ arrive in any order, so a model trained on same hour values would be given
 older ones when it forecasts. A stream slower than hourly is read in its own
 steps (`_unit`): its changes over its last 1, 2 and 3 steps and over 24 hours,
 fresh for 3 of its steps, so a stream with a value a day can be an input.
+Beside those 4 newest changes each stream gives one more column, its change
+at a lead (`_withLeads`, 2026-12-20): over one span (the horizon, or the
+stream's step where that is longer) at the one lead, 1 to 7 spans back, that
+goes most with what the stream's own past leaves, picked on the rows a search
+may read and kept with the model (`leads`). The newest changes alone could not
+find a move that another stream repeats a week later. Measured before it was
+built (`forecast-data/results/rank-istreams/wider`, limits fixed before the
+run): on made streams with such a lead the error fell from 0.955 to 0.663 of
+the last value's, on 55 pulse streams from 0.814 to 0.809, on 34 weather
+streams it went from 0.964 to 0.965, and with nothing to find it stayed
+unused. A search costs more for it: 11.9 s in place of 7.6 among 115 other
+streams, 28.9 s in place of 11.4 among 1,000; a prediction made during one is
+as fast as before (`forecast-data/results/rank-istreams/prediction-first`).
+Measured there and not built, as each missed a limit or gained too little:
+all 7 leads as columns, a slower stream's age, proportional changes, no
+screen with 6 inputs, and inputs on a stream whose default model passes.
 Which streams: each round tries every other
 stream as one more input and keeps the one with the lowest error over 5
 stretches of the past (each forecast from the others), while that is at least

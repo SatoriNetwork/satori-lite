@@ -33,6 +33,17 @@ changes too, so on a stream whose own past is predictable it beats the last
 value with an unrelated stream beside it (forecast-data/results/rank-istreams/
 wider: on such streams with nothing planted its inputs added under 1%). The
 check's error against the same ridge with no input says what the inputs give.
+
+A lead, measured on 2026-12-20 (forecast-data/results/rank-istreams/wider, its
+wider.py: 'lead1', which passed every limit fixed before the run): beside a
+stream's newest changes, its change over one span at the one lead, 1 to 7
+spans back, that goes most with what the stream's own past leaves on the rows
+a search may read (_withLeads), so a move repeated a week later is found.
+Measured there and not built: all 7 leads as columns (no better on real
+streams), a slower stream's age (it passed alone, and missed a limit beside
+the lead: wider/built), proportional changes, no screen and 6 inputs, and
+inputs on a stream whose default model passes (each missed a limit or gained
+too little).
 """
 from statistics import NormalDist
 from typing import Callable, Union
@@ -76,6 +87,10 @@ _MIN_ROWS = 200         # fewer full rows to fit on: not tried
 _SHARED_MIN_ROWS = 60   # the same, and the rows in all, for the search on the
 _SHARED_MIN_FIT = 150   # days a slow stream shares with its faster inputs
 _KEEP = 100             # with more other streams than this, the ones a screen ranks first go through the rounds
+# Beside its newest changes a neighbour gives its change at one lead
+# (_withLeads): over one span, this many spans back.
+LEAD_SPANS = (1, 2, 3, 4, 5, 6, 7)
+_MORE = ('lead',)
 # The profile: a stream's change over one span (the horizon, or the forecast
 # stream's step where that is longer) is tried this many spans back; 0 is the
 # newest change that can be read.
@@ -129,6 +144,54 @@ def _changes(pt: np.ndarray, pv: np.ndarray, rowNs: np.ndarray, step: int = _HOU
     unit = max(_unit(pt), step)
     spans = [lag * unit for lag in _LAGS[:3]] + [_LAGS[3] * _HOUR]
     return np.stack([uniform(pt, pv, at, 0, span) for span in spans], axis=1)
+
+
+def _ranks(x: np.ndarray) -> np.ndarray:
+    ranks = pd.Series(x).rank().to_numpy()
+    return ranks - ranks.mean()
+
+
+def _atLeads(pt: np.ndarray, pv: np.ndarray, at: np.ndarray, span: int) -> np.ndarray:
+    """(rows, len(LEAD_SPANS)): the stream's change over one span at each
+    lead, what `uniform` gives for it (back: the lead's spans, over: one
+    span), with each end read once."""
+    fresh = _FRESH * _unit(pt)
+    ends = {k: _asOf(pt, pv, at - k * span, fresh) for k in {*LEAD_SPANS, *(k + 1 for k in LEAD_SPANS)}}
+    return np.stack([ends[k] - ends[k + 1] for k in LEAD_SPANS], axis=1)
+
+
+def _withLeads(T: dict, fit: np.ndarray, candidates: list) -> None:
+    """Fills, for each candidate, its last column of the table and which it
+    is (T['leads']): the stream's change over one span at the lead of
+    LEAD_SPANS that goes most with what the stream's own inputs leave, on
+    the fit's rows alone (the correlation of ranks, the profile's way). In
+    place: every search picks its candidates' leads anew before it reads
+    them. Nothing where the table holds no streams to read (T['streams'])."""
+    streams = T.get('streams')
+    if not streams:
+        return
+    own = _ridge(T, [], fit)
+    left = T['y'][fit] - (_say(T, [], own, fit) if own is not None else 0.0)
+    at, span = T['rowNs'] - _DELAY, T['span']
+    ranked = {}     # the ranks of what is left, on the rows a lead has values for: streams held alike share them
+    for c in candidates:
+        stepAside()     # prediction first: a new value's forecast is made before the next stream
+        columns = _atLeads(*streams[c], at, span)
+        most, best = 0.0, 0
+        for i in range(len(LEAD_SPANS)):
+            x = columns[fit, i]
+            has = np.isfinite(x)
+            if has.sum() < _PROFILE_MIN_ROWS:
+                continue
+            key = has.tobytes()
+            if key not in ranked:
+                ranked[key] = _ranks(left[has])
+            a, b = ranked[key], _ranks(x[has])
+            spread = float(np.sqrt((a @ a) * (b @ b)))
+            together = abs(float(a @ b)) / spread if spread > 0 else 0.0
+            if together > most:
+                most, best = together, i
+        T['nb'][:, c, -1], T['leads'][c] = columns[:, best], LEAD_SPANS[best]
 
 
 def chance(tries: int, rows: int, overlap: int = 1) -> float:
@@ -309,14 +372,23 @@ def _select(T: dict, fit: np.ndarray, candidates: list) -> list:
     return chosen
 
 
-def _search(T: dict, fit: np.ndarray, candidates: list, rows: np.ndarray) -> tuple:
-    """(the changes expected for `rows`, the neighbours used, the weights).
-    Zeros with no neighbour worth using."""
+def _searched(T: dict, fit: np.ndarray, candidates: list, rows: np.ndarray) -> tuple:
+    """(the changes expected for `rows`, the neighbours used, the weights, the
+    lead each of them is read at: None where the table holds no streams to
+    read). Zeros with no neighbour worth using. Each candidate's lead is
+    picked first, on the fit's rows alone."""
+    _withLeads(T, fit, candidates)
     chosen = _select(T, fit, candidates)
     weights = _ridge(T, chosen, fit) if chosen else None
     if weights is None:
-        return np.zeros(len(rows)), [], None
-    return _say(T, chosen, weights, rows), chosen, weights
+        return np.zeros(len(rows)), [], None, None
+    leads = [int(T['leads'][c]) for c in chosen] if T.get('streams') else None
+    return _say(T, chosen, weights, rows), chosen, weights, leads
+
+
+def _search(T: dict, fit: np.ndarray, candidates: list, rows: np.ndarray) -> tuple:
+    """(the changes expected for `rows`, the neighbours used, the weights)."""
+    return _searched(T, fit, candidates, rows)[:3]
 
 
 def _checked(T: dict, fit: np.ndarray, candidates: list, misses: Union[list, None] = None) -> tuple:
@@ -371,11 +443,15 @@ class NeighboursAdapter(ModelAdapter):
     def __init__(self, **kwargs):
         super().__init__()
         self.uid: str = str(kwargs.get('uid') or '')
-        # The ridge's weights: the own inputs, then len(_LAGS) for each neighbour.
+        # The ridge's weights: the own inputs, then for each neighbour its
+        # len(_LAGS) changes and its change at its lead (in a model from
+        # before the lead, `leads` None: the changes alone).
         self.model: Union[np.ndarray, None] = None
         self.modelError: float = None
         # The uuids of the streams it takes as inputs, in the weights' order.
         self.neighbours: list = []
+        # The lead each of them is read at, in spans back (LEAD_SPANS).
+        self.leads: Union[list, None] = None
         self.horizonSeconds: Union[int, None] = None
         # It did not beat the last value (_checked): it gives the last value.
         self.belowFloor: bool = False
@@ -394,10 +470,14 @@ class NeighboursAdapter(ModelAdapter):
             saved = joblib.load(modelPath)
             step = saved.get('step', _HOUR)
             version = _SLOW_SCHEMA_VERSION if step > _HOUR else _SCHEMA_VERSION
-            if saved.get('schema_version') != version or saved.get('inputs') != (_OWN, _LAGS):
+            # One saved before a neighbour was read at a lead has none: it
+            # forecasts as it did until it is fitted again.
+            before = saved.get('inputs') == (_OWN, _LAGS)
+            if saved.get('schema_version') != version or not (before or saved.get('inputs') == (_OWN, _LAGS, _MORE)):
                 warning(f"Refusing to load a model of other inputs. Will retrain. Path: {modelPath}")
                 return None
             state = {name: saved[name] for name in self._SAVED}
+            state['leads'] = None if before else saved['leads']
             state['missRange'] = saved.get('missRange')     # none in a file from before it was saved
             state['ownError'] = saved.get('ownError')       # the same
             self.model, self.step = saved['weights'], step
@@ -412,7 +492,10 @@ class NeighboursAdapter(ModelAdapter):
         try:
             os.makedirs(os.path.dirname(modelpath), exist_ok=True)
             state = {name: getattr(self, name) for name in (*self._SAVED, 'missRange', 'ownError')}
-            state.update(weights=self.model, inputs=(_OWN, _LAGS), schema_version=_SCHEMA_VERSION)
+            # An engine from before the lead asks for (_OWN, _LAGS): it does
+            # not take this file for one of its own, and fits anew.
+            state.update(weights=self.model, schema_version=_SCHEMA_VERSION, leads=self.leads,
+                         inputs=(_OWN, _LAGS) if self.leads is None else (_OWN, _LAGS, _MORE))
             if self.step > _HOUR:
                 state.update(step=self.step, schema_version=_SLOW_SCHEMA_VERSION)
             joblib.dump(state, modelpath)
@@ -462,18 +545,22 @@ class NeighboursAdapter(ModelAdapter):
     def _table(self, data: pd.DataFrame, horizonSeconds: int, held: dict) -> tuple:
         """(what the search reads, the uuids of its neighbours by column,
         the last observed value): the default model's own rows and target,
-        and each held stream's changes as known _DELAY before each row."""
+        and each held stream's changes as known _DELAY before each row, with
+        one more column a stream, empty, for its change at the lead a search
+        picks (_withLeads); the streams themselves go with it for that."""
         own = XgbAdapter()
         dataset, _ = own._manageData(data, horizonSeconds)
         rowNs = _ns(own._rowTimes)
         y = dataset['tomorrow'].to_numpy(dtype=float)
         targetNs = np.where(np.isfinite(y), _ns(own._targetTimes), np.iinfo('int64').max)
         uuids, step = sorted(held), _unit(rowNs)
+        nb = np.full((len(y), len(uuids), len(_LAGS) + len(_MORE)), np.nan)
+        for c, u in enumerate(uuids):
+            nb[:, c, :len(_LAGS)] = _changes(*held[u], rowNs, step)
         return dict(
-            step=step,
-            own=dataset[_OWN].to_numpy(dtype=float), y=y, rowNs=rowNs, targetNs=targetNs,
-            nb=(np.stack([_changes(*held[u], rowNs, step) for u in uuids], axis=1) if uuids
-                else np.zeros((len(y), 0, len(_LAGS))))), uuids, own._lastObservedValue
+            step=step, span=max(int(horizonSeconds) * 10 ** 9, step), streams=[held[u] for u in uuids],
+            leads=np.full(len(uuids), LEAD_SPANS[0], dtype=int), nb=nb,
+            own=dataset[_OWN].to_numpy(dtype=float), y=y, rowNs=rowNs, targetNs=targetNs), uuids, own._lastObservedValue
 
     def fit(self, data: pd.DataFrame, horizonSeconds: Union[int, None] = None, **kwargs) -> TrainingResult:
         """
@@ -484,6 +571,7 @@ class NeighboursAdapter(ModelAdapter):
         on the days its faster inputs cover.
         """
         self.model, self.neighbours, self.belowFloor, self.ownError = None, [], False, None
+        self.leads = None
         self.horizonSeconds = horizonSeconds
         held = self._held() if horizonSeconds is not None else {}
         if not held:
@@ -495,15 +583,15 @@ class NeighboursAdapter(ModelAdapter):
         if len(fit) < _MIN_FIT and shared is None:
             return TrainingResult(1, self)
         candidates = list(range(len(uuids)))
-        passed, chosen, weights = False, [], None
+        passed, chosen, weights, leads = False, [], None, None
         if len(fit) >= _MIN_FIT:
-            passed, chosen, weights = self._searchAndCheck(T, fit, candidates)
+            passed, chosen, weights, leads = self._searchAndCheck(T, fit, candidates)
         if shared is not None and (not passed or weights is None):
             fit = shared
-            passed, chosen, weights = self._searchAndCheck(dict(T, minRows=_SHARED_MIN_ROWS), fit, candidates)
+            passed, chosen, weights, leads = self._searchAndCheck(dict(T, minRows=_SHARED_MIN_ROWS), fit, candidates)
         self.belowFloor = not passed or weights is None
         if weights is not None:
-            self.model, self.neighbours = weights, [uuids[c] for c in chosen]
+            self.model, self.neighbours, self.leads = weights, [uuids[c] for c in chosen], leads
         info(
             f"Stream {self.uid[:8]} searched {len(uuids)} other streams on {len(fit)} values: "
             + (f"error {self.modelError:.3f} of the last value's, better in {self.wins} of {_PERIODS}"
@@ -533,13 +621,27 @@ class NeighboursAdapter(ModelAdapter):
 
     def _searchAndCheck(self, T: dict, fit: np.ndarray, candidates: list) -> tuple:
         """(whether the search passed its check on these rows, the neighbours
-        it uses, the weights), and the check's numbers kept."""
+        it uses, the weights, the lead each neighbour is read at), and the
+        check's numbers kept."""
         misses = []
         passed, self.modelError, self.wins = _checked(T, fit, candidates, misses)
         self.missRange = missRange(misses)
-        _, chosen, weights = _search(T, fit, candidates, fit[:0])
+        _, chosen, weights, leads = _searched(T, fit, candidates, fit[:0])
         self.ownError = _ownChecked(T, fit) if passed and weights is not None else None
-        return passed, chosen, weights
+        return passed, chosen, weights, leads
+
+    @staticmethod
+    def _reads(stream: Union[tuple, None], lead: Union[int, None], rowNs: np.ndarray, step: int, horizonSeconds: int) -> np.ndarray:
+        """What a neighbour gives for the newest row: its changes, and with a
+        lead (None: a model from before it) its change at that lead. NaN,
+        which adds nothing, for one that is gone."""
+        if stream is None:
+            return np.full(len(_LAGS) + (0 if lead is None else len(_MORE)), np.nan)
+        changes = _changes(*stream, rowNs, step)[0]
+        if lead is None:
+            return changes
+        span = max(int(horizonSeconds) * 10 ** 9, step)
+        return np.r_[changes, uniform(*stream, rowNs - _DELAY, lead * span, span)[0]]
 
     @staticmethod
     def _sharedRows(T: dict, fit: np.ndarray, times: list) -> Union[np.ndarray, None]:
@@ -579,8 +681,8 @@ class NeighboursAdapter(ModelAdapter):
                 'date_time': [pd.Timestamp(dataset.index[-1]) + pd.Timedelta(seconds=horizonSeconds)],
                 'pred': [own._lastObservedValue]})
         x = np.concatenate([dataset[_OWN].to_numpy(dtype=float)[-1]] + [
-            _changes(*held[u], rowNs, step)[0] if u in held else np.full(len(_LAGS), np.nan)
-            for u in self.neighbours])
+            self._reads(held.get(u), lead, rowNs, step, horizonSeconds)
+            for u, lead in zip(self.neighbours, self.leads or [None] * len(self.neighbours))])
         change = float(np.nan_to_num(x) @ self.model)
         return pd.DataFrame({
             'date_time': [pd.Timestamp(dataset.index[-1]) + pd.Timedelta(seconds=horizonSeconds)],
