@@ -70,29 +70,20 @@ MIN_HORIZONS_FOR_TRAINED_MODEL = 3
 # (Engine.holdInput): what a model reads of a stream (interface.CHECK_HISTORY).
 INPUT_VALUES = 5000
 
-# Only expose adapters whose dependency loaded successfully.
-VALID_ADAPTER_CHOICES = ['auto'] + [
-    k for k, v in ADAPTER_REGISTRY.items() if v is not None
-]
-
 
 def _getPreferredAdapterSetting() -> str:
-    """Read engine.preferred_adapter from neuron config; 'auto' if absent."""
-    try:
-        from satorineuron import config as _neuronConfig
-        cfg = _neuronConfig.get() or {}
-        engineCfg = cfg.get('engine') or {}
-        return engineCfg.get('preferred_adapter', 'auto') or 'auto'
-    except Exception:
-        return 'auto'
+    """'auto', whatever was once chosen on the page (engine.preferred_adapter in
+    the config, no longer read). For development alone, SATORI_ADAPTER in the
+    environment names one of ADAPTER_REGISTRY."""
+    return os.environ.get('SATORI_ADAPTER') or 'auto'
 
 
 def buildPreferredAdapters() -> list:
     """
-    Resolve the preferredAdapters list from neuron config.
+    Resolve the preferredAdapters list (_getPreferredAdapterSetting).
 
     - 'auto'  → ETS → XGBoost → Starter (skipping any None entries)
-    - explicit key → user's pick first, Starter appended as a safety net
+    - explicit key → that one first, Starter appended as a safety net
     """
     choice = _getPreferredAdapterSetting()
     auto = [a for a in AUTO_ADAPTERS if a is not None]
@@ -269,8 +260,7 @@ class StreamModel:
         streamModel._modelLock = threading.RLock()
         streamModel.sink = sink
         streamModel.cpu = getProcessorCount()
-        # Config-driven: reads engine.preferred_adapter from neuron config
-        # ('auto' = [ETS, XGB, Starter]; explicit key forces that adapter).
+        # Automatic, unless SATORI_ADAPTER names another (_getPreferredAdapterSetting).
         streamModel.preferredAdapters = buildPreferredAdapters()
         streamModel.defaultAdapters = buildPreferredAdapters()
         streamModel.failedAdapters = []
@@ -445,7 +435,13 @@ class StreamModel:
                 misses = model.missRange if model.checksItself or model is self.extra else self._checkedRange
                 if getattr(model, 'horizonSeconds', self.horizonSeconds) != self.horizonSeconds:
                     misses = None       # it gives the last value there
-            return rangeAround(forecast, misses or changeRange(self.data, self.horizonSeconds))
+            low, high = rangeAround(forecast, misses or changeRange(self.data, self.horizonSeconds)) or (None, None)
+            if low is None:
+                return None
+            # A count or a price is not expected under zero: a stream that never was has no range there.
+            if low < 0 <= forecast and not (pd.to_numeric(self.data['value'], errors='coerce') < 0).any():
+                low = 0.0
+            return low, high
         except Exception as e:
             warning(f"No range for stream {self.streamUuid}: {e}")
             return None

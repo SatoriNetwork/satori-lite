@@ -230,7 +230,7 @@ clean retrain (same pattern as XGB's v2 gate).
 
 ```yaml
 engine:
-  preferred_adapter: multivariate   # the only required opt-in
+  # the opt-in is SATORI_ADAPTER=multivariate in the environment (preferred_adapter is not read since 2026-12-20)
   multivariate:
     head: xgboost
     top_k: 5

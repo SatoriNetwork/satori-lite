@@ -188,3 +188,30 @@ class TestStreamModel:
         m = self._model(_frame(_walk(5, 100)))
         assert m.predictForRelay(_row('2026-01-05 04:00:01', 7.0)) == '7.0'
         assert m.relayRange is None and isinstance(m.stable, StarterAdapter)
+
+    def test_a_stream_never_under_zero_has_no_range_there(self):
+        values = np.abs(np.random.default_rng(4).normal(0, 10, 300))
+        m = self._model(_frame(values))
+        low, high = changeRange(m.data, DAY)
+        assert m._rangeAround(1.0) == (0.0, 1.0 + high) and 1.0 + low < 0
+        assert m._rangeAround(500.0) == (500.0 + low, 500.0 + high)
+        assert m._rangeAround(-1.0) == (-1.0 + low, -1.0 + high)        # the forecast is never outside it
+        values[7] = -0.5
+        m = self._model(_frame(values))
+        assert m._rangeAround(1.0) == rangeAround(1.0, changeRange(m.data, DAY)) and m._rangeAround(1.0)[0] < 0
+
+
+class TestNoChoiceOfAdapter:
+
+    def test_a_choice_once_saved_is_not_read(self, monkeypatch):
+        from satorineuron import config
+        monkeypatch.delenv('SATORI_ADAPTER', raising=False)
+        monkeypatch.setattr(config, 'get', lambda *a, **k: {'engine': {'preferred_adapter': 'ets'}})
+        assert engine_module._getPreferredAdapterSetting() == 'auto'
+        assert engine_module.buildPreferredAdapters()[0] is XgbAdapter
+
+    def test_development_names_one_in_the_environment(self, monkeypatch):
+        monkeypatch.setenv('SATORI_ADAPTER', 'ets')
+        assert engine_module.buildPreferredAdapters()[0] is ETSAdapter
+        monkeypatch.setenv('SATORI_ADAPTER', 'no such')
+        assert engine_module.buildPreferredAdapters()[0] is XgbAdapter

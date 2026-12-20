@@ -361,14 +361,16 @@ the last value. The order is fixed and it is the first that passes, not the
 lowest error: the adapters' errors are measured on different forecasts. The
 extra is kept over a restart by its own model file and its `<Adapter>.passed`
 file, which holds the horizon. Where the default model passes, no extra is
-fitted. A stream with an adapter chosen in Settings tries none. An extra whose
+fitted. A stream with an adapter named by `SATORI_ADAPTER` tries none. An extra whose
 `condition` the stream or the machine does not meet is passed over. While one
 is still loading (`readiness()` is None) nothing is changed and the turn is
 tried again at the stream's next turn; the check of a chosen adapter waits the
 same way.
 
-**What a user can choose** (the page "Prediction engine", `engine.preferred_adapter`):
-"Automatic" (`auto`, the default model above and what it tries beside it), "XGBoost" (`XgbTreesAdapter`: the
+**No choice of adapter.** Every stream is on "Automatic" (`auto`, the default model above and what it tries beside it).
+The page's choice was taken out on 2026-12-20: a chosen adapter left the neuron without the other models, the inputs
+and the exploring. One once saved (`engine.preferred_adapter`) is not read. For development, `SATORI_ADAPTER` in the
+environment names one of `ADAPTER_REGISTRY`, among them `xgboost` (`XgbTreesAdapter`: the
 XGBoost model beside the default one, the lower error of those that pass), ETS
 and TimesFM. `StreamModel.forecastsWith` tells the page which adapter's model
 gives a stream's forecasts, or that they are the last value.
