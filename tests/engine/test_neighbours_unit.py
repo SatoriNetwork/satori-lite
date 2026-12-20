@@ -6,6 +6,11 @@ A neighbour read in its own steps and the screen before the rounds were measured
 (forecast-data/results/inputs-search-3); the answers pinned for them are that measured file's
 (inputs-search-3/same_as_tested3.py). How a daily stream reads hourly ones was measured on 2026-12-19
 (forecast-data/results/inputs-cadence-2); same_as_built.py there holds this adapter to that file's answers.
+
+Since 2026-12-20 a neighbour is also read at one lead (tests/engine/test_inputs_lead.py), which was measured in
+forecast-data/results/rank-istreams/wider. The forecasts pinned below are this adapter's with that reading: the same
+planted streams found as before, each with one more column, so the numbers moved (the earlier ones are in git).
+wider/built/lead-alone holds this adapter to the measured search's answers, 40 of 40 weeks.
 """
 
 from types import SimpleNamespace
@@ -98,15 +103,16 @@ def _forecast(adapter, data):
 
 
 class TestTheTestedSearch:
-    """The answers of the frozen offline search on the same values (inputs-search-2/same_as_tested.py)."""
+    """The streams the frozen offline search found on the same values (inputs-search-2/same_as_tested.py), and
+    this adapter's forecast with them (see the note above: it was 4.997463392 and 1.089060707 before the lead)."""
 
     @pytest.mark.parametrize('seed, neighbours, change', [
-        (48000, ['n002', 'n020', 'n007'], 4.997463392),
-        (48001, ['n002', 'n007', 'n020'], 1.089060707)])
+        (48000, ['n002', 'n007', 'n020'], 4.735798039),
+        (48001, ['n002', 'n007', 'n020'], 1.151928602)])
     def test_it_finds_the_planted_streams_and_gives_the_tested_forecast(self, others, seed, neighbours, change):
         values, peers = _lead(seed)
         adapter, data = _fitted(values, peers, 2501, others)
-        assert adapter.neighbours == neighbours
+        assert adapter.neighbours == neighbours and set(neighbours) == {f'n{k:03d}' for k in LEADS}
         assert not adapter.belowFloor and adapter.wins >= 4 and adapter.modelError <= 0.90
         assert _forecast(adapter, data) - values[2500] == pytest.approx(change, abs=1e-6)
 
@@ -231,7 +237,7 @@ class TestANeighbourInItsOwnSteps:
         adapter.fit(data=data, horizonSeconds=DAY)
         assert adapter.neighbours == ['n007', 'n002', 'n020']
         assert not adapter.belowFloor and adapter.wins >= 4 and adapter.modelError <= 0.90
-        assert _forecast(adapter, data) - values[4900] == pytest.approx(7.02365019, abs=1e-6)
+        assert _forecast(adapter, data) - values[4900] == pytest.approx(6.745834819, abs=1e-6)     # 7.02365019 before the lead
 
 
 class TestTheScreen:
@@ -246,6 +252,9 @@ class TestTheScreen:
         adapter, data = _fitted(values, peers, 2901, others)
         assert adapter.neighbours == ['n002', 'n007', 'n020']
         assert not adapter.belowFloor and adapter.wins >= 4
+        # The search without the lead has the lower error in its check here and is the one kept (the lead is a
+        # try): the forecast is the one from before the lead. With the lead it was 2.402820462.
+        assert adapter.leads is None
         assert _forecast(adapter, data) - values[2900] == pytest.approx(1.871674508, abs=1e-6)
 
     def test_the_screen_keeps_the_planted_streams_and_a_hundred_in_all(self, others):
@@ -253,7 +262,9 @@ class TestTheScreen:
         others(_held(peers, 1500))
         adapter = NeighboursAdapter(uid='mine')
         table, uuids, _ = adapter._table(_frame(_times(1500), values), DAY, adapter._held())
-        kept = module._screen(table, np.flatnonzero(np.isfinite(table['y'])), list(range(300)))
+        fit = np.flatnonzero(np.isfinite(table['y']))
+        module._withLeads(table, fit, list(range(300)))         # as a search does first: each stream's lead
+        kept = module._screen(table, fit, list(range(300)))
         assert len(kept) == 100 and kept == sorted(kept) and {2, 7, 20} <= set(kept)
 
 

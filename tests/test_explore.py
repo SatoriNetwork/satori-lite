@@ -81,6 +81,60 @@ class TestTheNextLook:
         assert looks[:2] == ['btc', 'gold'] and set(looks[2:5]) == {'oil', 'rain', 'wheat'}
         assert looks[2:5] == explore.order(KEY, ['oil', 'rain', 'wheat']) and looks[5:] == explore.order(KEY, ['sun', 'tin'])
 
+    def test_of_the_hinted_the_highest_score_is_read_first(self):
+        """Central tells each hint's score (`input_scores`). Of the hinted streams that are due, the one with the
+        highest score is read first; where no score is told, or two are level, the neuron's own order stands."""
+        streams = [{'name': 'btc', 'inputs': ['eth', 'gold', 'silver'],
+                    'input_scores': {'eth': {'score': 0.1}, 'gold': {'score': 0.4, 'lead': 2, 'sign': -1}, 'silver': {'score': 0.25}}}]
+        assert explore.scores(streams, {'btc'}) == {'eth': 0.1, 'gold': 0.4, 'silver': 0.25}
+        explored, looks = {'btc': {'next': NOW + WEEK}}, []
+        for _ in range(3):
+            looks.append(explore.nextLook(KEY, LISTED, {'btc'}, explored, NOW, explore.hints(streams, {'btc'}),
+                                          explore.scores(streams, {'btc'})))
+            explored[looks[-1]] = {'next': NOW + WEEK}
+        assert looks == ['gold', 'silver', 'eth']
+        # An older central names the hints and no score: the neuron's own order, as before.
+        older = [{'name': 'btc', 'inputs': ['eth', 'gold', 'silver']}]
+        assert explore.scores(older, {'btc'}) == {}
+        explored = {'btc': {'next': NOW + WEEK}}
+        assert explore.nextLook(KEY, LISTED, {'btc'}, explored, NOW, explore.hints(older, {'btc'}),
+                                explore.scores(older, {'btc'})) == explore.order(KEY, ['eth', 'gold', 'silver'])[0]
+
+    def test_a_score_is_the_highest_any_of_its_streams_gives_and_only_a_number_counts(self):
+        streams = [{'name': 'btc', 'input_scores': {'gold': {'score': 0.1}, 'oil': {'score': -0.3}, 'tin': {'score': 'high'},
+                                                    'rain': {'score': True}, 'sun': 0.9, 7: {'score': 0.5}, 'zinc': {'score': float('nan')}}},
+                   {'name': 'eth', 'input_scores': {'gold': {'score': 0.6}, 'oil': {'score': -0.1}}},
+                   {'name': 'wheat', 'input_scores': {'gold': {'score': 0.99}}}, 'not a stream', {'name': 'corn', 'input_scores': None}]
+        assert explore.scores(streams, {'btc', 'eth', 'corn'}) == {'gold': 0.6, 'oil': -0.1}
+        assert explore.scores(None, {'btc'}) == {}
+
+    def test_a_stream_with_a_score_under_nothing_is_read_last_and_still_read(self):
+        """An input that lost live (central's own record) is read after every other stream, never left out."""
+        others = explore.order(KEY, ['eth', 'gold', 'silver'])
+        first = others[0]
+        explored, looks = {'btc': {'next': NOW + WEEK}}, []
+        for _ in range(3):
+            looks.append(explore.nextLook(KEY, LISTED, {'btc'}, explored, NOW, scores={first: -0.2}))
+            explored[looks[-1]] = {'next': NOW + WEEK}
+        assert looks == [others[1], others[2], first]
+        # One it predicts, or one a model of its own uses, is read first whatever its score.
+        assert explore.nextLook(KEY, LISTED, {'btc'}, {}, NOW, scores={'btc': -1.0}) == 'btc'
+        explored = {'btc': {'next': NOW + WEEK}, first: {'used': NOW - HOUR}}
+        assert explore.nextLook(KEY, LISTED, {'btc'}, explored, NOW, scores={first: -1.0}) == first
+
+    def test_one_under_nothing_is_last_also_where_it_is_hinted_a_step_further(self):
+        """Found on a real central (12-20): an input that lost for this neuron's stream was still an input hinted
+        for one of its hints, and so was read before the streams no one hints."""
+        streams = [{'name': 'btc', 'inputs': ['eth'], 'input_scores': {'eth': {'score': 0.3}, 'gold': {'score': -0.4}}},
+                   {'name': 'eth', 'inputs': ['gold'], 'input_scores': {'gold': {'score': 0.2}}}]
+        hinted, scores = explore.hints(streams, {'btc'}), explore.scores(streams, {'btc'})
+        assert hinted == ({'eth'}, {'gold'}) and scores == {'eth': 0.3, 'gold': -0.4}
+        explored, looks = {'btc': {'next': NOW + WEEK}}, []
+        for _ in range(3):
+            looks.append(explore.nextLook(KEY, LISTED, {'btc'}, explored, NOW, hinted, scores))
+            explored[looks[-1]] = {'next': NOW + WEEK}
+        assert looks == ['eth', 'silver', 'gold']
+
     def test_an_input_a_model_uses_comes_before_the_hinted(self):
         explored = {'btc': {'next': NOW + WEEK}, 'gold': {'used': NOW - HOUR}}
         assert explore.nextLook(KEY, LISTED, {'btc'}, explored, NOW, hinted=[{'eth', 'silver'}]) == 'gold'
@@ -184,6 +238,24 @@ class TestWhatALookGave:
         explore.reportNoted(told, {}, True, NOW + WEEK)
         assert told['uses'] == {} and explore.toReport({}, told, NOW + 3 * WEEK) is None    # nothing in use: nothing said
 
+    def test_a_stream_with_a_profile_is_told_once_and_again_each_week(self):
+        """What goes with a stream (its correlation profile) is told though no model uses an input."""
+        assert explore.toReport({}, {}, NOW, profiled={'btc'}) == {'btc': []}
+        told = {}
+        explore.reportNoted(told, {}, True, NOW, profiled={'btc'})
+        assert explore.toReport({}, told, NOW + HOUR, profiled={'btc'}) is None
+        assert explore.toReport({}, told, NOW + HOUR, profiled={'btc', 'eth'}) == {'eth': []}       # a new one
+        assert explore.toReport({'btc': ['gold']}, told, NOW + HOUR, profiled={'btc'}) == {'btc': ['gold']}
+        assert explore.toReport({}, told, NOW + WEEK, profiled={'btc'}) == {'btc': []}
+        explore.reportNoted(told, {}, False, NOW + WEEK, profiled={'btc'})                           # central is down
+        assert explore.toReport({}, told, NOW + WEEK + HOUR, profiled={'btc'}) is None
+        assert explore.toReport({}, told, NOW + WEEK + DAY, profiled={'btc'}) == {'btc': []}
+        # A profile that is gone says nothing, and what was noted of it does not stay for ever.
+        explore.reportNoted(told, {}, True, NOW + 3 * WEEK, profiled={'eth'})
+        assert set(told['profiled']) == {'eth'} and explore.toReport({}, told, NOW + 3 * WEEK, profiled=()) is None
+        explore.reportNoted(told, {}, True, NOW + 5 * WEEK)
+        assert 'profiled' not in told
+
     def test_a_report_central_did_not_take_is_tried_again_in_a_day(self):
         told = {'uses': {'btc': ['gold']}, 'again': NOW + WEEK, 'next': 0}
         explore.reportNoted(told, {'btc': ['oil']}, False, NOW)
@@ -247,10 +319,11 @@ class Central:
     """Central's taking of the reports of inputs: what it was told, in order. `down`: it takes none."""
 
     def __init__(self):
-        self.told, self.down = [], False
+        self.told, self.more, self.down = [], [], False
 
-    def reportInputs(self, uses):
+    def reportInputs(self, uses, more=None):
         self.told.append(uses)
+        self.more.append(more)
         return None if self.down else uses
 
 
@@ -471,6 +544,63 @@ class TestTheNeuronsStep:
         neuron.now = NOW + DAY + WEEK                                       # still in use a week on: said again
         neuron.step()
         assert neuron.server.told == [{'btc': ['gold']}] * 3
+
+    def test_a_report_carries_what_the_inputs_add_and_the_streams_profile(self, neuron):
+        """Beside the inputs in use: the model's check with them over its check without them, and what the
+        neuron's correlation profile says of central's other streams, by name."""
+        model = neuron.engine.streamModels[uuid('btc')] = Model(uses=['gold'], name='NeighboursAdapter')
+        model.extra.adds = lambda: 0.25
+        model.inputsProfile = (
+            dict(uuid=uuid('gold'), score=0.31, strength=0.42, lead=2, sign=-1, steady=4, tries=24, rows=600),
+            dict(uuid=uuid('silver'), score=0.0, strength=0.05, lead=0, sign=1, steady=1, tries=24, rows=600),  # chance
+            dict(uuid=uuid('btc'), score=0.9, strength=0.9, lead=0, sign=1, steady=5, tries=24, rows=600),      # itself
+            dict(uuid='not one of centrals', score=0.5, strength=0.6, lead=1, sign=1, steady=5, tries=24, rows=600))
+        neuron.step()
+        neuron.step()
+        assert neuron.server.told == [{'btc': ['gold']}]
+        assert neuron.server.more == [{'btc': {'error': 0.75, 'profile': [
+            {'input': 'gold', 'score': 0.31, 'strength': 0.42, 'lead': 2, 'sign': -1, 'steady': 4, 'tries': 24, 'rows': 600}]}}]
+
+    def test_a_profile_is_told_of_a_stream_whose_model_takes_no_input(self, neuron):
+        model = neuron.engine.streamModels[uuid('btc')] = Model(name='XgbAdapter')
+        model.inputsProfile = (
+            dict(uuid=uuid('gold'), score=0.2, strength=0.3, lead=1, sign=1, steady=5, tries=24, rows=600),)
+        for _ in range(3):
+            neuron.step()
+        assert neuron.server.told == [{'btc': []}]
+        assert neuron.server.more == [{'btc': {'profile': [
+            {'input': 'gold', 'score': 0.2, 'strength': 0.3, 'lead': 1, 'sign': 1, 'steady': 5, 'tries': 24, 'rows': 600}]}}]
+        neuron.now = NOW + WEEK
+        neuron.step()
+        assert neuron.server.told == [{'btc': []}] * 2                     # again a week on
+
+    def test_only_the_strongest_of_a_profile_are_told(self, neuron):
+        model = neuron.engine.streamModels[uuid('btc')] = Model(name='XgbAdapter')
+        neuron._networkPlan['streams'] += [{'name': f's{i:02d}', 'cadence_seconds': 3600} for i in range(20)]
+        model.inputsProfile = tuple(
+            dict(uuid=uuid(f's{i:02d}'), score=0.5 - i / 100, strength=0.6, lead=0, sign=1, steady=5, tries=160, rows=600)
+            for i in range(20))
+        neuron.step()
+        assert [e['input'] for e in neuron.server.more[0]['btc']['profile']] == [f's{i:02d}' for i in range(explore.PROFILE_TOLD)]
+        assert explore.PROFILE_TOLD == 13                                   # what central takes of one stream
+
+    def test_a_model_with_nothing_more_to_say_is_told_as_before(self, neuron):
+        """No number of what its inputs add (a model file from before) and no profile: the inputs alone, in the
+        call an older satorilib knows too."""
+        neuron.engine.streamModels[uuid('btc')] = Model(uses=['gold'], name='NeighboursAdapter')
+        said = []
+        neuron.server = types.SimpleNamespace(reportInputs=lambda uses: said.append(uses) or uses)
+        neuron.step()
+        assert said == [{'btc': ['gold']}]
+
+    def test_a_satorilib_that_takes_the_inputs_alone_is_told_them(self, neuron):
+        model = neuron.engine.streamModels[uuid('btc')] = Model(uses=['gold'], name='NeighboursAdapter')
+        model.extra.adds = lambda: 0.25
+        said = []
+        neuron.server = types.SimpleNamespace(reportInputs=lambda uses: said.append(uses) or uses)
+        neuron.step()
+        neuron.step()
+        assert said == [{'btc': ['gold']}]
 
     def test_with_a_satorilib_from_before_the_call_nothing_is_told_and_nothing_breaks(self, neuron):
         neuron.engine.streamModels[uuid('btc')] = Model(uses=['gold'], name='NeighboursAdapter')

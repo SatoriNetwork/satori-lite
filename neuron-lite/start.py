@@ -1663,11 +1663,13 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         # The streams a model forecasts with now.
         names = {uuid: name for name, uuid in uuids.items()}
         known = {}      # the streams it predicts that have a model now: the inputs it forecasts with
+        more = {}       # and what else central is told of them: what the inputs add, the stream's profile
         newly = set()   # inputs a model starts to use, followed from the end of this step
         for streamUuid, model in list(engine.streamModels.items()):
-            taken = []
+            taken, adds = [], None
             if model.forecastsWith() == engines.NeighboursAdapter.__name__:
                 taken = [names[uuid] for uuid in model.extra.neighbours if uuid in names]
+                adds = getattr(model.extra, 'adds', lambda: None)()
                 for name in taken:
                     entry = explored.setdefault(name, {})
                     if name not in predicted and now - (entry.get('used') or 0) >= explore.KEEP_FOLLOWING:
@@ -1676,7 +1678,21 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             mine = names.get(streamUuid)
             if mine in predicted:
                 known[mine] = sorted(set(taken) - {mine})
-        self._networkReportInputs(known, predicted, now)
+                said = {}
+                if known[mine] and adds is not None:
+                    # The check's error with the inputs over its error without them.
+                    said['error'] = round(max(0.0, 1.0 - adds), 6)
+                profile = [
+                    {'input': names[e['uuid']], 'score': round(float(e['score']), 6),
+                     'strength': round(float(e['strength']), 6), 'lead': int(e['lead']), 'sign': int(e['sign']),
+                     'steady': int(e['steady']), 'tries': int(e['tries']), 'rows': int(e['rows'])}
+                    for e in getattr(model, 'inputsProfile', ())
+                    if e['score'] > 0 and names.get(e['uuid'], mine) != mine][:explore.PROFILE_TOLD]
+                if profile:
+                    said['profile'] = profile
+                if said:
+                    more[mine] = said
+        self._networkReportInputs(known, predicted, now, more)
         for name in listed:
             entry = explored.get(name) or {}
             # A stream whose values are gone from the store is read afresh.
@@ -1688,7 +1704,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             elif (entry.get('seen') or entry.get('used')) and uuids[name] not in engine.inputs:
                 engine.holdInput(uuids[name])
         name = explore.nextLook(self.nostrPubkey or '', listed, predicted, explored, now,
-                                explore.hints(plan['streams'], predicted))
+                                explore.hints(plan['streams'], predicted),
+                                explore.scores(plan['streams'], predicted))
         if name is not None:
             self._networkExploreLook(engine, publisher, name, uuids[name], name in predicted, explored, now)
         # An input a model starts to use is looked at once more at the next
@@ -1699,13 +1716,18 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self.networkDB.set_meta(self.EXPLORE_META_KEY, json.dumps(explored))
         return self._networkSetInputs(explore.followed(explored, predicted, now) & set(listed))
 
-    def _networkReportInputs(self, known: dict, predicted, now: float) -> None:
+    def _networkReportInputs(self, known: dict, predicted, now: float, more: dict = None) -> None:
         """Tells central the inputs this neuron's models use, {stream:
         [inputs]}, when that changed since central last took it, and again
         each week while in use (explore.inUse, explore.toReport). `known`:
         the streams it predicts that have a model now, with the model's
-        inputs. Central makes of the neurons' reports the hints it hands
-        out with its stream list."""
+        inputs. `more`: what else there is to say of a stream, {stream:
+        {'error': its check with the inputs over its check without them,
+        'profile': what goes with the stream by the engine's correlation
+        profile}}; it goes with whatever is said of the stream, and a
+        stream with a profile is told though its model takes no input.
+        Central makes of the neurons' reports the hints it hands out with
+        its stream list, each with a score."""
         from satorineuron import explore
 
         try:
@@ -1713,12 +1735,17 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         except ValueError:
             reported = {}
         uses = explore.inUse(known, predicted, reported)
-        report = explore.toReport(uses, reported, now)
+        more = more or {}
+        report = explore.toReport(uses, reported, now, [stream for stream in more if more[stream].get('profile')])
         tell = getattr(self.server, 'reportInputs', None)       # a satorilib from before the call: nothing is told
         if report is None or tell is None:
             return
-        taken = tell(report) is not None
-        explore.reportNoted(reported, uses, taken, now)
+        more = {stream: more[stream] for stream in report if stream in more}
+        try:
+            taken = (tell(report, more) if more else tell(report)) is not None
+        except TypeError:       # a satorilib that takes the inputs alone
+            more, taken = {}, tell(report) is not None
+        explore.reportNoted(reported, uses, taken, now, [stream for stream in more if more[stream].get('profile')])
         self.networkDB.set_meta(self.REPORTED_META_KEY, json.dumps(reported))
         said = ', '.join(f"{stream}: {' '.join(inputs) or 'none'}" for stream, inputs in sorted(report.items()))
         logging.info(

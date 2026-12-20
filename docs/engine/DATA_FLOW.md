@@ -393,6 +393,40 @@ arrive in any order, so a model trained on same hour values would be given
 older ones when it forecasts. A stream slower than hourly is read in its own
 steps (`_unit`): its changes over its last 1, 2 and 3 steps and over 24 hours,
 fresh for 3 of its steps, so a stream with a value a day can be an input.
+Beside those 4 newest changes each stream gives one more column, its change
+at a lead (`_withLeads`, 2026-12-20): over one span (the horizon, or the
+stream's step where that is longer) at the one lead, 1 to 7 spans back, that
+goes most with what the stream's own past leaves, picked on the rows a search
+may read and kept with the model (`leads`). The newest changes alone could not
+find a move that another stream repeats a week later. Measured before it was
+built (`forecast-data/results/rank-istreams/wider`, limits fixed before the
+run): on made streams with such a lead the error fell from 0.955 to 0.663 of
+the last value's, on 55 pulse streams from 0.814 to 0.809, on 34 weather
+streams it went from 0.964 to 0.965, and with nothing to find it stayed
+unused. A search costs more for it: 11.9 s in place of 7.6 among 115 other
+streams, 28.9 s in place of 11.4 among 1,000; a prediction made during one is
+as fast as before (`forecast-data/results/rank-istreams/prediction-first`).
+The lead is a try and takes nothing away (2026-12-20): `fit` makes the search
+twice, without the lead (the 4 newest changes alone) and with it, and of
+those that pass the check with a model, the one with the lower error in it is
+kept; level, the one without. A model kept without the lead has `leads` None
+and is saved and read as one from before the lead. The lead alone had a
+cost that its first measurement did not look for: one more column a stream
+made a model near the check's limit fail it, and on made hourly streams that
+take up a daily input the error rose from 0.876 to 0.918. Measured before it
+was built (`forecast-data/results/rank-istreams/wider/weekly/x3`, limits
+fixed before the run, made streams no run had seen): with the try that kind
+is at 0.879, the made streams with a lead keep 0.662, weather goes from
+0.965 to 0.961, pulse stays at 0.809, and no kind is worse by more than
+0.001. The two searches take 15.6 s among 115 other streams and 39.5 s among
+1,000; a prediction made during them is as fast as before.
+Measured there and not built, as each missed a limit or gained too little:
+all 7 leads as columns, a slower stream's age, proportional changes, no
+screen with 6 inputs, and inputs on a stream whose default model passes.
+Also measured and not built (`wider/weekly`): two columns of the stream's own
+weekly cycle. Alone they took the real daily streams from 0.869 to 0.814 of
+the last value's error, but each of three rules with them missed one or two
+of its limits, and the real streams were the same in all three runs.
 Which streams: each round tries every other
 stream as one more input and keeps the one with the lowest error over 5
 stretches of the past (each forecast from the others), while that is at least
@@ -440,18 +474,35 @@ relay plan with the engine on "Automatic" explores.
 **What neurons tell each other through central** (`_networkReportInputs`,
 `explore.inUse`, `explore.toReport`). A neuron tells central which inputs the
 models of the streams it predicts forecast with (`POST /api/v1/inputs/report`,
-`{stream: [inputs]}`, with its login): when that changes, and again each week
-while in use, never at every step. A restart takes nothing back: a report is
-taken back only by a model that is there and takes no input, or when the
-neuron no longer predicts the stream. Central hands back, on a stream of its
-list, the `inputs` enough neurons reported for it (central-lite
-`src/utils/inputs.py`). A neuron uses the hints for one thing, the order of
-its reading (`explore.hints`, `explore.nextLook`): after the streams it
+with its login): when that changes, and again each week while in use, never
+at every step. A restart takes nothing back: a report is taken back only by a
+model that is there and takes no input, or when the neuron no longer predicts
+the stream. With the inputs goes what the neuron measured (satorilib
+`reportInputs(uses, more)`; an older central is told the inputs alone):
+`error`, the model's check with its inputs over its check without them
+(`NeighboursAdapter.adds`: the same ridge on the stream's own past alone, or
+the last value where that does better, so an input that only rides beside a
+predictable stream claims nothing), and `profile`, what goes with the stream
+by the engine's correlation profile (`StreamModel.inputsProfile`: for each
+other stream held its strength, lead, sign and steadiness, the 13 strongest
+that pass the chance level, by name). A stream with a profile is told though
+its model takes no input, once and again each week.
+
+Central makes a score of each pair (central-lite `src/utils/inputs.py`): what
+the reports claim, the neurons paid at one address counted as one voice, and
+central's own record of how the neurons that use the input did on the
+contests since (`input_proofs`), which counts for more with each target and
+can take a score under 0. It hands back, on a stream of its list, `inputs`
+(the names with a score above 0) and `input_scores` (each one's score, lead
+and sign). A neuron uses them for one thing, the order of its reading
+(`explore.hints`, `explore.scores`, `explore.nextLook`): after the streams it
 predicts and the inputs its models use come the hinted inputs of the streams
-it predicts, then the streams one step further (the inputs hinted for those
-inputs, and the streams hinted to take one of its streams as an input), then
-the rest. Whether a model takes a hinted
-stream is still decided by its own check on the neuron's own data.
+it predicts, the highest score first, then the streams one step further (the
+inputs hinted for those inputs, and the streams hinted to take one of its
+streams as an input), then the rest, those with a score under 0 last. A
+stream with a minus score is still read and still searched: a hint may add a
+try, it never removes one. Whether a model takes a hinted stream is still
+decided by its own check on the neuron's own data.
 
 **When TimesFM loads** (`adapters/timesfm/timesfm_adapter.py`). Building the
 adapter loads nothing, and until the model is there its forecast is the last

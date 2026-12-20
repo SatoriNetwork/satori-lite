@@ -17,6 +17,7 @@ from satoriengine.veda.adapters import (
     ModelAdapter, StarterAdapter, XgbAdapter, XgbTreesAdapter, XgbChronosAdapter, ETSAdapter,
     TimesFmAdapter, NeighboursAdapter, beatsLastValue)
 from satoriengine.veda.adapters.ranges import changeRange, rangeAround
+from satoriengine.veda.priority import predicting
 from satoriengine.veda.storage import EngineStorageManager
 
 
@@ -225,6 +226,10 @@ class StreamModel:
     # (low, high): the 80% range around the forecast predictForRelay last gave,
     # None where it has none (_rangeAround).
     relayRange: Union[tuple, None] = None
+    # The correlation profile of this stream and the other streams the neuron
+    # holds, made anew at each training turn (_profileInputs): what the neuron
+    # tells central of the streams that go with this one. It forecasts nothing.
+    inputsProfile: tuple = ()
     # What the last training turn that finished trained on: how many values,
     # the newest one's time, the horizon and the pilot
     # (_single_training_iteration).
@@ -379,7 +384,8 @@ class StreamModel:
             data: DataFrame with columns [date_time (datetime64 UTC), value, id]
         """
         try:
-            with self._modelLock:
+            # Prediction first: a search steps aside from here to the forecast (priority.py).
+            with predicting(), self._modelLock:
                 insertedRows = self._ingestData(data)
 
                 # Trigger prediction when new observation arrives
@@ -408,7 +414,8 @@ class StreamModel:
             Its 80% range is left in relayRange.
         """
         try:
-            with self._modelLock:
+            # Prediction first: a search steps aside from here to the forecast (priority.py).
+            with predicting(), self._modelLock:
                 self.relayRange = None
                 self._ingestData(data)
                 forecast = self._runForecast(self.stable)
@@ -761,8 +768,26 @@ class StreamModel:
                 return
         finished = self._train()
         checked = self._checkStable()
+        self._profileInputs()
         if finished and checked is not False:
             self._turnDone = turn
+
+    def _profileInputs(self) -> None:
+        """For a stream on Automatic: the correlation profile of the stream
+        and the other streams this neuron holds (NeighboursAdapter.profileOf),
+        kept in inputsProfile. Outside the lock, as the check is, and it
+        steps aside for predictions. It changes no model and no forecast, and
+        a profile that cannot be made leaves the last one."""
+        if NeighboursAdapter is None or NeighboursAdapter.others is None:
+            return
+        with self._modelLock:
+            if not self._automatic():
+                return
+            data, horizon = self.data, self.horizonSeconds
+        try:
+            self.inputsProfile = tuple(NeighboursAdapter(uid=self.streamUuid).profileOf(data, horizon))
+        except Exception as e:
+            warning(f"No profile of other streams for {self.streamUuid[:8]}: {e}")
 
     def _checkStable(self):
         """Whether the stable model's forecasts beat the last value on this
