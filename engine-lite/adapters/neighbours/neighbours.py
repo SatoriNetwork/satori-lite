@@ -33,6 +33,7 @@ from satoriengine.veda.adapters.interface import (
     CHECK_MIN_ROWS as _MIN_FIT, CHECK_PERIODS as _PERIODS,
     CHECK_MAX_ERROR as _MAX_ERROR, CHECK_MIN_WINS as _MIN_WINS, CHECK_HISTORY as _HISTORY)
 from satoriengine.veda.adapters.ranges import missRange
+from satoriengine.veda.priority import stepAside
 from satoriengine.veda.adapters.xgboost.xgb import XgbAdapter
 
 # Bumped when the saved model's meaning changes. A model of a stream slower than
@@ -161,6 +162,7 @@ def _screen(T: dict, fit: np.ndarray, candidates: list) -> list:
     left = T['y'][fit] - (_say(T, [], own, fit) if own is not None else 0.0)
     scored = []
     for c in candidates:
+        stepAside()     # prediction first: a new value's forecast is made before the next candidate
         x = T['nb'][fit, c]
         full = np.isfinite(x).all(axis=1)
         if full.sum() < T.get('minRows', _MIN_ROWS):
@@ -195,6 +197,7 @@ def _select(T: dict, fit: np.ndarray, candidates: list) -> list:
         for c in candidates:
             if c in chosen:
                 continue
+            stepAside()     # prediction first: a new value's forecast is made before the next candidate
             error_ = _error(T, chosen + [c], stretches)
             if error_ is not None:
                 tried.append((error_, c))

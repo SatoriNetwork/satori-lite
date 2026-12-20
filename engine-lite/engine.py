@@ -17,6 +17,7 @@ from satoriengine.veda.adapters import (
     ModelAdapter, StarterAdapter, XgbAdapter, XgbTreesAdapter, XgbChronosAdapter, ETSAdapter,
     TimesFmAdapter, NeighboursAdapter, beatsLastValue)
 from satoriengine.veda.adapters.ranges import changeRange, rangeAround
+from satoriengine.veda.priority import predicting
 from satoriengine.veda.storage import EngineStorageManager
 
 
@@ -379,7 +380,8 @@ class StreamModel:
             data: DataFrame with columns [date_time (datetime64 UTC), value, id]
         """
         try:
-            with self._modelLock:
+            # Prediction first: a search steps aside from here to the forecast (priority.py).
+            with predicting(), self._modelLock:
                 insertedRows = self._ingestData(data)
 
                 # Trigger prediction when new observation arrives
@@ -408,7 +410,8 @@ class StreamModel:
             Its 80% range is left in relayRange.
         """
         try:
-            with self._modelLock:
+            # Prediction first: a search steps aside from here to the forecast (priority.py).
+            with predicting(), self._modelLock:
                 self.relayRange = None
                 self._ingestData(data)
                 forecast = self._runForecast(self.stable)
