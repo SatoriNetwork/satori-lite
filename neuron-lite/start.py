@@ -2075,7 +2075,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         training) via predictForRelay; non-numeric streams echo the last value
         (the engine cannot store non-numeric values). The forecast is saved to
         the predictions table and published on the {stream}_pred publication,
-        with its 80% range where the game it is for asks for one.
+        with its 80% range where it is of one of central's streams.
         """
         import json
 
@@ -2104,10 +2104,11 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         try:
             # One of central's streams: the prediction names the game it was
             # made by, so central counts it in that game's contests.
-            game, rules = (self._networkGame(stream_name)
-                           if self._networkIsCentrals(provider_pubkey) else (None, {}))
+            centrals = self._networkIsCentrals(provider_pubkey)
+            game = self._networkGame(stream_name)[0] if centrals else None
+            # Its range goes with it: central stores it beside the number.
             ranged = {}
-            if method == 'engine' and rules.get('range') is True:
+            if method == 'engine' and centrals:
                 range_ = self._relayRange(stream_name, provider_pubkey)
                 ranged = {'range_': range_} if range_ is not None else {}
             pred_id = await asyncio.to_thread(
@@ -2675,7 +2676,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                                          predict: bool = True) -> int:
         """Publish an observation to all connected relays. `game` is the
         game a prediction of one of central's streams is for (_networkGame),
-        `range_` the (low, high) sent with it when that game asks for one.
+        `range_` the (low, high) sent with it when its model gave one.
         A derived stream's value (satorineuron.derived) is dated `timestamp`
         (the end of its window, not now), saved under `round_num` (the
         window's identity), and forecast only if `predict`; a caller that

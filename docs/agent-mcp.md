@@ -251,5 +251,5 @@ library's own argument pre-parse, before the server runs. Other text, `"12"` inc
 - A confidence interval. The TimesFM adapter compiles with the continuous quantile head on, and `predictMany` keeps only
   the point forecast (`point, _ = model.forecast(...)`: the quantile forecast is dropped on that line). A quantile would be
   in the normalized units (the context's last value and step), so it would need `last + q * step` as the point does.
-  What the neuron keeps is the 80% range of a prediction whose game asks for one (`low` and `high` in
+  What the neuron keeps is the 80% range of a prediction of one of central's streams (`low` and `high` in
   `predictions`, engine-lite/adapters/ranges.py), made of past misses; giving it here would let `confidence` be a number.

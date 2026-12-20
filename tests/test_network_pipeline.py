@@ -1982,10 +1982,10 @@ class TestOncePerDay:
         assert [(o.stream_name, o.game) for o in sent] == [('bitcoin_pred', None), ('bitcoin_pred', 'game')]
         assert 'game' not in sent[0].to_dict() and sent[1].to_dict()['game'] == 'game'
 
-    def _ranged(self, h, monkeypatch, rules, range_, forecast='61000.0', publisher='central-pub'):
+    def _ranged(self, h, monkeypatch, range_, forecast='61000.0', publisher='central-pub'):
         """What is sent and what is kept of one prediction whose model gave `range_`."""
         self._setup(h, publisher=publisher)
-        self._central_tells(h, rules)
+        self._central_tells(h, self.DAILY)
         h._networkClients['wss://relay1'] = relay = mock.AsyncMock()
         h._relayPredict = lambda *a, **k: forecast
         h._relayRange = lambda *a: range_
@@ -1993,19 +1993,18 @@ class TestOncePerDay:
         kept = h.networkDB.get_predictions('bitcoin', publisher)[0]
         return relay.publish_observation.call_args[0][0].to_dict(), (kept['low'], kept['high'])
 
-    def test_a_range_is_sent_and_kept_when_the_game_asks_for_one(self, harness, monkeypatch):
-        sent, kept = self._ranged(harness, monkeypatch, {**self.DAILY, 'range': True}, (60000.5, 62000.0))
+    def test_a_range_is_sent_and_kept_with_a_prediction_of_centrals_stream(self, harness, monkeypatch):
+        sent, kept = self._ranged(harness, monkeypatch, (60000.5, 62000.0))
         assert sent['value'] == '61000.0' and sent['game'] == 'game'
         assert sent['range'] == [60000.5, 62000.0] and kept == (60000.5, 62000.0)
 
-    @pytest.mark.parametrize('rules, range_, forecast, publisher', [
-        ({}, (1.0, 2.0), '1.5', 'central-pub'),                     # the game does not ask
-        ({'range': True}, None, '1.5', 'central-pub'),              # the model has none
-        ({'range': True}, (1.0, 2.0), None, 'central-pub'),         # no forecast: the value echoed
-        ({'range': True}, (1.0, 2.0), '1.5', 'someone-else')])      # not central's stream
+    @pytest.mark.parametrize('range_, forecast, publisher', [
+        (None, '1.5', 'central-pub'),               # the model has none
+        ((1.0, 2.0), None, 'central-pub'),          # no forecast: the value echoed
+        ((1.0, 2.0), '1.5', 'someone-else')])       # not central's stream
     def test_else_the_prediction_is_the_event_it_always_was(
-            self, harness, monkeypatch, rules, range_, forecast, publisher):
-        sent, kept = self._ranged(harness, monkeypatch, {**self.DAILY, **rules}, range_, forecast, publisher)
+            self, harness, monkeypatch, range_, forecast, publisher):
+        sent, kept = self._ranged(harness, monkeypatch, range_, forecast, publisher)
         assert 'range' not in sent and kept == (None, None)
 
     def test_a_prediction_of_another_providers_stream_names_no_game(self, harness, monkeypatch):
