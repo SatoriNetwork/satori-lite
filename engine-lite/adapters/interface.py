@@ -140,7 +140,8 @@ class ModelAdapter:
     # check of a short stream then does (beatsLastValue).
     fitsAnew: bool = True
     # How far its forecasts missed in its check, as the 10% and 90% point
-    # (ranges.py). None before a check, and after a load until the next one.
+    # (ranges.py). None before a check. Saved with the model: a stream with a
+    # value a day is forecast after a restart before it is checked again.
     missRange: Union[tuple, None] = None
 
     def __init__(self, *args, **kwargs):

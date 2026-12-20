@@ -150,6 +150,7 @@ class ETSAdapter(ModelAdapter):
             try:
                 saved = joblib.load(modelPath)
                 self.modelError = saved.get('modelError')
+                self.missRange = saved.get('missRange')
                 # The fitted state, so a restart forecasts as before it. A
                 # file from before it was saved, or of another setting, has
                 # none: the first forecast fits anew.
@@ -169,6 +170,7 @@ class ETSAdapter(ModelAdapter):
             os.makedirs(os.path.dirname(modelPath), exist_ok=True)
             joblib.dump({
                 'modelError': self.modelError,
+                'missRange': self.missRange,
                 'cache': self._cache,
                 'fittedStructural': self._fittedStructural}, modelPath)
             return True

@@ -279,6 +279,7 @@ class NeighboursAdapter(ModelAdapter):
                 warning(f"Refusing to load a model of other inputs. Will retrain. Path: {modelPath}")
                 return None
             state = {name: saved[name] for name in self._SAVED}
+            state['missRange'] = saved.get('missRange')     # none in a file from before it was saved
             self.model, self.step = saved['weights'], step
             for name, value in state.items():
                 setattr(self, name, value)
@@ -290,7 +291,7 @@ class NeighboursAdapter(ModelAdapter):
     def save(self, modelpath: str, **kwargs) -> bool:
         try:
             os.makedirs(os.path.dirname(modelpath), exist_ok=True)
-            state = {name: getattr(self, name) for name in self._SAVED}
+            state = {name: getattr(self, name) for name in (*self._SAVED, 'missRange')}
             state.update(weights=self.model, inputs=(_OWN, _LAGS), schema_version=_SCHEMA_VERSION)
             if self.step > _HOUR:
                 state.update(step=self.step, schema_version=_SLOW_SCHEMA_VERSION)

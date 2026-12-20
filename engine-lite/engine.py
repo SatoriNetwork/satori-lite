@@ -434,15 +434,17 @@ class StreamModel:
 
     def _rangeAround(self, forecast: float) -> Union[tuple, None]:
         """The 80% range around the forecast the stable model just gave
-        (ranges.py): from its own misses, else (the last value, or a model
-        loaded at a start and not checked yet) from the stream's changes over
-        the horizon. Callers hold self._modelLock. A range that cannot be made
+        (ranges.py): from its own misses at this horizon, else (the last value,
+        or a model loaded with none) from the stream's changes over the
+        horizon. Callers hold self._modelLock. A range that cannot be made
         never costs the forecast."""
         try:
             misses = None
             if self.forecastsWith() is not None:
                 model = self._forecaster(self.stable)
                 misses = model.missRange if model.checksItself or model is self.extra else self._checkedRange
+                if getattr(model, 'horizonSeconds', self.horizonSeconds) != self.horizonSeconds:
+                    misses = None       # it gives the last value there
             return rangeAround(forecast, misses or changeRange(self.data, self.horizonSeconds))
         except Exception as e:
             warning(f"No range for stream {self.streamUuid}: {e}")

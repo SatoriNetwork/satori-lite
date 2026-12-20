@@ -1,4 +1,5 @@
 """The 80% range around a forecast (adapters/ranges.py) and where the engine gets its misses."""
+import joblib
 import numpy as np
 import pandas as pd
 import pytest
@@ -117,17 +118,43 @@ class TestStreamModel:
         assert m.predictForRelay(_row('2026-01-01 20:00:01', 1.0)) == '1.0'
         assert m.relayRange is None
 
-    def test_the_default_model_gives_its_own_and_one_just_loaded_the_changes(self, tmp_path):
+    def test_the_default_model_gives_its_own_after_a_restart_too(self, tmp_path):
         data = _frame(_cycle(1, 1500))
         model = XgbAdapter()
         model.fit(data=data, horizonSeconds=DAY)
         m = self._model(data, model)
-        assert m._rangeAround(10.0) == rangeAround(10.0, model.missRange)
-        model.save(str(tmp_path / 'XgbAdapter.joblib'))
+        own, changes = rangeAround(10.0, model.missRange), rangeAround(10.0, changeRange(data, DAY))
+        assert m._rangeAround(10.0) == own != changes
+        path = str(tmp_path / 'XgbAdapter.joblib')
+        model.save(path)
         m.stable = XgbAdapter()
-        m.stable.load(str(tmp_path / 'XgbAdapter.joblib'))
-        assert m.forecastsWith() == 'XgbAdapter'
-        assert m._rangeAround(10.0) == rangeAround(10.0, changeRange(data, DAY))
+        m.stable.load(path)
+        assert m.forecastsWith() == 'XgbAdapter' and m._rangeAround(10.0) == own
+        # Its misses are those of its own horizon.
+        m.horizonSeconds = 2 * DAY
+        assert m._rangeAround(10.0) == rangeAround(10.0, changeRange(data, 2 * DAY))
+        # A file from before the range was saved: the changes.
+        m.horizonSeconds = DAY
+        saved = joblib.load(path)
+        saved.pop('missRange')
+        joblib.dump(saved, path)
+        m.stable = XgbAdapter()
+        m.stable.load(path)
+        assert m.forecastsWith() == 'XgbAdapter' and m._rangeAround(10.0) == changes
+
+    @pytest.mark.parametrize('name', ['ETSAdapter', 'NeighboursAdapter', 'TimesFmAdapter'])
+    def test_every_extra_keeps_its_range_over_a_restart(self, name, tmp_path):
+        adapter = getattr(engine_module, name)
+        if adapter is None:
+            pytest.skip(f'{name} is not in this image')
+        path = str(tmp_path / f'{name}.joblib')
+        for kept in (None, (-1.5, 2.5)):
+            model = adapter(uid='a')
+            model.missRange = kept
+            assert model.save(path)
+            again = adapter(uid='a')
+            assert again.load(path) is not None or name == 'NeighboursAdapter'      # it has no weights here
+            assert again.missRange == kept
 
     def test_a_chosen_adapter_that_passed_gives_the_range_of_its_check(self, monkeypatch, tmp_path):
         def check(model, data, horizon):

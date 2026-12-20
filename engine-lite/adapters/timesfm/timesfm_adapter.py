@@ -1,6 +1,7 @@
 from typing import Union
 import copy
 import gc
+import json
 import os
 import random
 import time
@@ -202,15 +203,23 @@ class TimesFmAdapter(ModelAdapter):
         return copy.copy(self)
 
     def load(self, modelPath: str, *args, **kwargs) -> Union[None, "ModelAdapter"]:
-        """Zero-shot: nothing to load from disk."""
+        """Zero-shot: nothing to load from disk but the range of its check."""
+        try:
+            with open(modelPath) as kept:
+                self.missRange = tuple(json.load(kept))
+        except (OSError, TypeError, ValueError):
+            pass        # none was kept: an empty file
         return self
 
     def save(self, modelpath: str, *args, **kwargs) -> bool:
-        """Zero-shot: nothing to persist. An empty file, so that a model
-        file is there as for every other adapter (StreamModel._loadExtra)."""
+        """Zero-shot: nothing to persist but the range of its check. The file
+        is written without one too, so that a model file is there as for every
+        other adapter (StreamModel._loadExtra)."""
         try:
             os.makedirs(os.path.dirname(modelpath), exist_ok=True)
-            open(modelpath, 'w').close()
+            with open(modelpath, 'w') as kept:
+                if self.missRange is not None:
+                    json.dump(self.missRange, kept)
             return True
         except OSError:
             return False

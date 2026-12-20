@@ -141,6 +141,7 @@ class XgbAdapter(ModelAdapter):
                 warning(f"Refusing to load model with other inputs. Will retrain. Path: {modelPath}")
                 return None
             state = {name: saved[name] for name in self._SAVED}
+            state['missRange'] = saved.get('missRange')     # none in a file from before it was saved
             self.model = saved['stableModel']
             for name, value in state.items():
                 setattr(self, name, value)
@@ -171,7 +172,7 @@ class XgbAdapter(ModelAdapter):
         """saves the stable model to disk"""
         try:
             os.makedirs(os.path.dirname(modelpath), exist_ok=True)
-            state = {name: getattr(self, name) for name in self._SAVED}
+            state = {name: getattr(self, name) for name in (*self._SAVED, 'missRange')}
             state['stableModel'] = self.model
             state['features'] = _FEATURES
             state['schema_version'] = _XGB_SCHEMA_VERSION
