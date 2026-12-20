@@ -924,15 +924,15 @@
         <div class="col-12 col-md-6 col-xl-3 dashboard-widget-col" data-widget-id="lp_acc">
             <div class="card lp-stat-card" data-accent="amber">
                 <div class="card-header lp-card-head">
-                    <h5><i class="material-icons">verified</i>Accuracy</h5>
+                    <h5><i class="material-icons">verified</i>Skill</h5>
                     <span class="drag-handle" title="Drag to reorder">
                         <i class="material-icons align-middle" style="font-size: 16px;">drag_indicator</i>
                     </span>
                 </div>
                 <div class="card-body">
                     <div class="lp-stat-accent"></div>
-                    <div class="lp-stat-value" id="accuracyPct">-</div>
-                    <div class="lp-stat-hint">Matched-window accuracy score</div>
+                    <div class="lp-stat-value" id="skillText">-</div>
+                    <div class="lp-stat-hint">Against repeating the last value</div>
                 </div>
             </div>
         </div>
@@ -1453,15 +1453,20 @@ async function loadStreams() {
     }
 }
 
+function skillText(skill) {
+    if (skill === null || skill === undefined) return '-';
+    const pct = Math.round(Math.abs(skill) * 100);
+    if (pct === 0) return 'Same as last value';
+    return skill > 0 ? `Beats last value by ${pct}%` : `Worse than last value by ${pct}%`;
+}
+
 function updateMetrics(stats, observations, predictions, accuracy) {
     document.getElementById('obsCount').textContent = observations.length;
     document.getElementById('predCount').textContent = predictions.length;
     document.getElementById('avgAbsError').textContent = stats.avg_abs_error !== undefined
         ? formatNumber(stats.avg_abs_error, 4)
         : '-';
-    document.getElementById('accuracyPct').textContent = stats.accuracy_pct !== undefined
-        ? `${formatNumber(stats.accuracy_pct, 2)}%`
-        : '-';
+    document.getElementById('skillText').textContent = skillText(stats.skill);
 }
 
 function renderPredictionsChart(observations, predictions) {

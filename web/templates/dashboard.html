@@ -5094,7 +5094,6 @@
 
             if (!hasData) {
                 // Update stats to show no data
-                document.getElementById('accuracyPct').textContent = '--';
                 document.getElementById('avgError').textContent = 'No data yet';
                 document.getElementById('avgAbsError').textContent = '--';
                 return;
@@ -5102,8 +5101,6 @@
 
             // Update stats
             if (data.stats) {
-                document.getElementById('accuracyPct').textContent =
-                    data.stats.accuracy_pct ? `${data.stats.accuracy_pct}%` : '--';
                 document.getElementById('avgError').textContent =
                     data.stats.avg_error !== undefined ? data.stats.avg_error.toFixed(2) : '--';
                 document.getElementById('avgAbsError').textContent =

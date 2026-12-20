@@ -109,3 +109,42 @@ def test_a_relay_streams_prediction_table_no_model_holds_is_named_by_its_stream(
     assert listed[pub.uuid]['stream_name'] == 'dot'
     assert listed[pub.uuid]['observation_stream_uuid'] == sub.uuid
     assert [(float(o['ts']), o['value']) for o in chart['observations']] == OBSERVED
+
+
+# The route's skill is web/own.py's: against repeating the last value, whatever the stream's level.
+WIGGLE = [3, -3, 4, -4, 2, -2, 3, -3]   # a forecast of the centre misses by 3 on average, the last value by 6
+
+
+@pytest.mark.parametrize('centre', [0.0, -50.0, 5900.0])
+def test_the_stats_give_skill_against_the_last_value_at_any_level(tmp_path, centre):
+    from web.app import create_app
+    import web.routes as routes
+    s = EngineStorageManager(data_dir=str(tmp_path), dbname='engine.db')
+    times = [NOW - (len(WIGGLE) - i) * HOUR for i in range(len(WIGGLE))]
+    s.storeStreamData(OBS, pd.DataFrame({
+        'epoch': times, 'value': [centre + w for w in WIGGLE], 'id': [f'h{int(t)}' for t in times]}))
+    for i, t in enumerate(times[:-1]):
+        s.storePrediction(PRED, str(t + HOUR / 2), centre, f'p{i}', 'engine')
+    model = SimpleNamespace(predictionStreamUuid=PRED, storage=s, adapter=None)
+    startup = SimpleNamespace(aiengine=SimpleNamespace(streamModels={OBS: model}, storage=s))
+    client = create_app(testing=True).test_client()
+    with client.session_transaction() as sess:
+        sess['wallet_open'] = True
+        sess['session_id'] = 'sid'
+    try:
+        with mock.patch.dict(routes._session_wallets, {'sid': mock.MagicMock()}), \
+                mock.patch.object(routes, 'get_startup', return_value=startup):
+            stats = client.get(f'/api/engine/performance?stream_uuid={PRED}').get_json()['stats']
+    finally:
+        s.close()
+        s.stream_store.close()
+    assert 'accuracy_pct' not in stats
+    assert stats['skill'] == pytest.approx(0.5)
+    assert stats['scored'] == 7
+    assert stats['avg_abs_error'] == pytest.approx(3.0)
+
+
+def test_the_stats_give_no_skill_on_too_few_scored_pairs(client):
+    stats = client.get(f'/api/engine/performance?stream_uuid={PRED}').get_json()['stats']
+    assert stats['skill'] is None
+    assert stats['scored'] == 1

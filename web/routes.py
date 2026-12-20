@@ -2158,7 +2158,8 @@ def register_routes(app):
             - observations: [{ts, value}, ...]
             - predictions: [{ts, value}, ...]
             - accuracy: [{ts, error, abs_error}, ...]
-            - stats: {avg_error, avg_abs_error, accuracy_pct}
+            - stats: {avg_error, avg_abs_error, scored, skill}: skill is web/own.py's, against
+              repeating the last value (None on too few scored pairs)
         """
         try:
             # Use the stored startup instance instead of importing
@@ -2287,6 +2288,7 @@ def register_routes(app):
 
             # Calculate accuracy: match each prediction to the next observation
             accuracy_data = []
+            skill_pairs = []
             if obs_df is None or obs_df.empty:
                 return jsonify({
                     'stream_uuid': pred_uuid or obs_uuid,
@@ -2322,6 +2324,7 @@ def register_routes(app):
                         # Observations are object/string - keep as-is
                         pred_ts_compare = pred_ts
                     next_obs = obs_df[obs_df['ts'] > pred_ts_compare]
+                    before = obs_df[obs_df['ts'] <= pred_ts_compare]
                 except (ValueError, TypeError) as e:
                     # If conversion fails, skip this prediction
                     logger.warning(f"Timestamp comparison failed for prediction {idx}: {e}")
@@ -2341,26 +2344,25 @@ def register_routes(app):
                         'predicted': pred_value,
                         'actual': obs_value
                     })
+                    if not before.empty:      # the value it followed, what repeating the last value would have said
+                        skill_pairs.append((pred_value, obs_value, float(before.iloc[-1]['value'])))
 
             # Calculate statistics
             stats = {}
             if accuracy_data:
                 errors = [d['error'] for d in accuracy_data]
                 abs_errors = [d['abs_error'] for d in accuracy_data]
-                actuals = [d['actual'] for d in accuracy_data]
 
                 avg_error = sum(errors) / len(errors)
                 avg_abs_error = sum(abs_errors) / len(abs_errors)
-                avg_actual = sum(actuals) / len(actuals) if actuals else 1
 
-                # Accuracy percentage (100% - average % error)
-                avg_pct_error = (avg_abs_error / avg_actual * 100) if avg_actual != 0 else 0
-                accuracy_pct = max(0, 100 - avg_pct_error)
-
+                from web.own import _track_record     # the neuron's one measure; own.py imports this module
+                record = _track_record(skill_pairs)
                 stats = {
                     'avg_error': round(avg_error, 4),
                     'avg_abs_error': round(avg_abs_error, 4),
-                    'accuracy_pct': round(accuracy_pct, 2)
+                    'scored': record['scored'],
+                    'skill': record['skill']
                 }
 
             return jsonify({
