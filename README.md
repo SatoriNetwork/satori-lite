@@ -216,7 +216,7 @@ one updater serves every instance. To update at once, run `satori restart`. To
 turn automatic updates off, run `SATORI_AUTO_UPDATE=0 satori restart` (this
 removes the updater and the label); `satori restart` without it turns them back
 on. Local mode (`satori local`) never auto-updates. To follow a different tag
-(for example a `stable` one), set `SATORI_IMAGE_TAG` when you run `satori`.
+(`latest` by default), set `SATORI_IMAGE_TAG` when you run `satori`.
 
 ### Opening the web interface from another computer
 
