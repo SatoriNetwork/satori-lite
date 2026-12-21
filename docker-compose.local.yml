@@ -41,7 +41,6 @@ services:
       SATORI_CENTRAL_URL: http://satori-api:8000
       SECRET_KEY: local-dev-secret-key-change-in-production
       WEB_PORT: 24601
-      MUNDO_URL: https://mundo.satorinet.org
       SATORI_RELAY_PUBLIC_PORT: 7777
       SATORI_RELAY_PRIVATE_PORT: 7171
     volumes:

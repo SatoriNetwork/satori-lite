@@ -160,19 +160,6 @@ reject at validation time; only grant to the named stream.
 
 ---
 
-## J. Idempotent retry for Mundo PATH C
-
-If Mundo rejects a claim mid-flow, the next attempt refetches fee params
-and may select different input UTXOs, invalidating the signature from the
-earlier attempt. Cache the built unsigned transaction and fee params on the
-first attempt and reuse them on retry. Ask Mundo to return a broadcast
-receipt / txid so the receiver can check on-chain status before re-attempting.
-
-**Files:** `neuron-lite/start.py` (`_claimChannelViaMundo`,
-`_reclaimChannelViaMundo`).
-
----
-
 ## K. Dynamic channel funding by observation economics
 
 `_channelFundSats()` returns a hardcoded 1,000,000 sats regardless of stream
@@ -278,7 +265,7 @@ event whose `p` tag doesn't match our pubkey. Tombstones (empty content, no
 | 8 | **B** | Price pinning — once state is stable, pin the economics |
 | 9 | **G** | Unsubscribe lifecycle — user-visible correctness |
 | 10 | **O** | Cleanup — removes log spam + wasted sync time |
-| 11 | **H, I, J, K, L** | Hardening and config |
+| 11 | **H, I, K, L** | Hardening and config |
 
 ## Anti-patterns to avoid
 
