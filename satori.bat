@@ -1,7 +1,7 @@
 @echo off
 setlocal enabledelayedexpansion
 
-:: Check if Docker is installed
+rem Check if Docker is installed
 where docker >nul 2>&1
 if %errorlevel% neq 0 (
     echo Error: Docker is not installed. Please install Docker first.
@@ -9,31 +9,34 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 
-:: Check if Docker is running
+rem Check if Docker is running
 docker info >nul 2>&1
 if %errorlevel% neq 0 (
     echo Error: Docker is not running. Please start Docker and try again.
     exit /b 1
 )
 
-:: Production mode - uses Docker image code
+rem Production mode - uses Docker image code
 set LOCAL_MODE=false
 set IMAGE_TAG=latest
 set IMAGE=satorinet/satori-lite:%IMAGE_TAG%
 set BASE_PORT=24601
 
-:: Automatic updates: one Watchtower container (satori-updater) serves every
-:: instance. It checks daily and recreates only containers labeled
-:: com.centurylinklabs.watchtower.enable=true. SATORI_AUTO_UPDATE=0 turns it off.
-if not defined SATORI_AUTO_UPDATE set SATORI_AUTO_UPDATE=1
+rem Automatic updates: one Watchtower container (satori-updater) serves every
+rem instance. It checks when it starts and then daily, and recreates only
+rem containers labeled com.centurylinklabs.watchtower.enable=true in the scope
+rem satori, which this script sets on the neuron container. Whether an instance
+rem is updated is kept in the file auto-update in its data folder (on or off):
+rem SATORI_AUTO_UPDATE=0 or 1 on a run writes it, with neither the file decides,
+rem no file means on. The shared updater is never removed.
 set UPDATER_NAME=satori-updater
-set UPDATER_IMAGE=nickfedor/watchtower:1.25.1
-set UPDATER_ARGS=--label-enable --cleanup --interval 86400
+set UPDATER_IMAGE=nickfedor/watchtower:1.25.1@sha256:9d46211c4dcdb089b8a7e5245feb4be86e5c7c8ea099c13366cbd73db46106b6
+set UPDATER_ARGS=--label-enable --scope satori --cleanup --update-on-start --cooldown-delay 6h --interval 86400
 
 if not defined SATORI_RELAY_PUBLIC_BASE_PORT set SATORI_RELAY_PUBLIC_BASE_PORT=7777
 if not defined SATORI_RELAY_PRIVATE_BASE_PORT set SATORI_RELAY_PRIVATE_BASE_PORT=7171
 
-:: Parse "local" flag first
+rem Parse "local" flag first
 set "ARG1=%~1"
 if /i "%ARG1%"=="local" (
     set LOCAL_MODE=true
@@ -41,7 +44,7 @@ if /i "%ARG1%"=="local" (
     set "ARG1=%~1"
 )
 
-:: Parse instance number (default: 1)
+rem Parse instance number (default: 1)
 set INSTANCE=1
 set CMD=
 if defined ARG1 (
@@ -64,11 +67,11 @@ set PUBLIC_RELAY_PORT=%SATORI_RELAY_PUBLIC_PORT%
 set PRIVATE_RELAY_PORT=%SATORI_RELAY_PRIVATE_PORT%
 set DATA_DIR=%cd%\%INSTANCE%
 
-:: Help
+rem Help
 if "%CMD%"=="--help" goto :help
 if "%CMD%"=="-h" goto :help
 
-:: Commands
+rem Commands
 if "%CMD%"=="start" goto :start
 if "%CMD%"=="stop" goto :stop
 if "%CMD%"=="restart" goto :restart
@@ -86,6 +89,7 @@ goto :unknown
 
 :create_container
     call :create_data_dirs
+    call :resolve_auto_update
 
     if "%LOCAL_MODE%"=="false" (
         echo Pulling latest image...
@@ -107,14 +111,14 @@ goto :unknown
     set API_URL_ARG=
     if defined SATORI_API_URL set API_URL_ARG=-e SATORI_API_URL=%SATORI_API_URL%
 
-    :: The relay ran as nginx and strfry sidecar containers until 040e8dc; their
-    :: nginx would hold the public relay port, so they go before the run.
+    rem The relay ran as nginx and strfry sidecar containers until 040e8dc; their
+    rem nginx would hold the public relay port, so they go before the run.
     docker rm -f satori-local-relay-%PORT%-public-nginx satori-local-relay-%PORT%-public-strfry satori-local-relay-%PORT%-private-nginx satori-local-relay-%PORT%-private-strfry >nul 2>&1
     docker network rm satori-local-relay-%PORT%-public-net satori-local-relay-%PORT%-private-net >nul 2>&1
 
-    :: Only a pulled image is updated by the updater, and only when it is on
+    rem Only a pulled image is updated by the updater, and only when it is on
     set UPDATE_LABEL_ARG=
-    if "%LOCAL_MODE%"=="false" if not "%SATORI_AUTO_UPDATE%"=="0" set UPDATE_LABEL_ARG=--label com.centurylinklabs.watchtower.enable=true
+    if "%LOCAL_MODE%"=="false" if not "%AUTO_UPDATE%"=="0" set UPDATE_LABEL_ARG=--label com.centurylinklabs.watchtower.enable=true --label com.centurylinklabs.watchtower.scope=satori
 
     docker run -d --name %CONTAINER_NAME% ^
         --restart unless-stopped ^
@@ -122,6 +126,7 @@ goto :unknown
         -p %UI_PUBLISH% ^
         -p %PUBLIC_RELAY_PORT%:%PUBLIC_RELAY_PORT% ^
         -p %PRIVATE_RELAY_PORT%:%PRIVATE_RELAY_PORT% ^
+        -e SATORI_UPDATER=1 ^
         -e SATORI_ENV=%SATORI_ENV% ^
         -e SATORI_UI_PORT=%PORT% ^
         -e SATORI_RELAY_PUBLIC_PORT=%PUBLIC_RELAY_PORT% ^
@@ -142,29 +147,48 @@ goto :unknown
     call :ensure_updater
     exit /b 0
 
-:ensure_updater
-    :: A locally built image has nothing to pull
-    if "%LOCAL_MODE%"=="true" exit /b 0
-
-    if "%SATORI_AUTO_UPDATE%"=="0" (
-        docker inspect %UPDATER_NAME% >nul 2>&1
-        if !errorlevel! equ 0 (
-            docker rm -f %UPDATER_NAME% >nul 2>&1
-            echo Automatic updates are off: removed %UPDATER_NAME%
+:resolve_auto_update
+    set AUTO_UPDATE=1
+    if defined SATORI_AUTO_UPDATE (
+        if "%SATORI_AUTO_UPDATE%"=="0" (
+            set AUTO_UPDATE=0
+            >"%DATA_DIR%\auto-update" echo(off
+        ) else (
+            >"%DATA_DIR%\auto-update" echo(on
         )
         exit /b 0
     )
+    if exist "%DATA_DIR%\auto-update" (
+        set "AU_FILE="
+        set /p AU_FILE=<"%DATA_DIR%\auto-update"
+        if "!AU_FILE!"=="off" set AUTO_UPDATE=0
+    )
+    exit /b 0
 
+:ensure_updater
+    rem A locally built image has nothing to pull
+    if "%LOCAL_MODE%"=="true" exit /b 0
+
+    rem Updates off for this instance: the shared updater stays as it is
+    if "%AUTO_UPDATE%"=="0" exit /b 0
+
+    set "UPDATER_CONFIG=%UPDATER_IMAGE% %UPDATER_ARGS%"
     docker inspect %UPDATER_NAME% >nul 2>&1
     if !errorlevel! equ 0 (
-        :: Already there: leave it, but start it if it is stopped
-        docker start %UPDATER_NAME% >nul 2>&1
-        exit /b 0
+        set "CUR_CONFIG="
+        for /f "delims=" %%L in ('docker inspect -f "{{ index .Config.Labels \"satori.updater.config\" }}" %UPDATER_NAME% 2^>nul') do set "CUR_CONFIG=%%L"
+        if "!CUR_CONFIG!"=="!UPDATER_CONFIG!" (
+            rem Current: just make sure it is running
+            docker start %UPDATER_NAME% >nul 2>&1
+            exit /b 0
+        )
+        rem Made by an older launcher: replace it with the current config
+        docker rm -f %UPDATER_NAME% >nul 2>&1
     )
 
-    docker run -d --name %UPDATER_NAME% --restart unless-stopped -v /var/run/docker.sock:/var/run/docker.sock %UPDATER_IMAGE% %UPDATER_ARGS% >nul 2>&1
+    docker run -d --name %UPDATER_NAME% --restart unless-stopped --label "satori.updater.config=%UPDATER_CONFIG%" -v /var/run/docker.sock:/var/run/docker.sock %UPDATER_IMAGE% %UPDATER_ARGS% >nul 2>&1
     if !errorlevel! equ 0 (
-        echo Automatic updates on: %UPDATER_NAME% checks daily ^(SATORI_AUTO_UPDATE=0 turns it off^)
+        echo Automatic updates on: %UPDATER_NAME% checks at start and daily ^(SATORI_AUTO_UPDATE=0 turns it off for this instance^)
     ) else (
         echo Warning: could not start the updater %UPDATER_NAME%; run 'satori restart' to update by hand.
     )
@@ -182,7 +206,9 @@ echo Environment overrides:
 echo   SATORI_FORCE_ENV   Force container SATORI_ENV (e.g. prod)
 echo   SATORI_CENTRAL_URL Override central URL
 echo   SATORI_API_URL     Alias override for central URL
-echo   SATORI_AUTO_UPDATE Set to 0 to turn off daily automatic updates
+echo   SATORI_AUTO_UPDATE 0 or 1: turn automatic updates off or on for this instance.
+echo                      Remembered in .\^<instance^>\auto-update; without it the file
+echo                      decides, and with no file updates are on
 echo   SATORI_UI_BIND     Address the web UI port opens on (127.0.0.1: only this
 echo                      machine and SSH tunnels reach it)
 echo.

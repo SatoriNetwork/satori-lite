@@ -58,11 +58,45 @@ fi
 if [ $# -eq 0 ]; then
     TAGS="-t ${IMAGE_NAME}:latest"
     TAG_LIST="latest"
+    TAG_LIST_WORDS="latest"
 else
+    TAG_LIST_WORDS="$*"
     for tag in "$@"; do
         TAGS="$TAGS -t ${IMAGE_NAME}:$tag"
         [ -n "$TAG_LIST" ] && TAG_LIST="$TAG_LIST, $tag" || TAG_LIST="$tag"
     done
+fi
+
+# Releasing :latest (also what "push all" pushes) needs both repos on a clean,
+# pushed main, so an unreviewed or unpushed tree never reaches every neuron.
+if [ "$PUSH_MODE" = true ]; then
+    PUSHES_LATEST=false
+    [ "$PUSH_ALL" = true ] && PUSHES_LATEST=true
+    for tag in $TAG_LIST_WORDS; do [ "$tag" = "latest" ] && PUSHES_LATEST=true; done
+    if [ "$PUSHES_LATEST" = true ]; then
+        PROBLEMS=""
+        for repo in . ../satorilib; do
+            name="$(cd "$repo" 2>/dev/null && pwd || echo "$repo")"
+            if ! git -C "$repo" rev-parse --git-dir >/dev/null 2>&1; then
+                PROBLEMS="${PROBLEMS}  ${name}: not a git repository\n"
+                continue
+            fi
+            branch="$(git -C "$repo" rev-parse --abbrev-ref HEAD 2>/dev/null)"
+            [ "$branch" = "main" ] || PROBLEMS="${PROBLEMS}  ${name}: on branch '${branch}', not main\n"
+            [ -z "$(git -C "$repo" status --porcelain 2>/dev/null)" ] || PROBLEMS="${PROBLEMS}  ${name}: has uncommitted or untracked changes\n"
+            if git -C "$repo" fetch origin >/dev/null 2>&1; then
+                [ "$(git -C "$repo" rev-parse HEAD 2>/dev/null)" = "$(git -C "$repo" rev-parse origin/main 2>/dev/null)" ] \
+                    || PROBLEMS="${PROBLEMS}  ${name}: HEAD is not origin/main\n"
+            else
+                PROBLEMS="${PROBLEMS}  ${name}: git fetch failed, cannot compare with origin/main\n"
+            fi
+        done
+        if [ -n "$PROBLEMS" ]; then
+            echo "Refusing to push :latest:" >&2
+            printf "%b" "$PROBLEMS" >&2
+            exit 1
+        fi
+    fi
 fi
 
 if [ "$PUSH_MODE" = true ]; then

@@ -36,21 +36,57 @@ IMAGE_TAG="${SATORI_IMAGE_TAG:-latest}"
 IMAGE="satorinet/satori-lite:${IMAGE_TAG}"
 
 # Automatic updates: one Watchtower container (satori-updater) serves every
-# instance. It checks daily and recreates only containers labeled
-# com.centurylinklabs.watchtower.enable=true, which this script sets on the
-# neuron container. SATORI_AUTO_UPDATE=0 turns it off (and removes the updater).
-# The image is the maintained fork of containrrr/watchtower (archived 2025-12).
-AUTO_UPDATE="${SATORI_AUTO_UPDATE:-1}"
+# instance. It checks when it starts and then daily, and recreates only
+# containers labeled com.centurylinklabs.watchtower.enable=true in the scope
+# "satori", which this script sets on the neuron container. Whether an instance
+# is updated is kept per instance in ${DATA_DIR}/auto-update (on or off):
+# SATORI_AUTO_UPDATE=0 or 1 on a run writes it, with neither the file decides,
+# and with no file it is on. The shared updater is never removed.
+# The image is the maintained fork of containrrr/watchtower (archived 2025-12),
+# pinned by its multi-arch index digest.
 UPDATER_NAME="satori-updater"
-UPDATER_IMAGE="nickfedor/watchtower:1.25.1"
-# --interval 86400 = once a day, counted from when the updater starts.
-UPDATER_ARGS=(--label-enable --cleanup --interval 86400)
+UPDATER_IMAGE="nickfedor/watchtower:1.25.1@sha256:9d46211c4dcdb089b8a7e5245feb4be86e5c7c8ea099c13366cbd73db46106b6"
+# --update-on-start checks at once (machines that reboot daily would never
+# reach a 24 h timer), --interval 86400 repeats daily, --scope keeps it off
+# other people's labelled containers, --cooldown-delay 6h leaves a window to
+# pull back a bad image before neurons take it.
+UPDATER_ARGS=(--label-enable --scope satori --cleanup --update-on-start --cooldown-delay 6h --interval 86400)
 
 CONTAINER_NAME="satori-${INSTANCE}"
 PORT=$((BASE_PORT + INSTANCE - 1))
 PUBLIC_RELAY_PORT="${SATORI_RELAY_PUBLIC_PORT:-$((PUBLIC_RELAY_BASE_PORT + INSTANCE - 1))}"
 PRIVATE_RELAY_PORT="${SATORI_RELAY_PRIVATE_PORT:-$((PRIVATE_RELAY_BASE_PORT + INSTANCE - 1))}"
 DATA_DIR="$(pwd)/${INSTANCE}"
+
+# The socket the docker client uses: SATORI_DOCKER_SOCKET, else a unix://
+# DOCKER_HOST, else the default.
+docker_socket() {
+    if [ -n "${SATORI_DOCKER_SOCKET:-}" ]; then
+        echo "$SATORI_DOCKER_SOCKET"
+    elif [[ "${DOCKER_HOST:-}" == unix://* ]]; then
+        echo "${DOCKER_HOST#unix://}"
+    else
+        echo /var/run/docker.sock
+    fi
+}
+
+# Decide whether this instance is auto-updated (see the note above)
+resolve_auto_update() {
+    local file="${DATA_DIR}/auto-update"
+    if [ -n "${SATORI_AUTO_UPDATE:-}" ]; then
+        if [ "$SATORI_AUTO_UPDATE" = "0" ]; then
+            AUTO_UPDATE=0
+            echo off > "$file"
+        else
+            AUTO_UPDATE=1
+            echo on > "$file"
+        fi
+    elif [ "$(cat "$file" 2>/dev/null)" = "off" ]; then
+        AUTO_UPDATE=0
+    else
+        AUTO_UPDATE=1
+    fi
+}
 
 # Function to create data directories
 create_data_dirs() {
@@ -60,30 +96,38 @@ create_data_dirs() {
     mkdir -p "${DATA_DIR}/data"
 }
 
-# Function to make sure the updater container runs (never fails the caller)
+# Function to make sure the updater container runs (never fails the caller).
+# It is shared by every instance, so it is never removed for an instance that
+# has updates off: with nothing labelled it does nothing.
 ensure_updater() {
     # A locally built image has nothing to pull
     [ "$LOCAL_MODE" = true ] && return 0
+    [ "$AUTO_UPDATE" = "0" ] && return 0
 
-    if [ "$AUTO_UPDATE" = "0" ]; then
-        if docker inspect "$UPDATER_NAME" >/dev/null 2>&1; then
-            docker rm -f "$UPDATER_NAME" >/dev/null 2>&1
-            echo "Automatic updates are off: removed ${UPDATER_NAME}"
-        fi
+    local sock config
+    sock="$(docker_socket)"
+    if [ ! -S "$sock" ]; then
+        echo "Warning: no Docker socket at ${sock} (set SATORI_DOCKER_SOCKET); the updater ${UPDATER_NAME} was not started, run 'satori restart' to update by hand."
         return 0
     fi
+    config="${UPDATER_IMAGE} ${UPDATER_ARGS[*]} ${sock}"
 
     if docker inspect "$UPDATER_NAME" >/dev/null 2>&1; then
-        # Already there: leave it, but start it if it is stopped
-        docker start "$UPDATER_NAME" >/dev/null 2>&1
-        return 0
+        if [ "$(docker inspect -f '{{ index .Config.Labels "satori.updater.config" }}' "$UPDATER_NAME" 2>/dev/null)" = "$config" ]; then
+            # Current: just make sure it is running
+            docker start "$UPDATER_NAME" >/dev/null 2>&1
+            return 0
+        fi
+        # Made by an older launcher: replace it with the current config
+        docker rm -f "$UPDATER_NAME" >/dev/null 2>&1
     fi
 
     if docker run -d --name "$UPDATER_NAME" \
         --restart unless-stopped \
-        -v /var/run/docker.sock:/var/run/docker.sock \
+        --label "satori.updater.config=${config}" \
+        -v "${sock}:/var/run/docker.sock" \
         "$UPDATER_IMAGE" "${UPDATER_ARGS[@]}" >/dev/null; then
-        echo "Automatic updates on: ${UPDATER_NAME} checks daily (SATORI_AUTO_UPDATE=0 turns it off)"
+        echo "Automatic updates on: ${UPDATER_NAME} checks at start and daily (SATORI_AUTO_UPDATE=0 turns it off for this instance)"
     else
         echo "Warning: could not start the updater ${UPDATER_NAME}; run 'satori restart' to update by hand."
     fi
@@ -94,6 +138,7 @@ ensure_updater() {
 create_container() {
     # Create data directories
     create_data_dirs
+    resolve_auto_update
 
     # Pull image only when not in local mode
     if [ "$LOCAL_MODE" = false ]; then
@@ -117,18 +162,20 @@ create_container() {
     docker network rm satori-local-relay-${PORT}-public-net satori-local-relay-${PORT}-private-net >/dev/null 2>&1
 
     # Only a pulled image is updated by the updater, and only when it is on
-    UPDATE_LABEL=""
+    UPDATE_LABELS=()
     if [ "$LOCAL_MODE" = false ] && [ "$AUTO_UPDATE" != "0" ]; then
-        UPDATE_LABEL="com.centurylinklabs.watchtower.enable=true"
+        UPDATE_LABELS=(--label com.centurylinklabs.watchtower.enable=true
+                       --label com.centurylinklabs.watchtower.scope=satori)
     fi
 
     # Production mode: mount data only
     docker run -d --name $CONTAINER_NAME \
         --restart unless-stopped \
-        ${UPDATE_LABEL:+--label ${UPDATE_LABEL}} \
+        "${UPDATE_LABELS[@]}" \
         -p ${SATORI_UI_BIND:+${SATORI_UI_BIND}:}${PORT}:${PORT} \
         -p ${PUBLIC_RELAY_PORT}:${PUBLIC_RELAY_PORT} \
         -p ${PRIVATE_RELAY_PORT}:${PRIVATE_RELAY_PORT} \
+        -e SATORI_UPDATER=1 \
         -e SATORI_ENV=${SATORI_ENV} \
         -e SATORI_UI_PORT=${PORT} \
         -e SATORI_RELAY_PUBLIC_PORT=${PUBLIC_RELAY_PORT} \
@@ -160,7 +207,11 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "  SATORI_FORCE_ENV   Force container SATORI_ENV (e.g. prod)"
     echo "  SATORI_CENTRAL_URL Override central URL"
     echo "  SATORI_API_URL     Alias override for central URL"
-    echo "  SATORI_AUTO_UPDATE Set to 0 to turn off daily automatic updates"
+    echo "  SATORI_AUTO_UPDATE 0 or 1: turn automatic updates off or on for this instance."
+    echo "                     Remembered in ./<instance>/auto-update; without it the file"
+    echo "                     decides, and with no file updates are on"
+    echo "  SATORI_DOCKER_SOCKET Docker socket the updater uses (default: DOCKER_HOST or"
+    echo "                     /var/run/docker.sock)"
     echo "  SATORI_UI_BIND     Address the web UI port opens on (127.0.0.1: only this"
     echo "                     machine and SSH tunnels reach it)"
     echo ""
