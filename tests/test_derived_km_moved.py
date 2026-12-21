@@ -2,8 +2,8 @@
 
 Expected distances are never computed with the haversine under test. Every position here lies on one meridian (the
 same longitude), where the great-circle distance is exactly R * (difference of latitudes in radians); `north(m)` is
-the point m metres north of HOME by that identity. The rules are in /tmp/owner-satori/derived-design.md (and, after
-sitting 2, docs/derived-streams.md): "km_moved" and "What a silence is".
+the point m metres north of HOME by that identity. The rules are in docs/derived-streams.md, its "km_moved" and
+"What a silence is".
 """
 import math
 import time

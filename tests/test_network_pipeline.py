@@ -1678,7 +1678,7 @@ class TestSending:
 
 class TestAssignedStreams:
     """Central lists every stream it rewards; the neuron predicts them all by default, and which it
-    predicts is its own choice (prime, 11-29)."""
+    predicts is its own choice."""
 
     def _central_lists(self, h, *names, cadence=3600, a_day=None):
         h.server.config = {'max_streams': 60, 'stream_publisher_pubkey': CENTRAL, 'keep': 2,
@@ -1924,8 +1924,7 @@ class TestAssignedStreams:
 class TestOncePerDay:
     """Central scores each peer's first prediction of a stream a UTC day, so a neuron predicts each
     of central's streams once a day, on the first value at or after its own hour (its key's, so the
-    network's predictions spread over the day); every other value still feeds the model (prime,
-    11-30: "are they going to predict multiple times a day with only the first one being counted?")."""
+    network's predictions spread over the day); every other value still feeds the model."""
 
     def _setup(self, h, publisher='pub123', hour=5):
         h._networkPlan = {'publisher': 'central-pub'}

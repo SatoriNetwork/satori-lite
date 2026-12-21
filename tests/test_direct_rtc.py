@@ -1,4 +1,4 @@
-"""Direct links, the aiortc glue (satorineuron/direct_rtc.py; docs: /tmp/owner-satori/lite-direct-design.md, sections 2 and 8).
+"""Direct links, the aiortc glue (satorineuron/direct_rtc.py).
 
 The core's tests (tests/test_direct.py) run on a fake peer connection. These run the real one: aiortc, in this process, over the
 loopback, through the core. A STUN responder of the test's own is on the loopback and aioice (aiortc's ICE) is told to use the

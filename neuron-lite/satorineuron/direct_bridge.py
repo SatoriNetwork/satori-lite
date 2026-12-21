@@ -1,4 +1,4 @@
-"""A direct link dressed as a loopback websocket, for nostr-sdk (design: /tmp/owner-satori/lite-direct-design.md, sections 6 and 7).
+"""A direct link dressed as a loopback websocket, for nostr-sdk.
 
 nostr-sdk takes `ws://127.0.0.1:<port>/webrtc/<peer>` for a relay, reads events over it and dials it again about 13 s after it drops.
 This is the app's peerSocket (src/nostr/peer.js) the other way round: there the socket class is given a dial, here the socket is

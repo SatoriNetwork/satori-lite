@@ -890,7 +890,7 @@ class _WinsOn(_Told):
 
 
 class TestCheckOnAShortStream:
-    """interface.beatsLastValue under 400 answered values (design /tmp/owner-satori/short-series-design.md, section 2):
+    """interface.beatsLastValue under 400 answered values:
     from 30 values (SHORT_MIN_VALUES), each forecast from at least 5 values, the newest 40 of them at most, and a
     forecast is used where its error is at most 0.90 of the last value's and lower on at least 60 percent of them."""
 

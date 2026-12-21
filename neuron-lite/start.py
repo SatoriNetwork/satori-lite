@@ -519,7 +519,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
     def _networkChooseStreams(self, listed, mine: dict, count) -> list:
         """Which of central's listed streams this neuron predicts: `count` of
         them (`streams_a_day`: central counts a peer's first that many a
-        day, prime 11-30), all when central gives no count. Not one the user
+        day), all when central gives no count. Not one the user
         unsubscribed from or stopped predicting; first those the user
         subscribed to by hand, then the rest in this neuron's own order, its
         key's (rendezvous hashing: sha256 of key and name), so the network
@@ -551,8 +551,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
 
         Central lists every stream it rewards (`streams` in
         /peer/relay-config) and how many a neuron predicts (`streams_a_day`);
-        which of them is the neuron's own choice (prime, 11-29;
-        _networkChooseStreams). Each chosen is subscribed with its
+        which of them is the neuron's own choice
+        (_networkChooseStreams). Each chosen is subscribed with its
         prediction stream. One the user unsubscribed from stays so (its row
         is kept, no longer central's) and is not taken up again here; one
         the user stopped predicting stays subscribed and unpredicted; either
