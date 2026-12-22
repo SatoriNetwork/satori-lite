@@ -210,8 +210,7 @@ def _together(a: np.ndarray, b: np.ndarray) -> float:
     """How far two columns go together, from -1 to 1: the correlation of
     their ranks, so that one large move does not speak for all. 0 where one
     of them does not move."""
-    a, b = pd.Series(a).rank().to_numpy(), pd.Series(b).rank().to_numpy()
-    a, b = a - a.mean(), b - b.mean()
+    a, b = _ranks(a), _ranks(b)
     spread = float(np.sqrt((a @ a) * (b @ b)))
     return float(a @ b) / spread if spread > 0 else 0.0
 

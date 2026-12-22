@@ -2253,8 +2253,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         seconds: `target_delay_seconds`, how far ahead a prediction is judged;
         `period_seconds`, the period a peer's first prediction counts for;
         `prediction_window_seconds`, how long after a value a prediction of it
-        counts; and `range`, true when it asks for an 80% range with the
-        prediction. They are those of the stream's first game (central names its
+        counts. They are those of the stream's first game (central names its
         default one first), of central's default game when the stream names
         none (/peer/relay-config: `game_types`, `default_game`, a stream's
         `games`). When central tells none that can be used (an older
