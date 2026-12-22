@@ -19,9 +19,14 @@ RUN apt-get update && \
         zlib1g-dev && \
     rm -rf /var/lib/apt/lists/*
 
-# Build strfry. -j2 keeps peak RAM under the 8GB Docker Desktop default.
-RUN git clone --depth 1 https://github.com/hoytech/strfry.git /tmp/strfry && \
+# Build strfry, from the same pinned commit as Dockerfile. -j2 keeps peak RAM
+# under the 8GB Docker Desktop default.
+ARG STRFRY_COMMIT=e96f967323b5a8ce375e0f3417d17722d8e15402
+RUN git init /tmp/strfry && \
     cd /tmp/strfry && \
+    git remote add origin https://github.com/hoytech/strfry.git && \
+    git fetch --depth 1 origin ${STRFRY_COMMIT} && \
+    git checkout FETCH_HEAD && \
     git submodule update --init && \
     make setup-golpe && \
     make -j2 && \

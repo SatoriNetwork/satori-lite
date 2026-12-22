@@ -193,3 +193,85 @@ def test_socket_follows_docker_host(tmp_path):
         assert f'-v {lau.sock_path}:/var/run/docker.sock' in run
     finally:
         lau.close()
+
+
+# ---- install.sh ----
+
+INSTALL_DOCKER = r'''#!/bin/bash
+# Logs every call. `ps` lists the names in $STATE/names, `inspect` prints the
+# binds in $STATE/binds.
+echo "$*" >> "$DOCKER_LOG"
+case "$1" in
+    ps) cat "$STATE/names" 2>/dev/null;;
+    inspect) cat "$STATE/binds" 2>/dev/null;;
+esac
+exit 0
+'''
+
+FAKE_SATORI = '#!/bin/bash\necho "$PWD $*" >> "$SATORI_LOG"\n'
+
+# The image has no curl: this one copies the file:// URL to the -o path.
+FAKE_CURL = r'''#!/bin/bash
+while [ $# -gt 0 ]; do
+    case "$1" in -o) out="$2"; shift;; file://*) src="${1#file://}";; esac
+    shift
+done
+cp "$src" "$out"
+'''
+
+
+def _install(tmp_path, names='', binds=''):
+    """Run install.sh with a fake docker, curl and satori command; the
+    neuron's home is tmp_path/home."""
+    bin_dir, state, home = tmp_path / 'bin', tmp_path / 'state', tmp_path / 'home'
+    for d in (bin_dir, state, home, tmp_path / 'installed'):
+        d.mkdir()
+    for name, text in (('docker', INSTALL_DOCKER), ('curl', FAKE_CURL)):
+        (bin_dir / name).write_text(text)
+        (bin_dir / name).chmod(0o755)
+    (tmp_path / 'satori').write_text(FAKE_SATORI)
+    (state / 'names').write_text(names)
+    (state / 'binds').write_text(binds)
+    env = {
+        **os.environ,
+        'PATH': f'{bin_dir}:{os.environ["PATH"]}',
+        'DOCKER_LOG': str(tmp_path / 'docker.log'),
+        'SATORI_LOG': str(tmp_path / 'satori.log'),
+        'STATE': str(state),
+        'SATORI_HOME': str(home),
+        'SATORI_INSTALL_DIR': str(tmp_path / 'installed'),
+        'SATORI_WRAPPER_URL': f'file://{tmp_path / "satori"}',
+    }
+    proc = subprocess.run(['bash', str(REPO / 'install.sh')], env=env,
+                          capture_output=True, text=True, timeout=30)
+    log = tmp_path / 'satori.log'
+    return proc, home, (log.read_text() if log.exists() else '')
+
+
+@pytest.mark.parametrize('binds, where', [
+    ('/work/satori-lite/1/wallet:/Satori/Neuron/wallet\n'
+     '/work/satori-lite/1/config:/Satori/Neuron/config\n', '/work/satori-lite/1/wallet'),
+    ('', 'the container itself'),
+])
+def test_install_stops_when_satori_1_keeps_its_wallet_elsewhere(tmp_path, binds, where):
+    proc, home, ran = _install(tmp_path, names='satori-1\n', binds=binds)
+    assert proc.returncode != 0
+    assert where in proc.stdout and 'nothing was changed' in proc.stdout
+    assert ran == ''
+    assert not (tmp_path / 'installed' / 'satori').exists()
+    assert not (home / '1').exists()
+
+
+def test_install_goes_on_when_satori_1_keeps_its_wallet_here(tmp_path):
+    home = tmp_path / 'home'
+    proc, _, ran = _install(tmp_path, names='satori-1\n',
+                            binds=f'{home}/1/config:/Satori/Neuron/config\n'
+                                  f'{home}/1/wallet:/Satori/Neuron/wallet\n')
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert ran == f'{home} restart\n'
+
+
+def test_install_goes_on_with_no_neuron_yet(tmp_path):
+    proc, home, ran = _install(tmp_path)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert ran == f'{home} restart\n'
