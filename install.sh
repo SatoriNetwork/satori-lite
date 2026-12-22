@@ -37,6 +37,24 @@ if ! docker info &> /dev/null; then
     fail "Docker is not running. Please start Docker."
 fi
 
+# A neuron already set up as satori-1 keeps its wallet in the folder it was
+# started from. When that is not $DATA (a copy of the repository run with
+# ./satori or satori.bat, or a container made by hand), the restart below would
+# start it on a new, empty wallet, so stop before changing anything. The bind
+# is read as the launcher gave it, the same on every platform.
+if docker ps -a --format '{{.Names}}' | grep -qx satori-1; then
+    WALLET_HERE="$(cd "$SATORI_HOME" 2> /dev/null && pwd)/1/wallet"
+    WALLET_THERE="$(docker inspect -f '{{range .HostConfig.Binds}}{{println .}}{{end}}' satori-1 2> /dev/null \
+        | grep ':/Satori/Neuron/wallet' | head -n 1)"
+    WALLET_THERE="${WALLET_THERE%%:/Satori/Neuron/wallet*}"
+    if [ "$WALLET_THERE" != "$WALLET_HERE" ]; then
+        fail "the neuron in container 'satori-1' keeps its wallet in ${WALLET_THERE:-the container itself}, not in $DATA/wallet.
+Going on would restart it with a new, empty wallet, so nothing was changed.
+If you run ./satori or satori.bat from a copy of the repository, update that copy (git pull) and run its restart there.
+To install the satori command for that folder instead, run this script again with SATORI_HOME set to the folder that holds 1/."
+    fi
+fi
+
 # Install the satori command
 echo "Installing the satori command..."
 if [ -w "$INSTALL_DIR" ]; then
@@ -94,7 +112,7 @@ echo "Satori installed. Your wallet and data are in: $DATA"
 echo "Back that folder up; it holds your keys."
 echo ""
 echo "Run satori commands from $SATORI_HOME:"
-echo "  cd $SATORI_HOME && satori restart   # update to the latest version"
+echo "  cd $SATORI_HOME && satori restart   # update now (it also updates daily on its own)"
 echo "  cd $SATORI_HOME && satori logs      # follow the logs"
 echo "  cd $SATORI_HOME && satori           # open the wallet CLI"
 echo ""

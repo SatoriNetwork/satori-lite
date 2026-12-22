@@ -1780,6 +1780,22 @@ def register_routes(app):
         _notifications_cache.update(at=time.time(), items=items)
         return items
 
+    # A neuron started by an old launcher (no SATORI_UPDATER) has no updater:
+    # tell it once, in the bell, how to get one. The id is far above central's.
+    UPDATER_NOTE_ID = 2_000_000_000
+    UPDATER_NOTE = {
+        'id': UPDATER_NOTE_ID,
+        'message': 'Run install.sh again to get automatic updates: '
+                   'curl -fsSL https://raw.githubusercontent.com/SatoriNetwork/satori-lite/main/install.sh | bash',
+        'level': 'info', 'link_url': None, 'link_label': None,
+        'starts_at': None, 'expires_at': None,
+    }
+
+    def _needs_updater_note() -> bool:
+        return (not os.environ.get('SATORI_UPDATER')
+                and os.environ.get('SATORI_ENV') == 'prod'
+                and os.path.exists('/.dockerenv'))
+
     def _read_notification_ids() -> set:
         from satorineuron import config
         return set(config.get().get('notifications read', []) or [])
@@ -1788,7 +1804,10 @@ def register_routes(app):
     @login_required
     def api_get_notifications():
         read = _read_notification_ids()
-        items = [dict(n, read=n.get('id') in read) for n in _central_notifications()]
+        notes = list(_central_notifications())
+        if _needs_updater_note():
+            notes.append(UPDATER_NOTE)
+        items = [dict(n, read=n.get('id') in read) for n in notes]
         return jsonify({'notifications': items})
 
     @app.route('/api/notifications/read', methods=['POST'])
