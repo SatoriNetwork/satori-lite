@@ -10,7 +10,11 @@
 #   ./build.sh push             # Push :latest to Docker Hub
 #   ./build.sh push dev         # Push :dev to Docker Hub
 #   ./build.sh push latest dev  # Push multiple tags
-#   ./build.sh push all         # Push :latest + :slim + satorineuron:p2p & :latest
+#   ./build.sh push all         # Same as push (kept so the old habit still works)
+#
+# Pushing :latest also points :slim, satorinet/satorineuron:latest and
+# satorinet/satorineuron:p2p at it (copies, no build of their own), so a
+# container that follows any of those names updates with every release.
 #
 
 set -e
@@ -40,16 +44,15 @@ fi
 
 # Parse arguments
 PUSH_MODE=false
-PUSH_ALL=false
 TAGS=""
 TAG_LIST=""
 
 if [ "$1" = "push" ]; then
     PUSH_MODE=true
     shift
-    # Check for "all" command
+    # "all" is the same as push now (:slim is a copy of :latest); the word is
+    # still taken so it is never read as a tag
     if [ "$1" = "all" ]; then
-        PUSH_ALL=true
         shift
     fi
 fi
@@ -67,11 +70,10 @@ else
     done
 fi
 
-# Releasing :latest (also what "push all" pushes) needs both repos on a clean,
+# Releasing :latest needs both repos on a clean,
 # pushed main, so an unreviewed or unpushed tree never reaches every neuron.
+PUSHES_LATEST=false
 if [ "$PUSH_MODE" = true ]; then
-    PUSHES_LATEST=false
-    [ "$PUSH_ALL" = true ] && PUSHES_LATEST=true
     for tag in $TAG_LIST_WORDS; do [ "$tag" = "latest" ] && PUSHES_LATEST=true; done
     if [ "$PUSHES_LATEST" = true ]; then
         PROBLEMS=""
@@ -135,57 +137,27 @@ echo -e "${GREEN}  Build Complete!${NC}"
 echo -e "${GREEN}======================================${NC}"
 echo ""
 
-# Handle "push all" - build slim variant + create satorineuron tags
-if [ "$PUSH_ALL" = true ]; then
-    echo -e "${BLUE}======================================${NC}"
-    echo -e "${BLUE}  Building and pushing slim variant${NC}"
-    echo -e "${BLUE}======================================${NC}"
-    echo ""
+# The names other than :latest that containers may follow are copies of it, so
+# they update with every release: :slim (its own smaller build until that build
+# became :latest) and the satorineuron names old installs use.
+COPIES="${IMAGE_NAME}:slim satorinet/satorineuron:latest satorinet/satorineuron:p2p"
+if [ "$PUSHES_LATEST" = true ]; then
+    for copy in $COPIES; do
+        echo -e "${GREEN}[INFO]${NC} Pointing ${copy} at ${IMAGE_NAME}:latest..."
+        docker buildx imagetools create -t "$copy" "${IMAGE_NAME}:latest"
+    done
+fi
 
-    docker buildx build \
-        --platform "$PLATFORMS" \
-        --build-context satorilib=../satorilib \
-        $CACHE_ARG \
-        -f Dockerfile.slim \
-        -t "${IMAGE_NAME}:slim" \
-        --push \
-        .
-
-    echo ""
-    echo -e "${BLUE}======================================${NC}"
-    echo -e "${BLUE}  Creating satorineuron tags${NC}"
-    echo -e "${BLUE}======================================${NC}"
-    echo ""
-
-    SOURCE_IMAGE="${IMAGE_NAME}:latest"
-    NEURON_IMAGE="satorinet/satorineuron"
-
-    echo -e "${GREEN}[INFO]${NC} Creating ${NEURON_IMAGE}:p2p from ${SOURCE_IMAGE}..."
-    docker buildx imagetools create -t "${NEURON_IMAGE}:p2p" "${SOURCE_IMAGE}"
-
-    echo -e "${GREEN}[INFO]${NC} Creating ${NEURON_IMAGE}:latest from ${SOURCE_IMAGE}..."
-    docker buildx imagetools create -t "${NEURON_IMAGE}:latest" "${SOURCE_IMAGE}"
-
-    echo ""
-    echo -e "${GREEN}======================================${NC}"
-    echo -e "${GREEN}  All Images Pushed!${NC}"
-    echo -e "${GREEN}======================================${NC}"
-    echo ""
+if [ "$PUSH_MODE" = true ]; then
     echo "Pushed to Docker Hub:"
-    echo "  - ${IMAGE_NAME}:latest"
-    echo "  - ${IMAGE_NAME}:slim"
-    echo "  - ${NEURON_IMAGE}:p2p"
-    echo "  - ${NEURON_IMAGE}:latest"
-    echo ""
-    echo "Supported platforms:"
-    echo "  - linux/amd64 (Windows, Intel Macs, Linux)"
-    echo "  - linux/arm64 (Apple Silicon, ARM servers)"
-elif [ "$PUSH_MODE" = true ]; then
-    echo "Pushed to Docker Hub:"
-    for tag in "$@"; do
+    for tag in $TAG_LIST_WORDS; do
         echo "  - ${IMAGE_NAME}:$tag"
     done
-    [ $# -eq 0 ] && echo "  - ${IMAGE_NAME}:latest"
+    if [ "$PUSHES_LATEST" = true ]; then
+        for copy in $COPIES; do
+            echo "  - $copy (a copy of :latest)"
+        done
+    fi
     echo ""
     echo "Supported platforms:"
     echo "  - linux/amd64 (Windows, Intel Macs, Linux)"
@@ -197,5 +169,5 @@ else
     echo "  ./build.sh push             # Push :latest"
     echo "  ./build.sh push dev         # Push :dev"
     echo "  ./build.sh push latest dev  # Push multiple tags"
-    echo "  ./build.sh push all         # Push all + satorineuron tags"
+    echo "  (pushing :latest also points :slim and the satorineuron names at it)"
 fi

@@ -1,9 +1,11 @@
-# Satori Lite - Lightweight Neuron Container
-FROM python:3.10-slim
+# Satori Lite neuron image (satorinet/satori-lite:latest), in two stages.
+# Builder stage compiles strfry and installs Python deps with the full toolchain.
+# Runtime stage carries only the shared libraries needed at run time.
 
-# System dependencies
+FROM python:3.10-slim AS builder
+
 RUN apt-get update && \
-    apt-get install -y \
+    apt-get install -y --no-install-recommends \
         ca-certificates \
         build-essential \
         cmake \
@@ -15,11 +17,10 @@ RUN apt-get update && \
         libssl-dev \
         libzstd-dev \
         zlib1g-dev && \
-    apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
-# Build a glibc-compatible strfry binary for the embedded relay runtime, from a
-# pinned commit (tip of hoytech/strfry's default branch on 2026-12-21).
+# Build strfry, from the same pinned commit as Dockerfile. -j2 keeps peak RAM
+# under the 8GB Docker Desktop default.
 ARG STRFRY_COMMIT=e96f967323b5a8ce375e0f3417d17722d8e15402
 RUN git init /tmp/strfry && \
     cd /tmp/strfry && \
@@ -30,63 +31,70 @@ RUN git init /tmp/strfry && \
     make setup-golpe && \
     make -j2 && \
     cp /tmp/strfry/strfry /usr/local/bin/strfry && \
+    strip /usr/local/bin/strfry && \
     rm -rf /tmp/strfry
 
-# Create directory structure
-RUN mkdir -p /Satori/Lib /Satori/Engine /Satori/Neuron /Satori/Neuron/satorineuron/web
-
-# Copy requirements and install
-COPY requirements.txt /Satori/requirements.txt
+COPY requirements.txt /tmp/requirements.txt
 RUN pip install --upgrade pip && \
-    pip install --no-cache-dir --retries 10 --timeout 120 -r /Satori/requirements.txt && \
-    # Ensure ETH address derivation dependency is available at runtime.
-    pip install --no-cache-dir --retries 10 --timeout 120 coincurve && \
-    pip install --retries 10 --timeout 120 pytest
+    pip install --no-cache-dir --retries 10 --timeout 120 -r /tmp/requirements.txt && \
+    # pytest, so the dev image built from this file runs tests in the container.
+    pip install --no-cache-dir --retries 10 --timeout 120 pytest
 
-# Optional foundation-model adapter (TimesFmAdapter). Install the CPU-only torch
-# wheel FIRST so the subsequent timesfm install sees torch>=2.0.0 satisfied and
-# does not pull the ~2 GB CUDA build. If this layer is removed, the engine simply
-# hides TimesFM from the adapter choices (optional-import guard).
+# Optional foundation-model adapter (TimesFmAdapter). CPU-only torch wheel FIRST
+# so timesfm does not pull the ~2 GB CUDA build. Hidden by the engine's
+# optional-import guard if this layer is removed.
 RUN pip install --no-cache-dir --retries 10 --timeout 120 \
         torch --index-url https://download.pytorch.org/whl/cpu && \
     pip install --no-cache-dir --retries 10 --timeout 120 timesfm==2.0.1
 
-# Copy only the Python package source into the image.
-# The package lives under src/satorilib in the repo, and /Satori/Lib must contain
-# the package root directly for `import satorilib...` to resolve in prod the same
-# way it does in dev mounts.
+# Strip debug symbols from compiled extensions to reclaim ~150-300 MB.
+RUN find /usr/local/lib/python3.10/site-packages -name '*.so' \
+        -exec strip --strip-unneeded {} + 2>/dev/null || true && \
+    find /usr/local/lib/python3.10/site-packages \
+        \( -name '__pycache__' -o -name '*.pyc' \) \
+        -exec rm -rf {} + 2>/dev/null || true
+
+
+# ---- Runtime stage ----
+FROM python:3.10-slim AS runtime
+
+# Only the runtime shared libs strfry and the pip stack actually load.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        ca-certificates \
+        libflatbuffers-dev \
+        libgomp1 \
+        libleveldb1d \
+        liblmdb0 \
+        libsecp256k1-2 \
+        libssl3 \
+        libzstd1 \
+        zlib1g && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+# Bring strfry binary + installed Python packages over from the builder.
+COPY --from=builder /usr/local /usr/local
+
+RUN mkdir -p /Satori/Lib /Satori/Engine /Satori/Neuron /Satori/Neuron/satorineuron/web
+
 COPY --from=satorilib src/satorilib /Satori/Lib/satorilib
-# Copy neuron code
 COPY neuron-lite /Satori/Neuron
 COPY engine-lite /Satori/Engine
 COPY web /Satori/web
 # The MCP server an agent runs on the host (not by the neuron): here so a person can docker cp it out of the image
 COPY mcp-server /Satori/mcp-server
 
-COPY tests /Satori/tests
-
-# Set Python path - satorilib package lives at /Satori/Lib/satorilib in the image.
 ENV PYTHONPATH="/Satori/Lib:/Satori/Neuron:/Satori/Engine:/Satori"
 
-# Cache HuggingFace weights (e.g. TimesFM, ~800 MB) under the persisted models
-# volume so they survive container restarts. /Satori/Neuron/models is symlinked
-# to /Satori/models below, which the prod compose mounts from the host.
+# Cache HuggingFace weights (e.g. TimesFM) under the persisted models volume.
 ENV HF_HOME="/Satori/Neuron/models/huggingface"
 
-# Create symbolic links for docker-compose.yaml compatibility
-# Remove existing directories first, then create symlinks
 RUN rm -rf /Satori/Neuron/data /Satori/Neuron/models && \
     ln -s /Satori/Engine/db /Satori/Neuron/data && \
-    ln -s /Satori/models /Satori/Neuron/models
+    ln -s /Satori/models /Satori/Neuron/models && \
+    chmod +x /Satori/Neuron/satorineuron/web/start.sh
 
-# Make start.sh executable (entrypoint for docker-compose compatibility)
-RUN chmod +x /Satori/Neuron/satorineuron/web/start.sh
-
-# Working directory
 WORKDIR /Satori
-
-# Expose web UI port
 EXPOSE 24601
-
-# Default command - starts neuron + web UI on port 24601
 CMD ["python", "/Satori/Neuron/start.py"]
