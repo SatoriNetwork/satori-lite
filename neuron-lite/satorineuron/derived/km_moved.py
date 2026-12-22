@@ -10,46 +10,11 @@ docs/derived-streams.md ("km_moved", "What a silence is"); in short:
   `quiet_days` is rest and the leg counts; after a longer one the leg is unknown and adds nothing.
 - A day that cannot be known has no value (None), never a 0.0.
 """
-import math
-
+from ..location import fix as _fix, haversine_km, number
 from .base import WAIT, Transform
 
-R_KM = 6371.0088  # the mean earth radius
 DAY = 86400
 PAGE = 20  # how many points one read of the series asks for
-
-
-def haversine_km(lat1, lon1, lat2, lon2):
-    """The great-circle distance in km between two points in degrees."""
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    a = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lon2 - lon1) / 2) ** 2
-    return 2 * R_KM * math.asin(math.sqrt(min(1.0, a)))  # rounding can push a a hair over 1
-
-
-def _number(x):
-    """x as a finite float, or None if it is not a plain finite number."""
-    if isinstance(x, bool) or not isinstance(x, (int, float)):
-        return None
-    try:
-        x = float(x)
-    except OverflowError:
-        return None
-    return x if math.isfinite(x) else None
-
-
-def _fix(value, acc_max_m):
-    """(lat, lon, acc) of a stored point if it has a usable fix, else None. Absent accuracy counts as 0."""
-    if not isinstance(value, dict):
-        return None
-    lat, lon = _number(value.get("lat")), _number(value.get("lon"))
-    if lat is None or lon is None or not -90 <= lat <= 90 or not -180 <= lon <= 180:
-        return None
-    if "acc" not in value:
-        return lat, lon, 0.0
-    acc = _number(value["acc"])
-    if acc is None or not 0 <= acc <= acc_max_m:
-        return None
-    return lat, lon, acc
 
 
 def _newest_usable_before(series, t, acc_max_m):
@@ -79,7 +44,7 @@ def _oldest_usable_from(series, t, acc_max_m):
 
 
 def _positive(name, x):
-    x = _number(x)
+    x = number(x)
     if x is None or x <= 0:
         raise ValueError(f"{name} must be a number above 0")
 
@@ -94,7 +59,7 @@ class KmMoved(Transform):
         out = super().validate(params)
         _positive("acc_max_m", out["acc_max_m"])
         _positive("quiet_days", out["quiet_days"])
-        move = _number(out["min_move_m"])
+        move = number(out["min_move_m"])
         if move is None or move < 0:
             raise ValueError("min_move_m must be a number from 0")
         return out
