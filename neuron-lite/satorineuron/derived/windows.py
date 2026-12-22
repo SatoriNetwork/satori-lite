@@ -39,3 +39,12 @@ def day_of(end, tz):
     last second, since `end` itself is the first second of the next window. A value is stamped at its window's end, so
     a day's value is dated by this and never by its stamp, which is the next midnight."""
     return datetime.fromtimestamp(end - 1, _zone(tz)).date().isoformat()
+
+
+def hours(day, tz):
+    """[(hour, start, end)] of the local date `day` in zone `tz`, in UTC epoch seconds: the time its clocks read that
+    hour. One they skip is not there and one they repeat is as long as both, so an hour means the same on every day."""
+    zone = _zone(tz)
+    at = [int(datetime.combine(day, time(h), zone).timestamp()) for h in range(24)]
+    at.append(int(datetime.combine(day + timedelta(days=1), time.min, zone).timestamp()))
+    return [(h, a, b) for h, (a, b) in enumerate(zip(at, at[1:])) if a < b]
