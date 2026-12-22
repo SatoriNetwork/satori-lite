@@ -34,7 +34,8 @@ class Place:
     seconds: int
 
 
-def _near(lat, lon, f, metres=STAY_M):
+def near(lat, lon, f, metres=STAY_M):
+    """Whether the fix or centre `f`, (lat, lon, ...), is within `metres` of (lat, lon)."""
     return haversine_km(lat, lon, f[0], f[1]) * 1000 <= metres
 
 
@@ -57,10 +58,10 @@ def _stays(points, now):
         moving = (number(value.get("vel")) or 0) > MOVING_KMH
         if anchor is not None:
             silent = t - last > QUIET_S
-            if driving and not moving and not silent and _near(anchor[0], anchor[1], f, REPORT_M):
+            if driving and not moving and not silent and near(anchor[0], anchor[1], f, REPORT_M):
                 last, anchor, members, driving = t, f, [f], False
                 continue
-            if not silent and _near(anchor[0], anchor[1], f):
+            if not silent and near(anchor[0], anchor[1], f):
                 members.append(f)
                 last = t
                 continue
@@ -83,7 +84,7 @@ def read(points: Iterable[Tuple[int, Any]], now: int) -> Tuple[List[Place], List
     places, visits = [], []
     for start, end, lat, lon in _stays(points, now):
         seconds = (now if end is None else end) - start
-        n = min((p.number for p in places if _near(p.lat, p.lon, (lat, lon))),
+        n = min((p.number for p in places if near(p.lat, p.lon, (lat, lon))),
                 key=lambda i: haversine_km(places[i].lat, places[i].lon, lat, lon), default=None)
         if n is None:
             n = len(places)

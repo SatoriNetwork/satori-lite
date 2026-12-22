@@ -25,7 +25,7 @@ from satorineuron import config
 from satorineuron import derived
 from satorineuron import ingest
 from satorineuron import VERSION
-from satorineuron.network_db import is_private, getMaxTotalStreams
+from satorineuron.network_db import is_private
 from satorineuron.relay_manager import LocalRelayManager
 from satorineuron.relay_watch import RelayWatch
 from satorineuron.init.wallet import WalletManager, readWalletLink
@@ -1288,16 +1288,6 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             # The private relay lets Ingest's events in by its key, and
             # strfry reads its write policy only at start.
             self.localRelay.ensure_state_async()
-        try:
-            # The streams made of a phone's points (docs/derived-streams.md):
-            # on every ask, so a crash between subscribing and deriving is
-            # repaired, in the thread the database work belongs in.
-            if await asyncio.to_thread(
-                    derived.ensure, db, key, self.nostrPubkey,
-                    getMaxTotalStreams()):
-                self.derivedWakeSync()
-        except Exception as e:
-            logging.warning(f'Derived: streams of the phone not made: {e}')
         rows = [s for s in await asyncio.to_thread(db.get_all)
                 if key and s['provider_pubkey'] == key]
         relays = sorted({s['relay_url'] for s in rows if s['active']})

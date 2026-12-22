@@ -62,6 +62,22 @@
 [data-theme="dark"] .ml-further, :root:not([data-theme="light"]) .ml-further { color: #ff6b7a; }
 .ml-name { font-weight: 600; overflow-wrap: anywhere; }
 .ml-way-title { font-weight: 600; }
+.ml-when + .ml-when { margin-top: 0.35rem; }
+.ml-day { font-size: 0.8rem; font-weight: 600; color: var(--text-secondary); }
+.ml-when + .ml-day, .ml-sub + .ml-day { margin-top: 0.75rem; }
+.ml-places { margin-top: 1rem; border-top: 1px solid var(--border-color); padding-top: 0.75rem; }
+.ml-places summary { font-size: 0.85rem; font-weight: 600; cursor: pointer; }
+.ml-place { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; padding: 0.5rem 0; }
+.ml-place > div { flex: 1 1 11rem; }
+.ml-place form { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.ml-place input {
+  width: 11rem;
+  padding: 0.4rem 0.6rem;
+  border-radius: 9px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-input);
+  color: var(--text-primary);
+}
 .ml-empty-ways { display: flex; flex-wrap: wrap; gap: 1.25rem; }
 .ml-empty-way { flex: 1 1 240px; }
 </style>
@@ -149,21 +165,88 @@ function dayText(day) {
   return new Date(day + 'T00:00:00Z').toLocaleDateString('en-GB', {timeZone: 'UTC', day: 'numeric', month: 'short'});
 }
 
-// A stream's card: its latest value, its next prediction, how its past predictions did.
-function renderStream(s) {
-  // One column: its label (shown where the columns are stacked), the words, a line under them, and a note under that.
-  const column = (label, main, sub, quiet, subClass, note) => `<div class="col-md-4">
+// One column: its label (shown where the columns are stacked), the words, a line under them, and a note under that.
+function column(label, main, sub, quiet, subClass, note) {
+  return `<div class="col-md-4">
     <div class="ml-label d-md-none">${esc(label)}</div>
     <div class="ml-main ${quiet ? 'ml-none' : ''}">${esc(main)}</div>
     ${sub ? `<div class="ml-sub ${subClass || ''}">${esc(sub)}</div>` : ''}
     ${note ? `<div class="ml-sub ml-note">${esc(note)}</div>` : ''}
   </div>`;
-  const latest = s.latest
+}
+
+// When a visit is expected, on the clocks of the person's zone: 'All day', 'Until 08:00', 'From 18:00' or '09:00 to 17:00'.
+// `here`: they are there now, so it goes on from now.
+function whenText(visit, tz, here) {
+  const clock = (t, locale) => new Date(t * 1000).toLocaleTimeString(locale, {timeZone: tz, hour: '2-digit', minute: '2-digit'});
+  const midnight = (t) => clock(t, 'en-GB') === '00:00';
+  if (midnight(visit.end)) return here ? 'For the rest of the day' : midnight(visit.start) ? 'All day' : 'From ' + clock(visit.start);
+  return here || midnight(visit.start) ? 'Until ' + clock(visit.end) : clock(visit.start) + ' to ' + clock(visit.end);
+}
+
+// The next prediction of a phone's location: the visits likely today and tomorrow, each with its chance.
+function placesNext(p) {
+  const soon = Date.now() / 1000 + 3600;
+  const day = (title, visits) => `<div class="ml-day">${title}</div>` + (visits.map((v, i) => {
+    const here = i === 0 && title === 'Today' && p.now && p.now.at === 'place' && p.now.name === v.name && v.start <= soon;
+    return `<div class="ml-when"><span class="ml-main">${esc(v.name)}</span>
+      <div class="ml-sub">${esc(whenText(v, p.tz, here))}, ${Math.round(v.chance * 100)}% likely</div></div>`;
+  }).join('') || '<div class="ml-sub">No place is likely enough to say</div>');
+  return `<div class="col-md-4"><div class="ml-label d-md-none">Next prediction</div>
+    ${day('Today', p.today)}${day('Tomorrow', p.tomorrow)}</div>`;
+}
+
+// Where they are, from a phone's location: the place and since when, with its newest point under it.
+function placesNow(p, latest) {
+  const point = latest ? `${latest.text}, ${timeText(latest.at)}` : '';
+  if (!p.now) return column('Latest', 'No place yet', 'A place is where the phone stays for 20 minutes', true, '', point);
+  const main = {place: p.now.name, moving: 'On the move', unknown: 'Not heard from'}[p.now.at];
+  return column('Latest', main, 'Since ' + timeText(p.now.since), p.now.at === 'unknown', '', point);
+}
+
+const placesOpen = new Set();                 // the streams whose places are unfolded: a refresh leaves them so
+
+// The places a phone stayed at, each to be named by the person.
+function placesList(s) {
+  const rows = s.places.places.map((p) => `<div class="ml-place" data-lat="${p.lat}" data-lon="${p.lon}">
+    <div><span class="ml-name">${esc(p.name)}</span>
+      <div class="ml-sub">${p.visits} ${p.visits === 1 ? 'visit' : 'visits'}, last ${esc(timeText(p.last))}, at ${p.lat}, ${p.lon}</div></div>
+    <button class="bnt-btn" onclick="renamePlace(this)">Rename</button>
+  </div>`);
+  return rows.length ? `<details class="ml-places" data-stream="${esc(s.stream)}" ${placesOpen.has(s.stream) ? 'open' : ''}
+    ontoggle="placesOpen[this.open ? 'add' : 'delete'](this.dataset.stream)">
+    <summary>${rows.length} ${rows.length === 1 ? 'place' : 'places'}</summary>${rows.join('')}</details>` : '';
+}
+
+function renamePlace(button) {
+  const row = button.closest('.ml-place'), form = document.createElement('form');
+  const input = Object.assign(document.createElement('input'), {
+    value: row.querySelector('.ml-name').textContent, maxLength: 40, ariaLabel: 'Name of the place'});
+  form.append(input, Object.assign(document.createElement('button'), {className: 'bnt-btn', textContent: 'Save'}));
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      const resp = await fetch('/api/my-life/place', {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({lat: Number(row.dataset.lat), lon: Number(row.dataset.lon), name: input.value})});
+      const data = await resp.json();
+      if (data.error) { showAlert(data.error); return; }
+      await loadStreams();
+    } catch (err) {
+      showAlert('The name was not saved: ' + err);
+    }
+  };
+  button.replaceWith(form);
+  input.select();
+}
+
+// A stream's card: its latest value, its next prediction, how its past predictions did.
+function renderStream(s) {
+  const latest = s.places ? placesNow(s.places, s.latest) : s.latest
     ? column('Latest', s.latest.text, s.latest.day ? 'For ' + dayText(s.latest.day) : timeText(s.latest.at))
     : column('Latest', 'No value yet', s.waiting, true);   // a daily stream says when its first value comes
   // What made the next prediction (the neuron's words for it) stands under it, made or not yet.
   const madeWith = s.made_with && s.made_with.text;
-  const next = !s.predicted
+  const next = s.places ? placesNext(s.places) : !s.predicted
     ? column('Next prediction', 'Not predicted', '', true)
     : s.next
       ? column('Next prediction', s.next.text, 'Made ' + timeText(s.next.made_at), false, '', madeWith)
@@ -174,7 +257,7 @@ function renderStream(s) {
   const accuracy = column('Past accuracy', a.headline, a.detail, !scored, tone);
   return `<div class="card mb-3">
     <div class="card-header"><span class="ml-name">${esc(s.stream)}</span></div>
-    <div class="card-body"><div class="row g-3">${latest}${next}${accuracy}</div></div>
+    <div class="card-body"><div class="row g-3">${latest}${next}${accuracy}</div>${s.places ? placesList(s) : ''}</div>
   </div>`;
 }
 

@@ -275,8 +275,8 @@ def test_the_words_of_the_wait_avoid_the_never_say_words_and_have_no_dash(neuron
 # ── The next prediction ─────────────────────────────────────────────
 
 def test_a_stream_the_neuron_does_not_predict_says_so(neuron, browser):
-    _world(neuron)
-    raw = streams(browser)[LOC]
+    neuron.networkDB.add_publication('mood', privacy='private')
+    raw = streams(browser)['mood']
     assert (raw['predicted'], raw['next']) == (False, None)
     assert raw['accuracy']['state'] == 'not_predicted'
     assert raw['accuracy']['track_record'] is None
@@ -759,8 +759,9 @@ def test_the_empty_state_links_to_the_page_its_buttons_are_on(browser):
 def render(page, stream, now=1_000_000):
     """The page's own renderStream, run in node, for one stream of the answer; the HTML it makes."""
     script = '\n'.join([
-        'const timeText = (at) => "T" + at;', 'const dayText = (day) => "D" + day;',
-        function_source(page, 'esc'), function_source(page, 'renderStream'),
+        'const timeText = (at) => "T" + at;', 'const dayText = (day) => "D" + day;', 'const placesOpen = new Set();',
+        *(function_source(page, name) for name in
+          ('esc', 'column', 'whenText', 'placesNext', 'placesNow', 'placesList', 'renderStream')),
         f'console.log(JSON.stringify(renderStream({json.dumps(stream)})));'])
     done = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
@@ -1125,3 +1126,136 @@ def test_the_automatic_card_names_what_it_tries_in_the_engines_order_and_my_life
     places = [card.find(MADE_WITH[name]) for name in names]
     assert -1 not in places, f'the card does not say {[MADE_WITH[n] for n, p in zip(names, places) if p == -1]}'
     assert places == sorted(places)
+
+
+# ── A phone's location stream: its person's places ──────────────────
+
+HOME, WORK = (35.60, 139.70), (35.68, 139.76)
+
+
+@pytest.fixture
+def phone(neuron, monkeypatch):
+    """A person at home, and at work on two weekdays from 9 to 17, in Tokyo; it is the evening of the second."""
+    db = neuron.networkDB
+    db.set_meta(ingest.META_PUBKEY, INGEST)
+    db.subscribe({'stream_name': LOC, 'nostr_pubkey': INGEST, 'privacy': 'private'}, RELAY)
+    derived.set_owner_tz(db, 'Asia/Tokyo')
+
+    def post(day, hour, where):
+        at = epoch(2026, 12, day, tz='Asia/Tokyo') + round(hour * 3600)
+        _obs(db, LOC, INGEST, at, {**LOCATION, 'lat': where[0], 'lon': where[1], 'tst': at})
+    post(14, 0, HOME)
+    for day in (15, 16):
+        for leaves, a, b in ((8.25, HOME, WORK), (17, WORK, HOME)):
+            for k in range(6):
+                post(day, leaves + k * 0.15, [x + (y - x) * (k + 1) / 6 for x, y in zip(a, b)])
+    now = epoch(2026, 12, 16, 20, tz='Asia/Tokyo')
+    monkeypatch.setattr('web.my_life.time', SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr('web.own._now', lambda: now)
+    return neuron
+
+
+def test_a_phones_location_shows_where_its_person_is_and_will_be(phone, browser):
+    card = streams(browser)[LOC]
+    assert card['latest']['text'] == '35.6000 N, 139.7000 E · battery 81% · wifi'
+    assert card['places']['now'] == {'at': 'place', 'name': 'Home', 'since': epoch(2026, 12, 16, 17, tz='Asia/Tokyo') + 2700}
+    assert [(p['name'], p['visits']) for p in card['places']['places']] == [('Home', 3), ('Place 2', 2)]
+    assert [v['name'] for v in card['places']['tomorrow']] == ['Home', 'Place 2', 'Home']
+    assert 'visits' not in card['places']
+    assert streams(browser)[LOC]['accuracy']['headline'].endswith('% of hours right')
+
+
+def test_only_a_phones_location_has_places(neuron, browser):
+    _world(neuron)
+    listed = streams(browser)
+    assert listed[LOC]['places'] and listed[KM]['places'] is None and listed['lunch']['places'] is None
+
+
+def test_a_place_takes_the_name_its_person_gives(phone, browser):
+    place = streams(browser)[LOC]['places']['places'][1]
+    said = {'lat': place['lat'], 'lon': place['lon']}
+    assert browser.post('/api/my-life/place', json={**said, 'name': 'Work'}).get_json() == {'success': True}
+    card = streams(browser)[LOC]['places']
+    assert [p['name'] for p in card['places']] == ['Home', 'Work'] and card['tomorrow'][1]['name'] == 'Work'
+    browser.post('/api/my-life/place', json={**said, 'name': ''})
+    assert streams(browser)[LOC]['places']['places'][1]['name'] == 'Place 2'
+
+
+@pytest.mark.parametrize('body', [None, [], {}, {'lat': 1, 'lon': 2}, {'lat': 'a', 'lon': 2, 'name': 'x'}, {'lat': 1, 'lon': True, 'name': 'x'},
+                                  {'lat': 91, 'lon': 2, 'name': 'x'}, {'lat': 1, 'lon': 2, 'name': 'x' * 41}])
+def test_a_name_that_cannot_be_kept_is_refused_in_words(phone, browser, body):
+    r = browser.post('/api/my-life/place', json=body)
+    assert r.status_code == 400 and r.get_json()['error']
+    assert not phone.networkDB.get_meta('place_names')
+
+
+def test_naming_a_place_needs_the_login(agent, phone):
+    assert agent.post('/api/my-life/place', json={'lat': 1, 'lon': 2, 'name': 'x'}).status_code == 302
+
+
+@pytest.mark.parametrize('skill, state, headline, detail', [
+    (None, 'too_few', 'No forecast is scored yet', 'The first is after two whole days of places'),
+    ({'right': 0.764, 'yesterday': 0.7, 'hours': 55}, 'closer', '76% of hours right',
+     'Guessing the place of a day before: 70% (55 hours, up to 28 days)'),
+    ({'right': 0.5, 'yesterday': 0.6, 'hours': 48}, 'further', '50% of hours right',
+     'Guessing the place of a day before: 60% (48 hours, up to 28 days)'),
+    ({'right': 0.501, 'yesterday': 0.5, 'hours': 48}, 'as_close', '50% of hours right',
+     'Guessing the place of a day before: 50% (48 hours, up to 28 days)')])
+def test_how_the_forecasts_of_places_did_in_words(skill, state, headline, detail):
+    from web.my_life import places_accuracy_words
+    said = places_accuracy_words(skill)
+    assert (said['state'], said['headline'], said['detail'], said['track_record']) == (state, headline, detail, skill)
+
+
+def tokyo(day, hour):
+    return epoch(2026, 12, day, tz='Asia/Tokyo') + hour * 3600
+
+
+def a_phone(**over):
+    """The page's answer for a phone, whose person is at home (over: what of its places differs)."""
+    return an_answer(stream=LOC, predicted=False, next=None, latest={'text': 'the point', 'at': 7}, places={
+        'tz': 'Asia/Tokyo', 'now': {'at': 'place', 'name': '<b>Home</b>', 'since': 5}, 'skill': None,
+        'today': [], 'tomorrow': [
+            {'place': 0, 'name': '<b>Home</b>', 'start': tokyo(17, 0), 'end': tokyo(17, 8), 'chance': 0.914},
+            {'place': 1, 'name': 'Work', 'start': tokyo(17, 9), 'end': tokyo(17, 17), 'chance': 0.61},
+            {'place': 0, 'name': '<b>Home</b>', 'start': tokyo(17, 18), 'end': tokyo(18, 0), 'chance': 0.8}],
+        'places': [{'place': 0, 'name': '<b>Home</b>', 'lat': 35.6, 'lon': 139.7, 'visits': 1, 'last': 9}], **over})
+
+
+def words(html):
+    return ' '.join(unescape(re.sub(r'<[^>]+>', ' ', html)).split())
+
+
+@needs_node
+def test_the_card_of_a_phone_says_where_and_when_in_the_persons_own_hours():
+    page = (TEMPLATES / 'my_life.html').read_text()
+    html = render(page, a_phone())
+    shown = words(html)
+    assert '<b>' not in html
+    assert 'Latest <b>Home</b> Since T5 the point, T7' in shown
+    assert re.search(r'Today No place is likely enough to say Tomorrow <b>Home</b> Until 0?8:00( AM)?, 91% likely '
+                     r'Work 0?9:00( AM)? to (17:00|0?5:00 PM), 61% likely <b>Home</b> From (18:00|0?6:00 PM), 80% likely', shown)
+    assert '1 place <b>Home</b> 1 visit, last T9, at 35.6, 139.7 Rename' in shown
+    assert 'Not predicted' not in shown
+
+
+@needs_node
+@pytest.mark.parametrize('places, latest', [
+    ({'now': None, 'places': []}, 'No place yet A place is where the phone stays for 20 minutes the point, T7'),
+    ({'now': {'at': 'moving', 'name': None, 'since': 6}}, 'On the move Since T6 the point, T7'),
+    ({'now': {'at': 'unknown', 'name': None, 'since': 6}}, 'Not heard from Since T6 the point, T7')])
+def test_the_card_of_a_phone_that_is_at_no_place_says_so(places, latest):
+    page = (TEMPLATES / 'my_life.html').read_text()
+    assert latest in words(render(page, a_phone(**places)))
+
+
+@needs_node
+@pytest.mark.parametrize('start, end, here, says', [
+    ((17, 0), (18, 0), False, 'All day'), ((17, 21), (18, 0), True, 'For the rest of the day'), ((17, 13), (17, 17), True, 'Until')])
+def test_when_a_visit_is(start, end, here, says):
+    page = (TEMPLATES / 'my_life.html').read_text()
+    visit = json.dumps({'start': tokyo(*start), 'end': tokyo(*end)})
+    done = subprocess.run(['node', '-e', function_source(page, 'whenText')
+                           + f'; console.log(whenText({visit}, "Asia/Tokyo", {json.dumps(here)}))'],
+                          capture_output=True, text=True, timeout=60)
+    assert done.stdout.strip().startswith(says), done.stderr

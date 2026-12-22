@@ -2,19 +2,20 @@
 
 Lets your agent (Claude Code, Claude Desktop, any MCP client) read your own neuron's streams and predictions, log a
 value to a private stream, and change the neuron's own code. It runs on the computer the agent runs on, over stdio.
-The neuron's side of it (the token, the four routes) is `docs/agent-mcp.md`.
+The neuron's side of it (the token, the five routes) is `docs/agent-mcp.md`.
 
-## The five tools
+## The six tools
 
 | Tool | What it does |
 |---|---|
 | `list_streams` | the streams the neuron holds: kind, private or not, how many values, when the newest was, whether the neuron predicts it. The Satori Network's own streams are left out unless `kind` is `network` |
 | `stream_history` | what a stream holds, newest first, a page at a time |
 | `stream_predictions` | what the neuron predicted of a stream, the value that followed each, and a track record against repeating the last value. There is no confidence number: `confidence` is `null` and says where "how sure" is read instead |
+| `places` | where you are, were and will be, from your phone's location: the place now, the visits to expect today and tomorrow with their chance and how such forecasts did, your places by name, and your past visits |
 | `log_value` | one value (a number or text) into a private stream of yours, now or `at` a time; the first log to a new name makes the stream. Nothing leaves your neuron |
 | `change_neuron_code` | tells the agent it may change the neuron's own code, and how: the container, where each part of the code lives (baked into the image, or mounted), how to read, edit and restart it, and what lasts an update |
 
-The first four make one request each to one fixed route under `/api/own`, with your agent token. No tool takes a path,
+All but the last make one request each to one fixed route under `/api/own`, with your agent token. No tool takes a path,
 an address or a method, so nothing an agent passes reaches another route; the token opens those routes and nothing
 else of the neuron, not the wallet. A redirect is never followed, so the token goes only to the address you set. When
 the neuron refuses, the agent is given the neuron's own sentence.

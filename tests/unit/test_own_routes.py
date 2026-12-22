@@ -1117,3 +1117,41 @@ def test_the_doc_quotes_the_panels_line_once_and_the_readme_the_same_line_by_its
     readme = repo_file('mcp-server', 'README.md')
     assert panel_line(page, "<your neuron's address>", '<the token>', "<its fingerprint>") in readme
     assert line.split(' -- ', 1)[1] in readme
+
+
+# ── The person's places ─────────────────────────────────────────────
+
+def _phone(neuron, name=LOC):
+    """A phone at home, then three hours in town, then home again since noon, 1970-01-02 UTC."""
+    db = neuron.networkDB
+    db.set_meta(ingest.META_PUBKEY, INGEST)
+    db.subscribe({'stream_name': name, 'nostr_pubkey': INGEST, 'privacy': 'private'}, RELAY)
+    for hour, lat in ((24, 51.5), (33, 51.6), (36, 51.5)):
+        _obs(db, name, INGEST, hour * 3600, {'_type': 'location', 'lat': lat, 'lon': -0.1, 'acc': 10})
+
+
+def test_an_agent_reads_where_the_person_is_was_and_will_be(neuron, agent, token, monkeypatch):
+    _phone(neuron)
+    monkeypatch.setattr('web.own._now', lambda: 40 * 3600)
+    got = get(agent, token, '/api/own/places').get_json()
+    assert set(got) == {'stream', 'tz', 'now', 'today', 'tomorrow', 'skill', 'places', 'visits', 'truncated'}
+    assert (got['stream'], got['tz'], got['truncated']) == (LOC, 'UTC', False)
+    assert got['now'] == {'at': 'place', 'name': 'Home', 'since': 36 * 3600}
+    assert [(v['name'], v['start'], v['end']) for v in got['visits']] == [
+        ('Home', 36 * 3600, None), ('Place 2', 33 * 3600, 36 * 3600), ('Home', 24 * 3600, 33 * 3600)]
+
+    first = get(agent, token, '/api/own/places', limit=1).get_json()
+    assert first['truncated'] and [v['start'] for v in first['visits']] == [36 * 3600]
+    rest = get(agent, token, '/api/own/places', limit=2, before=first['visits'][-1]['start']).get_json()
+    assert not rest['truncated'] and [v['start'] for v in rest['visits']] == [33 * 3600, 24 * 3600]
+
+
+def test_places_with_no_phone_or_several_is_refused_in_words(neuron, agent, token):
+    none = get(agent, token, '/api/own/places')
+    assert none.status_code == 404 and 'Show my code' in none.get_json()['error']
+    _phone(neuron)
+    _phone(neuron, 'owntracks-cd-location')
+    several = get(agent, token, '/api/own/places')
+    assert several.status_code == 400 and LOC in several.get_json()['error']
+    assert get(agent, token, '/api/own/places', stream='owntracks-cd-location').status_code == 200
+    assert get(agent, token, '/api/own/places', stream='lunch').status_code == 400

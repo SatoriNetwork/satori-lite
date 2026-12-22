@@ -4,7 +4,7 @@ Two parts, kept apart:
   - the panel's routes (/api/agent-token): the person, in the unlocked browser, makes, sees the state of, and revokes the
     agent token (satorineuron/agent_token.py); the usual login_required;
   - the agent's routes (/api/own/...): the streams, a stream's history, a stream's predictions and how they have
-    scored, and a value logged to a private stream of the person's. Every one is behind `agent_token_required` and
+    scored, the person's places (where they were, are and will be), and a value logged to a private stream of the person's. Every one is behind `agent_token_required` and
     answers to nothing else: the browser's session is no token, and a token is no session (no other route takes it).
 
 The routes touch only startup.networkDB, startup.nostrPubkey, startup._networkPlan, startup.aiengine, the network loop
@@ -25,7 +25,7 @@ from bisect import bisect_right
 
 from flask import Blueprint, jsonify, request
 
-from satorineuron import agent_token, ingest, relay_ids
+from satorineuron import agent_token, ingest, places, relay_ids
 from satorineuron.network_db import (
     foreign_prediction_refusal, is_private, stored_value, stream_cap_refusal)
 from web import routes, tls
@@ -333,6 +333,29 @@ def own_predictions(startup):
     return jsonify({'stream': stream, 'provider': provider, 'confidence': None, 'confidence_note': CONFIDENCE_NOTE,
                     'forecasts_with': _forecasts_with(startup, stream, provider),
                     'track_record': track_record, 'predictions': shown})
+
+
+# ── The person's places ─────────────────────────────────────────────
+
+@own.route('/api/own/places', methods=['GET'])
+@agent_token_required
+def own_places(startup):
+    """places.life of the phone's location stream (`stream`, needed only when there are several): where the person is, today's
+    and tomorrow's visits to expect and how such forecasts did, their places by name, and their visits, newest first,
+    `limit` of them (100, at most 1000) begun before `before`; `truncated` says there are more."""
+    limit = _whole('limit', HISTORY_DEFAULT, HISTORY_MAX)
+    before = _cursor()
+    db = startup.networkDB
+    key = ingest.ingest_pubkey(db)
+    phones = [s['stream_name'] for s in db.get_active() if places.is_location(s['stream_name'], s['provider_pubkey'], key)]
+    stream = request.args.get('stream') or (phones[0] if len(phones) == 1 else None)
+    if stream not in phones:
+        raise _Refused(f'{len(phones)} phones send their location ({", ".join(phones)}): pass stream=<one of them>' if phones
+                       else 'no phone sends its location to this neuron yet: "Show my code" on the Pub/Sub page sets one up',
+                       400 if phones else 404)
+    found = places.life(db, stream, key, int(_now()))
+    visits = [v for v in reversed(found['visits']) if before is None or v['start'] < before]
+    return jsonify({'stream': stream, **found, 'visits': visits[:limit], 'truncated': len(visits) > limit})
 
 
 # ── A value logged ──────────────────────────────────────────────────

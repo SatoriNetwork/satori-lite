@@ -1,14 +1,14 @@
 # An agent's access to the neuron
 
 A person's agent (Claude Code, through an MCP server) reads this neuron's own streams: which there are, what a stream
-holds, what the engine predicted and how those predictions have scored; and logs a value to a private stream of the
+holds, what the engine predicted and how those predictions have scored, where the person is, was and will be; and logs a value to a private stream of the
 person's. This file is the neuron's side (sittings 1 and 2 of the MCP server) and the server itself (sitting 3, "The MCP
 server" below). The neuron's tests are `tests/unit/test_own_routes.py`, and `tests/test_network_db.py` for the two refusals
 the log shares with the routes that add a stream; the server's are in `mcp-server/tests`.
 
 ## The need
 
-The person's streams hold their life (km moved a day, lunch, a phone's raw points) and the engine's forecasts of it. An
+The person's streams hold their life (a phone's raw points, lunch, a day's sleep) and the engine's forecasts of it. An
 agent asked about that life needs to read it without holding the person's wallet. The neuron's other routes are the
 wallet: they move money and hand out key files, and they need only the browser's session. So the agent gets its own
 door with one key that opens only reads.
@@ -142,6 +142,24 @@ the open one. `error` is `value - actual` when both are numbers, else `null` (a 
   a number's string form (`"42"`) and a bridge object with a `raw` are taken. `null` when that is not known (no engine yet, no model of this
   stream, or a stream the neuron does not predict). My life says the same, from the same function (`own._forecasts_with`).
 
+## `GET /api/own/places?stream=&limit=&before=`
+
+Where the person is, was and will be, from their phone's location stream: `places.life` (`satorineuron/places/`, whose
+docstrings say how a visit is read and how the forecast is made) and the stream's name.
+`{stream, tz, now, today, tomorrow, skill, places, visits, truncated}`. Nothing of it is stored but the names the person
+gave their places on My life, which shows the same.
+
+- `now`: `{at, name, since}`: `at` is `place`, `moving` or `unknown` (not heard from for over 3 days); `null` before the
+  first place.
+- `today` (what is left after this hour) and `tomorrow`: `[{place, name, start, end, chance}]`, whole hours in `tz`.
+  An hour with no place at a chance of 0.5 or more is left out.
+- `skill`: `{right, yesterday, hours}`, the share of hours the forecast made at each midnight of the last 28 days had right,
+  beside the place of a day before; `null` until there are two whole days.
+- `places`: `[{place, name, lat, lon, visits, last}]`; `visits`: `[{place, name, start, end}]`, newest first, `limit` and
+  `before` (a visit's start) as in history; `end` is `null` for the one that goes on.
+
+`stream` is needed only when several phones send theirs: without it that is a 400 that lists them. No phone: 404.
+
 ## `POST /api/own/log`
 
 An agent's value into a private stream of the person's: `{"stream": "lunch", "value": "a burrito"}`, and `at` when it
@@ -197,18 +215,19 @@ each). The Dockerfile copies the folder to `/Satori/mcp-server`. The manual way 
 and its tests are `mcp-server/README.md`. Its tests run against a stub neuron (plain and over TLS) and a stand-in
 `docker`, and `tests/unit/test_mcp_server_files.py` holds the Dockerfile's lines.
 
-**Five tools.** No tool takes a path, an address, a method or a file, and an argument a tool does not have is ignored, so
-nothing an agent passes reaches a route but the four.
+**Six tools.** No tool takes a path, an address, a method or a file, and an argument a tool does not have is ignored, so
+nothing an agent passes reaches a route but the five.
 
 | Tool | Request | Arguments |
 |---|---|---|
 | `list_streams` | `GET /api/own/streams` | `kind` |
 | `stream_history` | `GET /api/own/history` | `stream`, `provider`, `limit`, `before` |
 | `stream_predictions` | `GET /api/own/predictions` | `stream`, `provider`, `limit` |
+| `places` | `GET /api/own/places` | `stream`, `limit`, `before` |
 | `log_value` | `POST /api/own/log` | `stream`, `value` (a number or text; a bool is refused by the schema, nothing sent), `at` |
 | `change_neuron_code` | none: `docker ps` and `docker inspect` | none |
 
-Each of the four makes one request with `Authorization: Bearer <token>` and gives the agent the neuron's answer whole.
+Each of the five makes one request with `Authorization: Bearer <token>` and gives the agent the neuron's answer whole.
 A refusal is an error result carrying the neuron's own `{error}` sentence; a 401 adds how to make a new token and never
 prints the token; an answer that is not a JSON object is said, not dumped. A redirect is never followed, so the token goes
 to the address in `SATORI_NEURON_URL` and nowhere else (no proxy and no `.netrc` are read either). Reads wait

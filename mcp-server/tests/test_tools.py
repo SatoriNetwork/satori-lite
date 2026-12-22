@@ -1,4 +1,4 @@
-"""The four tools that call the neuron: each makes one request to one /api/own route, with the token, and gives the
+"""The five tools that call the neuron: each makes one request to one /api/own route, with the token, and gives the
 agent what the neuron answered, or the neuron's own words when it refused."""
 import json
 
@@ -56,6 +56,15 @@ def test_stream_predictions_gives_how_sure_as_the_neuron_does_with_no_number_mad
     assert result.data['confidence'] is None
     assert result.data['track_record']['skill'] is None
     assert result.data['predictions'][0]['actual'] is None
+
+
+def test_places_asks_for_the_persons_places_and_gives_the_answer_whole(stub, neuron):
+    result = call('places')
+    call('places', stream='owntracks-ab-location', limit=5, before=1700000000)
+    assert [r.path for r in stub.requests] == ['/api/own/places'] * 2
+    assert stub.requests[0].query == {}
+    assert stub.requests[1].query == {'stream': 'owntracks-ab-location', 'limit': '5', 'before': '1700000000'}
+    assert result.data['now']['name'] == 'Home' and result.data['tomorrow'][0]['chance'] == 0.8
 
 
 def test_log_value_posts_the_stream_and_the_value(stub, neuron):

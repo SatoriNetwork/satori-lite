@@ -576,9 +576,7 @@ class TestNotPredicted:
         neuron._networkRefreshFollowed = mock.AsyncMock()
         run(neuron._networkIngestAsk(SatoriNostrConfig))
         db = neuron.networkDB
-        # (since derived streams: the km-per-day stream made of the row, and its _pred; the row's own has none)
-        assert sorted(p['stream_name'] for p in db.get_all_publications()) == [
-            'owntracks-ab-km-per-day', 'owntracks-ab-km-per-day_pred']
+        assert db.get_all_publications() == []      # no stream is made of it by itself
         assert db.is_predicting(NAME, server.public) is False
 
     def test_a_point_of_an_ingest_row_is_saved_and_not_run_by_the_engine(self, neuron, server):
@@ -704,9 +702,7 @@ class TestEndToEnd:
             assert db.is_private_subscription(NAME, ingest_pub)
             assert not db.is_predicting(NAME, ingest_pub)
             assert db.get_predictions(NAME, ingest_pub) == []
-            # (since derived streams: the km-per-day stream made of the row, and its _pred; none of the point's own)
-            assert sorted(p['stream_name'] for p in db.get_all_publications()) == [
-                'owntracks-ab-km-per-day', 'owntracks-ab-km-per-day_pred']
+            assert db.get_all_publications() == []
             neuron._networkRunEngine.assert_not_called()
             neuron._relayPredict.assert_not_called()
             # nothing of it was said to a relay but Ingest's own event, or written to the log

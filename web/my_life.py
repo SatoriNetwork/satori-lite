@@ -4,14 +4,16 @@ past predictions have scored. Behind the usual login (the agent's token is no lo
 The numbers are not computed here. The pairing of a prediction with the value after the one it followed, and the track
 record over the pairs (skill against repeating the last value), are web/own.py's: `own.prediction_record`, the code
 /api/own/predictions answers from. This file only puts them in words (`accuracy_words`) and a value in the way a person
-reads it (`readable`); the template places them.
+reads it (`readable`); the template places them. A phone's location stream has its places instead (satorineuron.places):
+where the person is, where they will be today and tomorrow, and how those forecasts did.
 """
 import logging
 import math
+import time
 
-from flask import Blueprint, jsonify, render_template
+from flask import Blueprint, jsonify, render_template, request
 
-from satorineuron import derived
+from satorineuron import derived, ingest, places
 from satorineuron.network_db import stored_value
 from web import own, routes
 
@@ -133,6 +135,18 @@ def accuracy_words(record, predicting, numeric):
     return {'state': state, 'headline': headline, 'detail': f'{detail} ({n} predictions)', 'track_record': record}
 
 
+def places_accuracy_words(skill):
+    """How the forecasts of where the person would be did (places.life's `skill`), in the same shape."""
+    if skill is None:
+        return {'state': 'too_few', 'headline': 'No forecast is scored yet',
+                'detail': 'The first is after two whole days of places', 'track_record': None}
+    right, before = (int(skill[k] * 100 + 0.5) for k in ('right', 'yesterday'))
+    return {'state': 'closer' if right > before else 'further' if right < before else 'as_close',
+            'headline': f'{right}% of hours right',
+            'detail': f'Guessing the place of a day before: {before}% ({skill["hours"]} hours, up to 28 days)',
+            'track_record': skill}
+
+
 # ── What made the next prediction, in words ─────────────────────────
 
 # What each adapter forecasts from, for 'Made with {this}: it beat repeating the last value on this stream's past'. True of
@@ -210,13 +224,17 @@ def _entry(startup, stream):
     rules = derived.rules(db, name)                       # a derived stream's value is stamped at its window's end
     if latest and rules:
         latest['day'] = derived.day_of(latest['at'], rules['tz'])
+    where = None
+    if places.is_location(name, provider, ingest.ingest_pubkey(db)):
+        where = places.life(db, name, provider, int(time.time()))
+        del where['visits']                               # the page says each place's last, the agent's route has them all
     pairs, record = own.prediction_record(db, name, provider) if predicted else ([], None)
     open_one = pairs[0] if pairs and pairs[0]['actual'] is None else None
     return {'stream': name, 'provider': provider, 'predicted': predicted, 'latest': latest,
             'waiting': waiting_words(rules) if rules and not latest else None,
             'next': {'text': readable(open_one['value']), 'made_at': open_one['made_at']} if open_one else None,
-            'made_with': made_with,
-            'accuracy': accuracy_words(record, predicted, numeric)}
+            'made_with': made_with, 'places': where,
+            'accuracy': places_accuracy_words(where['skill']) if where else accuracy_words(record, predicted, numeric)}
 
 
 def private_streams(startup):
@@ -244,3 +262,21 @@ def data():
     except Exception:
         logger.exception('My life could not read the streams')
         return jsonify({'error': "Your streams could not be read. The neuron's log says why."}), 500
+
+
+@my_life.route('/api/my-life/place', methods=['POST'])
+@routes.login_required
+def name_place():
+    """The person's name for the place at `lat`, `lon`; an empty `name` takes it away."""
+    startup = routes.get_startup()
+    if startup is None:
+        return jsonify({'error': 'The neuron has not started yet; try again in a minute.'}), 503
+    body = request.get_json(silent=True)
+    lat, lon, name = (body.get(k) if isinstance(body, dict) else None for k in ('lat', 'lon', 'name'))
+    if not (own.is_number(lat) and own.is_number(lon) and abs(lat) <= 90 and abs(lon) <= 180 and isinstance(name, str)):
+        return jsonify({'error': 'lat, lon and name are needed: a place and what to call it'}), 400
+    try:
+        places.name_place(startup.networkDB, lat, lon, name)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    return jsonify({'success': True})

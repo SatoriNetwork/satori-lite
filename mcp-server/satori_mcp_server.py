@@ -2,15 +2,16 @@
 """
 Satori Neuron: MCP server.
 
-Gives a person's agent (Claude Code, Claude Desktop, ...) five tools on the person's own neuron:
+Gives a person's agent (Claude Code, Claude Desktop, ...) six tools on the person's own neuron:
 
     change_neuron_code    tells the agent it may change the neuron's own code, and how, from what docker shows
     list_streams          the streams the neuron holds
     stream_history        what a stream holds, newest first
     stream_predictions    what the neuron predicted of a stream, and how those predictions scored
+    places                where the person is, was and will be, from their phone's location
     log_value             one value into a private stream of the person's
 
-The four that call the neuron make one request each to one fixed route under /api/own, with the agent token
+The five that call the neuron make one request each to one fixed route under /api/own, with the agent token
 (`Authorization: Bearer`). The token is the only door: it opens those routes and nothing else of the neuron, not
 the wallet. No tool takes a path, an address or a method, so nothing an agent passes reaches another route.
 
@@ -45,7 +46,7 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import Field, StrictFloat, StrictInt, StrictStr
 from requests.adapters import HTTPAdapter
 
-__version__ = "0.1.0"      # the one version: pyproject.toml reads it from here
+__version__ = "0.2.0"      # the one version: pyproject.toml reads it from here
 
 logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="satori-mcp: %(levelname)s %(message)s")
 logger = logging.getLogger("satori-mcp")
@@ -347,7 +348,7 @@ async def change_neuron_code() -> dict[str, Any]:
     return await asyncio.to_thread(_neuron_code)
 
 
-# ── Tools 2 to 5: the four routes ───────────────────────────────────
+# ── Tools 2 to 6: the five routes ───────────────────────────────────
 
 @mcp.tool()
 async def list_streams(
@@ -390,6 +391,23 @@ async def stream_predictions(
     make one up."""
     return await asyncio.to_thread(_ask, "GET", "/api/own/predictions",
                                    params={"stream": stream, "provider": provider, "limit": limit})
+
+
+@mcp.tool()
+async def places(
+        stream: Annotated[Optional[str], Field(description="The phone's location stream, from list_streams. Needed only "
+                                               "when several phones send theirs.")] = None,
+        limit: Annotated[Optional[int], Field(description="How many visits to return, 1 to 1000 (default 100).")] = None,
+        before: Annotated[Optional[int], Field(description="Only visits that began before this time (seconds since "
+                                               "1970): the next page after one that was cut.")] = None
+) -> dict[str, Any]:
+    """Where the person is, was and will be, from their phone's location. now: the place they are at and since when, or
+    moving, or unknown (not heard from for days). today and tomorrow: the visits to expect, each with its chance (0 to 1);
+    an hour with no place at a chance of 0.5 or more is left out, so a gap means not sure. skill: the share of past hours
+    those forecasts had right, beside guessing the place of a day before (yesterday). places: each place by the name the
+    person gave it, or Home, or Place N while it has none. visits: where they stayed 20 minutes or more, newest first.
+    Times are seconds since 1970; tz is the zone their days are cut in."""
+    return await asyncio.to_thread(_ask, "GET", "/api/own/places", params={"stream": stream, "limit": limit, "before": before})
 
 
 @mcp.tool()

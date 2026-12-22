@@ -1,10 +1,11 @@
 # Derived streams: raw data into what the engine predicts
 
 A stream computed from other streams, its output an ordinary publication of the neuron's. The first transform is
-`km_moved`: the kilometres a phone moved in a day, from its OwnTracks location points.
+`km_moved`: the kilometres a phone moved in a day, from its OwnTracks location points. A neuron makes none by itself: the
+route below does. Where a phone's person is and will be is no derived stream: `satorineuron/places/`.
 
 Status: windows, `km_moved`, the registry, the storage, the runner, the wiring into the neuron (the publish path, the
-loop, the auto-creation for Ingest) are built and tested (`satorineuron/derived/`, `NetworkDB`, `start.py`,
+loop) are built and tested (`satorineuron/derived/`, `NetworkDB`, `start.py`,
 `tests/test_derived_*.py`), and run live (below, "Run live"). The routes are built and tested (sitting 4a:
 `web/routes.py`, `tests/unit/test_derived_routes.py`), and so is the Pub/Sub page (sitting 4b:
 `web/templates/dashboard.html`, `tests/unit/test_derived_page.py`; seen in a browser on seeded data).
@@ -321,29 +322,6 @@ tombstone what a public output put on the relays: the routes do, once each ("Rou
 A private output is never announced, sent to a relay or Central, and never priced (the data-source route's rules,
 unchanged, since no new publish path is added).
 
-## Auto-creation for Ingest
-
-`_networkIngestAsk` holds Ingest's key after every ask (hourly, and each minute after a new code). Right after it (before
-it connects to the relays, in `asyncio.to_thread`, in a try/except so a failure never fails the ask) it calls
-`derived.ensure(db, ingest_key, pubkey, cap)` (`derived/create.py`; `cap` is `getMaxTotalStreams()`), which makes
-`owntracks-<device>-km-per-day` (the Ingest naming family, with its `_pred`, private) for each active subscription of
-Ingest's key named `owntracks-<device>-location` (a device name may hold hyphens), and returns the names it made; if
-any, the ask wakes the loop. The rules:
-
-- Once per input, ever. An input that has any `derived_streams` row for the transform, active or deleted, is left: a
-  deleted one stays deleted ("deletable as any publication"), also when its input is subscribed again.
-- A name already taken is never taken over: a publication of that name by hand (no derived row), or a derived row of
-  another input. (A publication left by a crash inside `add_derived`, the output written and the row not, holds its
-  name the same way, and is not repaired: rare, and harmless, as the design of `add_derived` said.)
-- The cap, counted as the routes count it: `count_active_user_publications() + count_active_subscriptions() >= cap` ends
-  the run (logged), what is left waiting for room; at most 32 Ingest streams, so at most 32 of these. A stream made
-  counts at once, so room is checked before each.
-- One that cannot be made is logged and the others go on. No key for Ingest yet: none made.
-- The owner's zone is taken as `create` takes it (`tz_from` 'set' when it was ever reported, else 'default': UTC).
-
-Run on every ask rather than only when the stream is new: it is a few reads, it repairs a crash between subscribing and
-deriving, and `apply_answer`'s "changed" also names moved streams. It needs no tap and no key.
-
 ## Routes (login_required, JSON, like the data-source ones)
 
 All in `web/routes.py`; `tests/unit/test_derived_routes.py` runs them through the real routes on a real NetworkDB. A
@@ -355,9 +333,9 @@ route that refuses writes nothing and wakes nothing.
   `NetworkDB.observed_extent`.
 - `POST /api/network/derived` `{transform, inputs:[{stream_name, nostr_pubkey}], params?, name?, stream_name?}` (an
   input may name its provider `provider_pubkey`, as the storage does): `derived.create`, which validates through the
-  registry (arity, params, zone), after the checks below; wakes the loop and returns `{'success', 'derived': row}`. The
-  auto-creation calls the same `create`. With no `stream_name` it is `<first input>-<transform, '_' as '-'>`. A delete
-  then a create of the same name reactivates the row with its cursor. A 400 for:
+  registry (arity, params, zone), after the checks below; wakes the loop and returns `{'success', 'derived': row}`. With
+  no `stream_name` it is `<first input>-<transform, '_' as '-'>`. A delete then a create of the same name reactivates
+  the row with its cursor. A 400 for:
   - no body, a transform that is no name, inputs that do not validate (`derived.check_inputs`), an empty input list, a
     `stream_name` or `name` of the wrong type, a transform or params the registry refuses;
   - this neuron has no network key yet;
@@ -468,8 +446,7 @@ made from `derived.rules` (its `unit` and `grace`, in whole hours or else minute
 2. `_networkProcessObservation(obs, *, round_num=None, predict=True)`: `round_num` wins over the one it reads from a
    dict value; `predict=False` takes the branch that ingests with no forecast (the one a central stream takes after it
    predicted today).
-3. `_networkIngestAsk`: the `ensure` call. `_networkReconcileLoop`: the task. New in start.py: `derivedWakeSync`,
-   `_networkDerivedLoop`, `_networkDerivedOnce`.
+3. `_networkReconcileLoop`: the task. New in start.py: `derivedWakeSync`, `_networkDerivedLoop`, `_networkDerivedOnce`.
 4. `NetworkDB`: done (see Tables).
 5. `requirements.txt`: `tzdata` (done; zoneinfo needs a zone database, the slim images may not have one).
 
@@ -478,8 +455,6 @@ made from `derived.rules` (its `unit` and `grace`, in whole hours or else minute
    `NetworkDB.observed_extent`.
 
 Everything else is in `satorineuron/derived/`: start.py gets about 125 added lines, almost all of them comments and the loop.
-`tests/test_ingest_e2e.py`'s two `get_all_publications() == []` now name the km stream and its `_pred`, since the ask
-makes them: the point of each, that the raw stream has no prediction stream of its own, still holds.
 
 ## Departures from the first decision, and why
 
@@ -495,7 +470,6 @@ makes them: the point of each, that the raw stream has no prediction stream of i
   not built.
 - **First partial day skipped, silent days by the rule above.** Both exist so a day that cannot be known is missing and
   not a wrong number.
-- **Auto-creation on every ingest ask,** not only on a new stream (repairs itself).
 - **The loop sleeps till the soonest future due and ignores a stream that is due after its pass** (the first design
   said "the earliest instant any stream is due", which for a held stream is now, and would spin).
 

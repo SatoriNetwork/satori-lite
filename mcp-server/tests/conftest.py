@@ -1,7 +1,7 @@
 """Fixtures for the MCP server's tests: a stub neuron (plain or over TLS with a certificate made here), the
 `docker` shim, and `call`, which runs a tool the way the MCP layer does and says what the agent would be told.
 
-Nothing here touches a real neuron or a real docker: the stub answers the four /api/own routes the server calls and
+Nothing here touches a real neuron or a real docker: the stub answers the five /api/own routes the server calls and
 records every request it gets, so a test can say what was asked and, as often, that nothing was."""
 import asyncio
 import datetime
@@ -35,6 +35,10 @@ ROUTES = {
         'forecasts_with': 'last value',
         'track_record': {'scored': 0, 'mean_abs_error': None, 'last_value_mean_abs_error': None, 'skill': None},
         'predictions': [{'made_after': 1700000000, 'value': 4.2, 'actual': None, 'error': None}]}),
+    ('GET', '/api/own/places'): (200, {
+        'stream': 'owntracks-ab-location', 'tz': 'Asia/Tokyo', 'now': {'at': 'place', 'name': 'Home', 'since': 1700000000},
+        'today': [], 'tomorrow': [{'place': 0, 'name': 'Home', 'start': 1700060400, 'end': 1700092800, 'chance': 0.8}],
+        'skill': None, 'places': [], 'visits': [], 'truncated': False}),
     ('POST', '/api/own/log'): (200, {
         'stream': 'lunch', 'seq': 1, 'observed_at': 1700000000, 'created': True, 'private': True}),
 }
@@ -51,7 +55,7 @@ class Seen:
 
 @dataclass
 class StubNeuron:
-    """A neuron's /api/own side: the token is checked, the four routes answer `replies` (else ROUTES), anything else
+    """A neuron's /api/own side: the token is checked, the five routes answer `replies` (else ROUTES), anything else
     is a 404. `requests` is every request it got, in order."""
     host: str = '127.0.0.1'
     certificate: tuple = None            # (cert path, key path): serve TLS
