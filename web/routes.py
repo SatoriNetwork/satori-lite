@@ -2520,31 +2520,13 @@ def register_routes(app):
 
                 # 6.5. Clear reward address from config since the wallet changed
                 try:
-                    # Read config, remove reward address, and write back
-                    config_data = config.get()
-                    logger.info(f"Current config before clearing reward address: {list(config_data.keys())}")
-
-                    if 'reward address' in config_data:
-                        old_address = config_data['reward address']
-                        del config_data['reward address']
-                        # Use put to write the entire config back (this will remove the key)
-                        config.put(data=config_data)
-                        logger.info(f"Cleared old reward address '{old_address}' from config")
-
-                        # Verify it was removed
-                        verify_config = config.get()
-                        if 'reward address' in verify_config:
-                            logger.error("Failed to remove reward address from config!")
-                        else:
-                            logger.info("Verified: reward address successfully removed from config")
-                    else:
-                        logger.info("No reward address found in config to clear")
                     # The last on-chain prediction time is the old alias's; the
                     # contract still refuses a second prediction in one round.
-                    config_data = config.get()
-                    if 'base predict last submit ts' in config_data:
-                        del config_data['base predict last submit ts']
-                        config.put(data=config_data)
+                    removed = config.remove('reward address', 'base predict last submit ts')
+                    if 'reward address' in removed:
+                        logger.info(f"Cleared old reward address '{removed['reward address']}' from config")
+                    else:
+                        logger.info("No reward address found in config to clear")
                 except Exception as config_error:
                     logger.error(f"Error clearing reward address from config: {config_error}")
                     import traceback

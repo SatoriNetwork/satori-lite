@@ -1,6 +1,6 @@
 import os
 from functools import partial
-from .config import root, read, write, get, put, env, var, add
+from .config import root, read, write, get, put, env, var, add, remove
 
 
 # root = partial(root, os.path.abspath(__file__)) # no, put configs outside lib:
@@ -10,6 +10,7 @@ write = partial(write, root=root)
 get = partial(get, root=root)
 put = partial(put, root=root)
 add = partial(add, root=root)
+remove = partial(remove, root=root)
 env = partial(env, get=get, root=root)
 
 
