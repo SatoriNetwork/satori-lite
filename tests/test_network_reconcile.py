@@ -52,6 +52,7 @@ def harness(monkeypatch):
         h._networkUnsent = {}
         h._networkListeners = {}
         h._networkProcessLocks = {}
+        h._networkRelayLocks = {}
         h._accessRequestListeners = {}
         h._marketListeners = {}
         h.market = None

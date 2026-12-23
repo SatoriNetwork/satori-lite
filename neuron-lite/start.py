@@ -181,6 +181,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self._networkSubscribed: dict = {}  # relay_url -> set of (stream_name, provider_pubkey)
         self._networkRecentSeqs: dict = {}  # (stream_name, provider_pubkey) -> seqs of the values last taken
         self._networkProcessLocks: dict = {}  # (stream_name, provider_pubkey) -> the lock its values are processed under
+        self._networkRelayLocks: dict = {}  # relay_url -> the lock its client is made and stopped under
         self._networkPlan: dict = {}  # central's relay plan for this neuron: relays (in order), keep, publisher
         self._centralStreamUuids: dict = {}  # stream name -> central's uuid of it (_backfillCentralHistory)
         self._networkExplored: Optional[dict] = None  # what is known of central's streams as inputs (_networkExploreOnce)
@@ -333,6 +334,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self._networkWatch = RelayWatch()
         self._networkPlanLock = asyncio.Lock()
         self._networkProcessLocks = {}  # a lock a value waited on was bound to the previous loop
+        self._networkRelayLocks = {}  # the same
         self._derivedWake = None  # the derived loop's (below) was bound to the previous loop
         self._networkListeners.clear()
         self._networkLinks = {}  # the earlier loop's closed its own; these were bound to it
@@ -619,11 +621,12 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
     async def _networkTake(self, relay_url: str, ConfigClass) -> bool:
         """Connect to a relay of the plan and announce our streams there.
         True when it answers."""
-        new = relay_url not in self._networkClients
+        before = self._networkClients.get(relay_url)
         client = await self._networkConnect(relay_url, ConfigClass)
         if not client:
             return False
-        if new:
+        # a client that was being disconnected is not the one held now
+        if client is not before:
             await self._networkAnnouncePublications(relay_url)
             if await asyncio.to_thread(self.networkDB.get_active_publications):
                 self._networkEnsureAccessRequestListener(relay_url)
@@ -1090,55 +1093,62 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             except Exception as e:
                 logging.debug(f'Network: direct link to {link.label}: closing a part of it failed: {e}')
 
+    def _networkRelayLock(self, relay_url: str) -> asyncio.Lock:
+        """Held while a relay's client is made or stopped: two connects at once
+        make one client, and a disconnect waits for a connect under way. Its
+        holder never waits for _networkPlanLock, whose holder takes this one."""
+        return self._networkRelayLocks.setdefault(relay_url, asyncio.Lock())
+
     async def _networkConnect(self, relay_url: str, ConfigClass):
         """Connect to a relay if not already connected. Returns client or None."""
         from satorilib.satori_nostr import SatoriNostr
-        if relay_url in self._networkClients:
-            return self._networkClients[relay_url]
-        try:
-            # follow_public off: the connection asks the relay for nothing
-            # public until it is told which streams, so it never pulls the
-            # relay's whole observation firehose, not even for a moment.
-            cfg = ConfigClass(
-                keys=self._networkSecretHex,
-                relay_urls=[relay_url],
-                follow_public=False,
-                direct=self._direct is not None)
-            client = SatoriNostr(cfg)
-            # Before start(): its subscription is what brings a setup message,
-            # and one that comes at once must find its handler.
-            if self._direct is not None:
-                client.set_direct_hooks(
-                    on_signal=self._direct.onSignal,
-                    record=self._direct.record)
-            await client.start()
+        async with self._networkRelayLock(relay_url):
+            if relay_url in self._networkClients:
+                return self._networkClients[relay_url]
             try:
-                await client.set_followed_streams(
-                    await self._networkFollowed())
+                # follow_public off: the connection asks the relay for nothing
+                # public until it is told which streams, so it never pulls the
+                # relay's whole observation firehose, not even for a moment.
+                cfg = ConfigClass(
+                    keys=self._networkSecretHex,
+                    relay_urls=[relay_url],
+                    follow_public=False,
+                    direct=self._direct is not None)
+                client = SatoriNostr(cfg)
+                # Before start(): its subscription is what brings a setup message,
+                # and one that comes at once must find its handler.
+                if self._direct is not None:
+                    client.set_direct_hooks(
+                        on_signal=self._direct.onSignal,
+                        record=self._direct.record)
+                await client.start()
+                try:
+                    await client.set_followed_streams(
+                        await self._networkFollowed())
+                except Exception as e:
+                    logging.warning(
+                        f'Network: follow setup failed on {relay_url}: {e}')
+                self._networkClients[relay_url] = client
+                self._networkSubscribed[relay_url] = set()
+                # start() does not fail on a relay it cannot reach; the client
+                # stays and keeps retrying, so a relay that is down now is used
+                # once it is back.
+                if await client.is_connected():
+                    logging.info(f'Network: connected to {relay_url}', color='green')
+                else:
+                    logging.warning(f'Network: no answer from {relay_url} yet')
+                # From the moment of connecting, for a pure publisher too: a
+                # buyer's subscription and payments come to a seller with no
+                # subscription of its own.
+                self._networkEnsureMarketListener(relay_url)
+                obs_task = self._networkListeners.get(relay_url)
+                if not (obs_task and not obs_task.done()):
+                    self._networkListeners[relay_url] = asyncio.ensure_future(
+                        self._networkListen(relay_url))
+                return client
             except Exception as e:
-                logging.warning(
-                    f'Network: follow setup failed on {relay_url}: {e}')
-            self._networkClients[relay_url] = client
-            self._networkSubscribed[relay_url] = set()
-            # start() does not fail on a relay it cannot reach; the client
-            # stays and keeps retrying, so a relay that is down now is used
-            # once it is back.
-            if await client.is_connected():
-                logging.info(f'Network: connected to {relay_url}', color='green')
-            else:
-                logging.warning(f'Network: no answer from {relay_url} yet')
-            # From the moment of connecting, for a pure publisher too: a
-            # buyer's subscription and payments come to a seller with no
-            # subscription of its own.
-            self._networkEnsureMarketListener(relay_url)
-            obs_task = self._networkListeners.get(relay_url)
-            if not (obs_task and not obs_task.done()):
-                self._networkListeners[relay_url] = asyncio.ensure_future(
-                    self._networkListen(relay_url))
-            return client
-        except Exception as e:
-            logging.warning(f'Network: failed to connect to {relay_url}: {e}')
-            return None
+                logging.warning(f'Network: failed to connect to {relay_url}: {e}')
+                return None
 
     async def _networkFollowed(self) -> list:
         """The events we need from a relay: the streams we subscribe to, as
@@ -1469,23 +1479,24 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
 
     async def _networkDisconnect(self, relay_url: str):
         """Disconnect from a relay and cancel its listeners."""
-        task = self._networkListeners.pop(relay_url, None)
-        if task and not task.done():
-            task.cancel()
-        artask = self._accessRequestListeners.pop(relay_url, None)
-        if artask and not artask.done():
-            artask.cancel()
-        mtask = self._marketListeners.pop(relay_url, None)
-        if mtask and not mtask.done():
-            mtask.cancel()
-        if relay_url in self._networkClients:
-            try:
-                await self._networkClients[relay_url].stop()
-            except Exception:
-                pass
-            del self._networkClients[relay_url]
-            self._networkSubscribed.pop(relay_url, None)
-            logging.info(f'Network: disconnected from {relay_url}', color='yellow')
+        async with self._networkRelayLock(relay_url):
+            task = self._networkListeners.pop(relay_url, None)
+            if task and not task.done():
+                task.cancel()
+            artask = self._accessRequestListeners.pop(relay_url, None)
+            if artask and not artask.done():
+                artask.cancel()
+            mtask = self._marketListeners.pop(relay_url, None)
+            if mtask and not mtask.done():
+                mtask.cancel()
+            if relay_url in self._networkClients:
+                try:
+                    await self._networkClients[relay_url].stop()
+                except Exception:
+                    pass
+                self._networkClients.pop(relay_url, None)
+                self._networkSubscribed.pop(relay_url, None)
+                logging.info(f'Network: disconnected from {relay_url}', color='yellow')
 
     async def _networkProcessObservation(
             self, obs, *, round_num: Optional[int] = None,

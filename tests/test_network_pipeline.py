@@ -53,6 +53,7 @@ def harness(monkeypatch):
         h._networkListeners = {}
         h._networkRecentSeqs = {}
         h._networkProcessLocks = {}
+        h._networkRelayLocks = {}
         h._networkPlan = {}
         h._networkInputs = set()
         h._networkHeld = []
@@ -2449,3 +2450,102 @@ class TestPrivateStreamAndCentral:
         quiet.collectAndSubmitPredictions()
         assert queued == [] and flushed == []
         _nothing_left(quiet)
+
+
+class _Slow:
+    """A relay client that takes a moment to start and to stop."""
+
+    made: list = []
+
+    def __init__(self, config):
+        self.url = config['relay_urls'][0]
+        self.running = False
+        _Slow.made.append(self)
+
+    async def start(self):
+        self.began = sum(not c.running for c in _Slow.made)
+        await asyncio.sleep(0.05)
+        self.running = True
+
+    async def stop(self):
+        await asyncio.sleep(0.02)
+        self.running = False
+
+    async def is_connected(self):
+        return self.running
+
+    async def set_followed_streams(self, followed):
+        pass
+
+
+class TestOneClientPerRelay:
+
+    @pytest.fixture
+    def relays(self, harness, monkeypatch):
+        import satorilib.satori_nostr
+        monkeypatch.setattr(satorilib.satori_nostr, 'SatoriNostr', _Slow)
+        _Slow.made = []
+
+        async def listen(relay_url):
+            pass
+
+        harness._networkSecretHex = 'b' * 64
+        harness._direct = None
+        harness._networkListen = listen
+        harness._networkEnsureMarketListener = lambda relay_url: None
+        harness._accessRequestListeners, harness._marketListeners = {}, {}
+        return harness
+
+    def test_two_connects_at_once_make_one_client(self, relays):
+        async def run():
+            return await asyncio.gather(
+                relays._networkConnect('ws://r', dict),
+                relays._networkConnect('ws://r', dict))
+        first, second = asyncio.run(run())
+        assert _Slow.made == [first]
+        assert second is first and relays._networkClients == {'ws://r': first}
+
+    def test_a_disconnect_waits_for_a_connect_under_way(self, relays):
+        async def run():
+            connect = asyncio.create_task(relays._networkConnect('ws://r', dict))
+            await asyncio.sleep(0.01)
+            await relays._networkDisconnect('ws://r')
+            await connect
+        asyncio.run(run())
+        assert [c.running for c in _Slow.made] == [False]
+        assert relays._networkClients == {}
+
+    def test_two_disconnects_at_once_raise_nothing(self, relays):
+        async def run():
+            await relays._networkConnect('ws://r', dict)
+            await asyncio.gather(relays._networkDisconnect('ws://r'),
+                                 relays._networkDisconnect('ws://r'))
+        asyncio.run(run())
+        assert relays._networkClients == {}
+
+    def test_relays_still_connect_side_by_side(self, relays):
+        async def run():
+            await asyncio.gather(relays._networkConnect('ws://a', dict),
+                                 relays._networkConnect('ws://b', dict))
+        asyncio.run(run())
+        # both had started before either was up
+        assert [c.began for c in _Slow.made] == [1, 2]
+
+    def test_a_relay_taken_while_it_is_let_go_is_announced_to_afresh(self, relays):
+        announced = []
+
+        async def announce(relay_url):
+            announced.append(relay_url)
+
+        relays._networkAnnouncePublications = announce
+
+        async def run():
+            await relays._networkConnect('ws://r', dict)
+            leaving = asyncio.create_task(relays._networkDisconnect('ws://r'))
+            await asyncio.sleep(0.01)
+            answered = await relays._networkTake('ws://r', dict)
+            await leaving
+            return answered
+        assert asyncio.run(run())
+        assert announced == ['ws://r']
+        assert relays._networkClients['ws://r'].running
