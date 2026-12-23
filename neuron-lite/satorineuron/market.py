@@ -10,7 +10,8 @@ and fields.
   as 'opening' from before the transaction is sent, so one whose outcome is
   unknown is found on chain later, not paid for twice; the
   34602 names it with the alias's binding; each delivery received → the
-  alias's next cumulative voucher in a 34603 for seq + 1.
+  alias's next cumulative voucher in a 34603 for seq + 1, and the newest one
+  again each hourly pass (one that was lost would stop the deliveries).
   The seller checks the channel on chain and each voucher, settles at most
   once a day (settleMany), and stops on an unsubscribe or a close request;
   a buyer's Stop asks to close (requestClose) and withdraws after the grace
@@ -356,6 +357,34 @@ class Market:
         await self.send.subscription(provider, stream, self._payment_channel(b))
         return self._view(cid)
 
+    def _voucher(self, b, cumulative) -> dict:
+        signature = sign_voucher(self._need_alias(), self.chain_id, b['channel'], cumulative, self.contract)
+        return {'channel': b['channel'], 'cumulative': str(cumulative), 'signature': signature}
+
+    async def _pay(self, b, seq, voucher):
+        """The 34603 for seq + 1. A failure to send it is only logged: the next pass sends it again."""
+        try:
+            await self.send.payment(b['pubkey'], b['stream'], seq + 1, b['price'] // SAT, voucher)
+        except Exception as e:
+            logger.warning('market: payment for %s failed: %s', b['stream'], e)
+
+    async def _pay_again(self):
+        """Each open buy's newest voucher sent again: one that no relay took, or the seller never got, would
+        stop the deliveries for good. It is cumulative and the seller takes only a rise, so it is never paid
+        twice."""
+        due = [(b, b['cumulative'], b['seq']) for b in self.m['buys'].values()
+               if b['status'] == 'open' and b['cumulative'] > 0]
+        if not due:
+            return
+        await self._save()  # never a voucher above what is saved
+        for b, cumulative, seq in due:
+            try:
+                voucher = self._voucher(b, cumulative)
+            except Exception as e:
+                logger.warning('market: payment for %s failed: %s', b['stream'], e)
+                continue
+            await self._pay(b, seq, voucher)
+
     async def received(self, provider, stream, seq):
         """A delivery to us of a stream we buy (already decrypted by satorilib): paid with the alias's next
         voucher (never past the deposit), sent in a 34603 for seq + 1. → the voucher, or None"""
@@ -367,14 +396,10 @@ class Market:
         if nxt > b['deposit']:
             await self._save()
             return None
-        signature = sign_voucher(self._need_alias(), self.chain_id, b['channel'], nxt, self.contract)
+        voucher = self._voucher(b, nxt)
         b['cumulative'] = nxt
-        await self._save()  # kept before it is sent: a restart never signs it again
-        voucher = {'channel': b['channel'], 'cumulative': str(nxt), 'signature': signature}
-        try:
-            await self.send.payment(provider, stream, seq + 1, b['price'] // SAT, voucher)
-        except Exception as e:
-            logger.warning('market: payment for %s failed: %s', stream, e)
+        await self._save()  # kept before it is sent: a restart never signs a lower one
+        await self._pay(b, seq, voucher)
         return voucher
 
     async def stop(self, provider, stream):
@@ -400,10 +425,11 @@ class Market:
     # ── the hourly pass ──────────────────────────────────────────────────
 
     async def pass_(self):
-        """Each 'opening' buy asked of the chain (found: adopted, too old: dropped). Each sale's channel read
+        """Each open buy's newest voucher sent again. Each 'opening' buy asked of the chain (found: adopted, too old: dropped). Each sale's channel read
         again (its deposit, what is settled, a close asked: no more deliveries, closed: gone), then at most once a day one settleMany for every voucher above what is settled; each
         bought channel whose grace period has ended is withdrawn (the refund to the wallet)."""
         try:
+            await self._pay_again()
             sales = list(self.m['sales'].values())
             closing = [b for b in self.m['buys'].values() if b['status'] == 'closing']
             opening = [b for b in self.m['buys'].values() if b['status'] == 'opening']

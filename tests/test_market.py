@@ -618,3 +618,63 @@ def test_a_closing_buy_and_a_failed_one_do_not_block_a_buy(w):
     assert [b['status'] for b in saved_buys(w)] == ['closing']
     w.chain.refuse = None
     assert run(buy(w))['status'] == 'open'
+
+
+# ── a voucher that was lost ────────────────────────────────────────────
+
+def payments(w):
+    return [x for x in w.brelay.sent if x[0] == 'payment']
+
+
+def test_the_pass_sends_the_newest_voucher_again_so_a_lost_one_doesnt_stop_the_deliveries(w):
+    run(w.bought())
+    run(w.observe(1, pay=False))  # the voucher is lost
+    assert run(w.observe(2))[0] == []
+    buyer = w.make('b')  # after a restart
+    run(buyer.load())
+    run(buyer.pass_())
+    lost, again = payments(w)
+    assert again == lost and buyer.last_error is None
+    run(w.payment_to_seller(again))
+    assert w.sale()['cumulative'] == PRICE
+    run(w.payment_to_seller(again))  # no rise: not paid twice
+    assert w.sale()['cumulative'] == PRICE
+    assert len(run(w.observe(3))[0]) == 1
+
+
+def test_the_pass_sends_no_voucher_before_one_is_owed_nor_one_that_is_not_saved(w):
+    run(w.bought())
+    run(w.buyer.pass_())
+    assert payments(w) == []
+    run(w.observe(1))
+    del w.brelay.sent[:]
+
+    def full(key, value):
+        raise OSError('disk full')
+
+    real, w.bdb.set_meta = w.bdb.set_meta, full
+    with pytest.raises(OSError):
+        run(w.buyer.received(S_NOSTR, STREAM, 2))  # signed, not saved
+    run(w.buyer.pass_())
+    assert payments(w) == []
+    w.bdb.set_meta = real
+    run(w.buyer.pass_())
+    [p] = payments(w)
+    assert p[5]['cumulative'] == str(2 * PRICE) and saved_buys(w)[0]['cumulative'] == 2 * PRICE
+
+
+def test_a_voucher_that_fails_to_send_does_not_stop_the_pass(w):
+    run(w.bought())
+    run(w.observe(1))
+
+    async def down(*a):
+        raise RuntimeError('no relay')
+
+    w.brelay.payment = down
+    run(w.buyer.stop(S_NOSTR, STREAM))
+    run(buy(w))
+    run(w.buyer.received(S_NOSTR, STREAM, 7))
+    w.clock[0] += CLOSE_GRACE_S
+    run(w.buyer.pass_())
+    assert 'withdraw' in w.chain.calls and w.buyer.last_error is None
+    assert [b['status'] for b in saved_buys(w)] == ['open']
