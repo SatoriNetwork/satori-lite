@@ -187,6 +187,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self._networkExplored: Optional[dict] = None  # what is known of central's streams as inputs (_networkExploreOnce)
         self._networkInputs: set = set()  # names of central's streams followed as inputs alone
         self._networkHeld: list = []  # the relays of the plan this neuron holds now
+        self._networkTaking: set = set()  # relays being taken for the plan: needed too (_neededRelays)
         self._networkWatch = RelayWatch()  # what each held relay delivered, and which to leave
         self._networkUnsent: dict = {}  # stream_name -> (observation, metadata) no relay took yet
         self._networkListeners: dict = {}  # relay_url -> asyncio.Task
@@ -331,6 +332,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         # contamination and silent crashes on every await.
         self._networkClients.clear()
         self._networkHeld = []
+        self._networkTaking = set()
         self._networkWatch = RelayWatch()
         self._networkPlanLock = asyncio.Lock()
         self._networkProcessLocks = {}  # a lock a value waited on was bound to the previous loop
@@ -621,19 +623,23 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
     async def _networkTake(self, relay_url: str, ConfigClass) -> bool:
         """Connect to a relay of the plan and announce our streams there.
         True when it answers."""
-        before = self._networkClients.get(relay_url)
-        client = await self._networkConnect(relay_url, ConfigClass)
-        if not client:
-            return False
-        # a client that was being disconnected is not the one held now
-        if client is not before:
-            await self._networkAnnouncePublications(relay_url)
-            if await asyncio.to_thread(self.networkDB.get_active_publications):
-                self._networkEnsureAccessRequestListener(relay_url)
+        self._networkTaking.add(relay_url)
         try:
-            return bool(await client.is_connected())
-        except Exception:
-            return False
+            before = self._networkClients.get(relay_url)
+            client = await self._networkConnect(relay_url, ConfigClass)
+            if not client:
+                return False
+            # a client that was being disconnected is not the one held now
+            if client is not before:
+                await self._networkAnnouncePublications(relay_url)
+                if await asyncio.to_thread(self.networkDB.get_active_publications):
+                    self._networkEnsureAccessRequestListener(relay_url)
+            try:
+                return bool(await client.is_connected())
+            except Exception:
+                return False
+        finally:
+            self._networkTaking.discard(relay_url)
 
     async def _networkHoldPlan(self, ConfigClass) -> None:
         """Hold the first `keep` relays of central's list that answer.
@@ -644,19 +650,24 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         hourly pass is also when a neuron returns to a relay it had left.
         """
         held = []
-        for relay_url in self._networkPlanRelays():
-            if len(held) >= self._networkPlanKeep():
-                break
-            if await self._networkTake(relay_url, ConfigClass):
-                held.append(relay_url)
-        if held != self._networkHeld and (held or self._networkHeld):
-            logging.info(
-                f"Network: holding {', '.join(held) or 'no relay'} "
-                f"of central's list", color='green')
-        for relay_url in set(self._networkHeld) - set(held):
-            self._networkWatch.forget(relay_url)
-        self._networkWatch.let_go.clear()  # central's order decides again
-        self._networkHeld = held
+        try:
+            for relay_url in self._networkPlanRelays():
+                if len(held) >= self._networkPlanKeep():
+                    break
+                if await self._networkTake(relay_url, ConfigClass):
+                    held.append(relay_url)
+                    # needed while the next is taken, not held yet
+                    self._networkTaking.add(relay_url)
+            if held != self._networkHeld and (held or self._networkHeld):
+                logging.info(
+                    f"Network: holding {', '.join(held) or 'no relay'} "
+                    f"of central's list", color='green')
+            for relay_url in set(self._networkHeld) - set(held):
+                self._networkWatch.forget(relay_url)
+            self._networkWatch.let_go.clear()  # central's order decides again
+            self._networkHeld = held
+        finally:
+            self._networkTaking.difference_update(held)
 
     async def _networkWatchLoop(self, ConfigClass) -> None:
         """Between the hourly passes, look at the held relays every few seconds."""
@@ -3398,6 +3409,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         needs the connection alive between publishes to keep its listeners
         running and to stay discoverable.
 
+        A relay being taken for the plan (_networkTaking) is needed too.
+
         With central's relay plan: the relays held from it, the relay of
         each subscription that is not to one of central's streams (those
         arrive on the held relays), and, with active publications, the
@@ -3406,14 +3419,14 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         subs = self.networkDB.get_active()
         if self._networkPlanRelays():
             publisher = self._networkPlan.get('publisher')
-            needed = set(self._networkHeld)
+            needed = set(self._networkHeld) | self._networkTaking
             needed |= {s['relay_url'] for s in subs
                        if s.get('relay_url') and s['provider_pubkey'] != publisher}
             if self.networkDB.get_active_publications():
                 needed |= {r['relay_url']
                            for r in self.networkDB.get_user_added_relays()}
             return needed
-        needed = {s['relay_url'] for s in subs}
+        needed = {s['relay_url'] for s in subs} | self._networkTaking
         if self.networkDB.get_active_publications():
             for r in self.networkDB.get_relays():
                 needed.add(r['relay_url'])
@@ -3600,10 +3613,11 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         followed = {(s['stream_name'], s['provider_pubkey']) for s in desired}
 
         async def carries_another(relay_url: str) -> bool:
-            """Whether the relay is held, or carries a subscription that is
-            not being hunted. Such a relay is kept though it has none of the
-            hunted streams: leaving it would silence a healthy stream."""
-            if relay_url in self._networkHeld:
+            """Whether the relay is held or being taken, or carries a
+            subscription that is not being hunted. Such a relay is kept though
+            it has none of the hunted streams: leaving it would silence a
+            healthy stream."""
+            if relay_url in self._networkHeld or relay_url in self._networkTaking:
                 return True
             subs = await asyncio.to_thread(self.networkDB.get_active)
             return any(

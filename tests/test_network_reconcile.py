@@ -53,6 +53,7 @@ def harness(monkeypatch):
         h._networkListeners = {}
         h._networkProcessLocks = {}
         h._networkRelayLocks = {}
+        h._networkTaking = set()
         h._accessRequestListeners = {}
         h._marketListeners = {}
         h.market = None
@@ -952,3 +953,19 @@ class TestPrivateSubscriptions:
         assert client.find_datastreams.call_args.args[0] == [('pub123', 'silver')]
         client.subscribe_datastream.assert_called_once_with(
             'silver', 'pub123', payment_channel=None)
+
+
+class TestHuntOnARelayBeingTaken:
+
+    def test_it_is_not_disconnected_for_having_nothing_hunted(self, harness):
+        harness.networkDB.subscribe(
+            {'stream_name': 'gold', 'nostr_pubkey': 'pub123',
+             'cadence_seconds': 3600}, 'wss://relay1')
+        harness.server.getRelays.return_value = [{'relay_url': 'wss://relay1'}]
+        harness._networkConnect = mock.AsyncMock(
+            return_value=make_mock_client(streams=[]))
+        harness._networkDisconnect = mock.AsyncMock()
+        harness._networkTaking = {'wss://relay1'}
+        asyncio.run(harness._networkReconcile(mock_config_class()))
+        harness._networkConnect.assert_awaited()
+        harness._networkDisconnect.assert_not_called()

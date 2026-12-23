@@ -54,6 +54,7 @@ def harness(monkeypatch):
         h._networkRecentSeqs = {}
         h._networkProcessLocks = {}
         h._networkRelayLocks = {}
+        h._networkTaking = set()
         h._networkPlan = {}
         h._networkInputs = set()
         h._networkHeld = []
@@ -2549,3 +2550,48 @@ class TestOneClientPerRelay:
         assert asyncio.run(run())
         assert announced == ['ws://r']
         assert relays._networkClients['ws://r'].running
+
+
+class TestARelayBeingTaken:
+    """A discovery that ends while the plan takes a relay leaves it alone."""
+
+    @staticmethod
+    def _discovery_ends_meanwhile(h, relay_url, while_taking):
+        """A discovery of `relay_url` ends while `while_taking` is announced to."""
+        announce = h._networkAnnouncePublications
+
+        async def discovers(url):
+            await announce(url)
+            if url == while_taking:
+                await h._networkDiscoverRelay(relay_url, None)
+
+        h._networkAnnouncePublications = discovers
+
+    @pytest.mark.parametrize('meanwhile', ['ws://relay-a', 'ws://relay-b'])
+    def test_neither_it_nor_one_taken_before_it_is_disconnected(self, planned, meanwhile):
+        # 'a' taken while 'a' is (the relay itself), and 'a' while 'b' is (one
+        # taken before, not yet among the held)
+        self._discovery_ends_meanwhile(planned, 'ws://relay-a', meanwhile)
+        _refresh_and_hold(planned)
+        assert planned.dropped == []
+        assert planned._networkHeld == ['ws://relay-a', 'ws://relay-b']
+        assert set(planned._networkClients) == set(planned._networkHeld)
+        assert planned._networkTaking == set()
+
+    def test_one_that_does_not_answer_is_let_go_as_before(self, planned):
+        planned.unreachable = {'ws://relay-a'}
+        _refresh_and_hold(planned)
+        assert planned._networkHeld == ['ws://relay-b', 'ws://relay-c']
+        assert planned._networkTaking == set()
+        asyncio.run(planned._networkPrune())
+        assert planned.dropped == ['ws://relay-a']
+
+    def test_a_pass_that_fails_leaves_none_needed(self, planned):
+        async def fails(url):
+            if url == 'ws://relay-b':
+                raise RuntimeError('boom')
+
+        planned._networkAnnouncePublications = fails
+        with pytest.raises(RuntimeError):
+            _refresh_and_hold(planned)
+        assert planned._networkTaking == set()
