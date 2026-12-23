@@ -130,6 +130,27 @@ class TestClose:
         assert errors == []
 
 
+class TestGivenUpWhileGathering:
+    """A dial given up, or a link replaced, while its connection still gathers. aioice left to itself keeps the TURN allocation it
+    was making, refreshed for as long as the process runs."""
+
+    @pytest.mark.parametrize('givenUp', ['closed', 'cancelled and closed'])
+    async def test_no_allocation_is_left_on_the_turn_server(self, stunPort, givenUp):
+        turn = FakeTurn(allocateDelay=0.3)
+        await turn.start()
+        party = Peers(stunPort, turn=turn)
+        pc = party.rtc({'iceServers': (await party.ice())['ice_servers']})
+        pc.createDataChannel('x')
+        gathering = asyncio.ensure_future(pc.setLocalDescription(await pc.createOffer()))
+        await until(lambda: turn.allocated == 1)  # the server holds it, its answer on the way
+        if givenUp != 'closed':
+            gathering.cancel()
+        pc.close()
+        await until(lambda: turn.deleted == 1 and pc.connectionState == 'closed')
+        await asyncio.gather(gathering, return_exceptions=True)
+        turn.stop()
+
+
 # --- the libraries' own log lines ---------------------------------------------------------------------------------------
 
 import gc  # noqa: E402
@@ -448,10 +469,12 @@ class FakeTurn:
     """A TURN server (RFC 8656) as far as a link needs one, on the loopback and over tcp (the transport the wrapper puts first):
     it allocates, deletes an allocation, and answers the permissions and channels asked of it. It relays nothing, and answers
     without a login (a real one challenges first). `delay` is how long a REFRESH waits for its answer: the round trip aioice
-    makes to delete an allocation (to a TURN server across the internet, not next door)."""
+    makes to delete an allocation (to a TURN server across the internet, not next door). `allocateDelay` is the same for an
+    ALLOCATE, which the connection's gathering waits on."""
 
-    def __init__(self, delay=0):
+    def __init__(self, delay=0, allocateDelay=0):
         self.delay = delay
+        self.allocateDelay = allocateDelay
         self.allocated = 0
         self.deleted = 0
         self.writers = []
@@ -487,7 +510,8 @@ class FakeTurn:
             return
         response = stun.Message(message.message_method, stun.Class.RESPONSE, message.transaction_id)
         response.attributes.update(attributes)
-        asyncio.get_running_loop().call_later(self.delay if message.message_method == stun.Method.REFRESH else 0,
+        wait = {stun.Method.REFRESH: self.delay, stun.Method.ALLOCATE: self.allocateDelay}.get(message.message_method, 0)
+        asyncio.get_running_loop().call_later(wait,
                                               lambda: None if writer.is_closing() else writer.write(bytes(response)))
 
     def stop(self):
