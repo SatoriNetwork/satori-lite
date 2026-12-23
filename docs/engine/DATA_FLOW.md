@@ -248,7 +248,10 @@ Called by `XgbAdapter._manageData` on every `fit` / `predict`. Takes the
 3. Detects sampling frequency (median gap). If noisy (>5% distinct gaps),
    rounds timestamps onto a regular grid.
 4. Collapses duplicates: `groupby(level=0).agg({"value":"mean","id":"first"})`.
-5. `asfreq(freq, method="nearest")` — fills gaps with NaN.
+5. Puts the rows on a grid of that step, filled by the nearest row. The grid
+   starts at the oldest row and ends at the step nearest the newest one, and its
+   last row holds the newest row itself (value, id, time observed), so a value a
+   little early, or after a shift, is not missed.
 
 `_manageData` then adds:
 - `_prepareTimeFeatures`: `hour, day, month, year, day_of_week`.

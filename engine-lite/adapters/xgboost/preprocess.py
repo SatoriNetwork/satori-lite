@@ -162,8 +162,19 @@ def xgbDataPreprocess(data: pd.DataFrame) -> XgbProcessedData:
         "value": "mean",
         "id": "first",
         "observed": "last"})
-    dataset = dataset_averaged
-    dataset = dataset.asfreq(sampling_frequency, method="nearest", fill_value=np.nan)
+    # The grid starts at the oldest row and ends at the step nearest the
+    # newest one. The last row holds the newest row itself, so a value a
+    # little early, or after a shift, is not missed.
+    step = pd.Timedelta(sampling_frequency)
+    start = dataset_averaged.index[0]
+    grid = pd.date_range(
+        start,
+        periods=round((dataset_averaged.index[-1] - start) / step) + 1,
+        freq=step,
+        name=dataset_averaged.index.name)
+    dataset = dataset_averaged.reindex(grid, method="nearest")
+    for column, name in enumerate(dataset.columns):
+        dataset.iat[-1, column] = dataset_averaged[name].iat[-1]
     observed = dataset.pop("observed")
     return XgbProcessedData(dataset, sampling_frequency, observed, raw)
 
