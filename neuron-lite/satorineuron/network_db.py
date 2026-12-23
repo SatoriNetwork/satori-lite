@@ -1,5 +1,6 @@
 """Local SQLite storage for network datastream subscriptions."""
 
+import functools
 import json
 import math
 import os
@@ -109,6 +110,22 @@ def _ensureAliasPubkeyColumn(conn, table: str, role: str) -> None:
         conn.execute(f'ALTER TABLE {table} RENAME COLUMN {older} TO {current}')
     else:
         conn.execute(f'ALTER TABLE {table} ADD COLUMN {current} TEXT')
+
+
+def _writes(method):
+    """A public method of NetworkDB that writes: when it raises, its thread's
+    connection is rolled back. Left in a transaction, the connection keeps the
+    database locked against this thread's later writes and everyone else's."""
+    @functools.wraps(method)
+    def write(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except BaseException:
+            conn = getattr(self._local, 'conn', None)
+            if conn is not None and conn.in_transaction:
+                conn.rollback()
+            raise
+    return write
 
 
 class NetworkDB:
@@ -450,6 +467,7 @@ class NetworkDB:
             "SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return row[0] if row else None
 
+    @_writes
     def set_meta(self, key: str, value: str) -> None:
         conn = self._get_conn()
         conn.execute(
@@ -460,6 +478,7 @@ class NetworkDB:
 
     # ── Subscriptions ──────────────────────────────────────────────
 
+    @_writes
     def subscribe(self, stream: dict, relay_url: str,
                   assigned: bool = False) -> int:
         """Subscribe to a stream. Returns row id.
@@ -524,6 +543,7 @@ class NetworkDB:
             (stream['stream_name'], stream['nostr_pubkey'])
         ).fetchone()[0]
 
+    @_writes
     def unsubscribe(self, stream_name: str, provider_pubkey: str,
                     assigned: bool = False):
         """Soft-delete a subscription.
@@ -539,6 +559,7 @@ class NetworkDB:
         """, (int(time.time()), 1 if assigned else 0, stream_name, provider_pubkey))
         conn.commit()
 
+    @_writes
     def set_stopped_predicting(self, stream_name: str, stopped: bool,
                                provider_pubkey: str = None):
         """The user's Stop Predicting (True) or Start Predicting (False) on a
@@ -601,6 +622,7 @@ class NetworkDB:
         ).fetchone()
         return row is not None and row['active'] == 1
 
+    @_writes
     def mark_stale(self, stream_name: str, provider_pubkey: str):
         """Mark a subscription as stale (provider not delivering)."""
         conn = self._get_conn()
@@ -610,6 +632,7 @@ class NetworkDB:
         """, (int(time.time()), stream_name, provider_pubkey))
         conn.commit()
 
+    @_writes
     def clear_stale(self, stream_name: str, provider_pubkey: str):
         """Clear stale status (found active source)."""
         conn = self._get_conn()
@@ -619,6 +642,7 @@ class NetworkDB:
         """, (stream_name, provider_pubkey))
         conn.commit()
 
+    @_writes
     def update_relay(self, stream_name: str, provider_pubkey: str,
                      relay_url: str):
         """Switch a subscription to a different relay."""
@@ -630,6 +654,7 @@ class NetworkDB:
         conn.commit()
         self.upsert_relay(relay_url)
 
+    @_writes
     def update_subscription_price(self, stream_name: str,
                                   provider_pubkey: str,
                                   price_per_obs: int):
@@ -650,6 +675,7 @@ class NetworkDB:
 
     # ── Observations ───────────────────────────────────────────────
 
+    @_writes
     def save_observation(self, stream_name: str, provider_pubkey: str,
                          value: str = None, event_id: str = None,
                          seq_num: int = None, observed_at: int = None,
@@ -757,6 +783,7 @@ class NetworkDB:
 
     # ── Relays ────────────────────────────────────────────────────
 
+    @_writes
     def upsert_relay(self, relay_url: str, user_added: bool = False):
         """Record a relay, updating last_active if it already exists."""
         if not relay_url or not relay_url.startswith(('ws://', 'wss://')):
@@ -788,6 +815,7 @@ class NetworkDB:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    @_writes
     def delete_relay(self, relay_url: str):
         """Remove a relay from the known list."""
         conn = self._get_conn()
@@ -796,6 +824,7 @@ class NetworkDB:
 
     # ── Publications ──────────────────────────────────────────────
 
+    @_writes
     def add_publication(self, stream_name: str, name: str = '',
                         description: str = '',
                         cadence_seconds: int = None,
@@ -851,6 +880,7 @@ class NetworkDB:
             (stream_name,)
         ).fetchone()[0]
 
+    @_writes
     def remove_publication(self, stream_name: str,
                            source_provider_pubkey: str = None):
         """Soft-delete a publication. Given a source provider, only when the
@@ -882,6 +912,7 @@ class NetworkDB:
             (privacy, *params))
         turned.extend(turned_now)
 
+    @_writes
     def cascade_privacy(self, source_stream_name: str,
                         source_provider_pubkey: str, privacy: str) -> list[str]:
         """Give every publication that predicts this stream, soft-deleted
@@ -986,6 +1017,7 @@ class NetworkDB:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    @_writes
     def mark_published(self, stream_name: str) -> int:
         """Bump seq_num and update last_published_at. Returns new seq_num."""
         conn = self._get_conn()
@@ -1001,6 +1033,7 @@ class NetworkDB:
 
     # ── Predictions ──────────────────────────────────────────────
 
+    @_writes
     def save_prediction(self, stream_name: str, provider_pubkey: str,
                         value: str, observation_seq: int = None,
                         observed_at: int = None,
@@ -1050,6 +1083,7 @@ class NetworkDB:
         """).fetchall()
         return [dict(r) for r in rows]
 
+    @_writes
     def mark_prediction_published(self, prediction_id: int):
         """Mark a prediction as published."""
         conn = self._get_conn()
@@ -1060,6 +1094,7 @@ class NetworkDB:
 
     # ── Data Sources ─────────────────────────────────────────────
 
+    @_writes
     def add_data_source(self, stream_name: str, url: str = '',
                         cadence_seconds: int = 0, parser_type: str = '',
                         parser_config: str = '', name: str = '',
@@ -1103,6 +1138,7 @@ class NetworkDB:
             "SELECT id FROM data_sources WHERE stream_name=?",
             (stream_name,)).fetchone()[0]
 
+    @_writes
     def remove_data_source(self, stream_name: str):
         """Soft-delete a data source."""
         conn = self._get_conn()
@@ -1139,6 +1175,7 @@ class NetworkDB:
 
     # ── Derived streams ──────────────────────────────────────────
 
+    @_writes
     def add_derived(self, stream_name, transform, inputs, params, tz_from,
                     pubkey, trigger='day', name='', description=''):
         """Register a stream computed from other streams. Returns row id.
@@ -1227,6 +1264,7 @@ class NetworkDB:
         """Every derived stream, soft-deleted ones too."""
         return self._derived_rows()
 
+    @_writes
     def set_derived_cursor(self, stream_name: str, cursor: int):
         """The UTC end of the last window looked at."""
         conn = self._get_conn()
@@ -1235,6 +1273,7 @@ class NetworkDB:
             (cursor, stream_name))
         conn.commit()
 
+    @_writes
     def set_derived_params(self, stream_name: str, params: dict,
                            tz_from: str = None):
         """Replace the params (the cursor stays, so a new zone starts at the
@@ -1246,6 +1285,7 @@ class NetworkDB:
             (json.dumps(params, sort_keys=True), tz_from, stream_name))
         conn.commit()
 
+    @_writes
     def remove_derived(self, stream_name: str):
         """Soft-delete a derived stream; its cursor stays."""
         conn = self._get_conn()
@@ -1341,6 +1381,7 @@ class NetworkDB:
 
     # ── Access Requests (producer side) ───────────────────────────
 
+    @_writes
     def add_access_request(
         self,
         stream_name: str,
@@ -1394,6 +1435,7 @@ class NetworkDB:
         """).fetchall()
         return [dict(r) for r in rows]
 
+    @_writes
     def approve_access_request(
         self,
         stream_name: str,
@@ -1413,6 +1455,7 @@ class NetworkDB:
         """, (stream_name, requester_pubkey, now))
         conn.commit()
 
+    @_writes
     def reject_access_request(
         self,
         stream_name: str,
@@ -1426,6 +1469,7 @@ class NetworkDB:
         """, (int(time.time()), stream_name, requester_pubkey))
         conn.commit()
 
+    @_writes
     def revoke_subscriber(
         self,
         stream_name: str,
