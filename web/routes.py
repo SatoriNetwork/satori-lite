@@ -93,7 +93,9 @@ def _wrong_passphrase() -> None:
     if not session.get('wallet_open'):
         cleanup_session_wallet(session.get('session_id'))
 
-# JWT authentication lock to prevent concurrent login attempts
+# The web UI's login at central, by central's URL and the alias's public key: the
+# alias is the neuron's, so every request of every browser uses the one login.
+_central_logins = {}
 _auth_lock = Lock()
 
 
@@ -1059,14 +1061,17 @@ def register_routes(app):
             return jsonify({'error': str(e)}), 500
 
     # API Proxy Routes
-    def get_auth_headers():
+    def get_auth_headers(refused=None):
         """Get authentication headers for API requests using JWT.
 
         This implements JWT authentication:
-        1. Check if we have a valid access token in session
+        1. Check if the alias has a valid access token (_central_logins)
         2. If not or expired, login with an EIP-191 signature by the alias to get JWT tokens
         3. If expiring soon, refresh the access token
         4. Return Authorization header with Bearer token
+
+        refused: headers from here that central answered 401 to; their token
+        is not used again.
         """
         from datetime import datetime, timedelta
         import time
@@ -1082,17 +1087,15 @@ def register_routes(app):
 
         api_url = current_app.config.get('SATORI_API_URL', get_api_url())
 
-        # Use lock to prevent concurrent login attempts
+        # One request logs in or refreshes, the ones waiting use what it got
         with _auth_lock:
             try:
-                # Check if we have a valid JWT token in session
-                access_token = session.get('access_token')
-                refresh_token = session.get('refresh_token')
-                token_expiry = session.get('token_expiry')
-
-                # Convert token_expiry back to datetime if it exists
-                if token_expiry:
-                    token_expiry = datetime.fromisoformat(token_expiry)
+                login = _central_logins.setdefault((api_url, alias.pubkey), {})
+                if refused and refused['Authorization'] == f"Bearer {login.get('access_token')}":
+                    login.clear()
+                access_token = login.get('access_token')
+                refresh_token = login.get('refresh_token')
+                token_expiry = login.get('token_expiry')
 
                 now = datetime.now()
 
@@ -1124,10 +1127,10 @@ def register_routes(app):
                                 refresh_token = data['refresh_token']
                                 expires_in = data['expires_in']
 
-                                # Store tokens in session
-                                session['access_token'] = access_token
-                                session['refresh_token'] = refresh_token
-                                session['token_expiry'] = (now + timedelta(seconds=expires_in)).isoformat()
+                                login.update(
+                                    access_token=access_token,
+                                    refresh_token=refresh_token,
+                                    token_expiry=now + timedelta(seconds=expires_in))
 
                                 logger.info("JWT login successful")
                                 login_success = True
@@ -1162,9 +1165,9 @@ def register_routes(app):
                                 access_token = data['access_token']
                                 expires_in = data['expires_in']
 
-                                # Update session with new token
-                                session['access_token'] = access_token
-                                session['token_expiry'] = (now + timedelta(seconds=expires_in)).isoformat()
+                                login.update(
+                                    access_token=access_token,
+                                    token_expiry=now + timedelta(seconds=expires_in))
 
                                 logger.info("JWT token refreshed successfully")
                                 refresh_success = True
@@ -1193,25 +1196,30 @@ def register_routes(app):
         api_url = current_app.config.get('SATORI_API_URL', get_api_url())
         url = f"{api_url}/api/v1{endpoint}"
 
-        # Get auth headers for authenticated requests
-        headers = {}
-        if authenticated:
-            auth_headers = get_auth_headers()
-            if auth_headers:
-                headers.update(auth_headers)
-            else:
-                logger.warning(f"No auth headers available for {endpoint}")
-
-        try:
+        def send(headers):
             if method == 'GET':
                 # Forward query parameters from the incoming request
-                resp = requests.get(url, params=request.args, headers=headers, timeout=10)
-            elif method == 'POST':
-                resp = requests.post(url, json=data, headers=headers, timeout=10)
-            elif method == 'DELETE':
-                resp = requests.delete(url, json=data, headers=headers, timeout=10)
-            else:
-                return jsonify({'error': 'Invalid method'}), 400
+                return requests.get(url, params=request.args, headers=headers, timeout=10)
+            if method == 'POST':
+                return requests.post(url, json=data, headers=headers, timeout=10)
+            return requests.delete(url, json=data, headers=headers, timeout=10)
+
+        if method not in ('GET', 'POST', 'DELETE'):
+            return jsonify({'error': 'Invalid method'}), 400
+
+        # Get auth headers for authenticated requests
+        headers = get_auth_headers() if authenticated else None
+        if authenticated and not headers:
+            logger.warning(f"No auth headers available for {endpoint}")
+
+        try:
+            resp = send(headers or {})
+            if resp.status_code == 401 and headers:
+                # Central no longer takes the token (it did nothing with the
+                # call): log in anew and send it once more
+                headers = get_auth_headers(refused=headers)
+                if headers:
+                    resp = send(headers)
 
             return jsonify(resp.json()), resp.status_code
         except requests.RequestException as e:

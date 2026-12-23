@@ -24,10 +24,11 @@ def client():
     with client.session_transaction() as sess:
         sess['wallet_open'] = True
         sess['session_id'] = 'sid'
-        sess['access_token'] = 't'                     # signed in to central already
-        sess['refresh_token'] = 'r'
-        sess['token_expiry'] = (datetime.now() + timedelta(days=1)).isoformat()
-    with mock.patch.dict(routes._session_wallets, {'sid': mock.MagicMock()}):
+    manager = mock.MagicMock()
+    signed_in = {'access_token': 't', 'refresh_token': 'r',      # to central, already
+                 'token_expiry': datetime.now() + timedelta(days=1)}
+    with mock.patch.dict(routes._session_wallets, {'sid': manager}), \
+            mock.patch.dict(routes._central_logins, {('http://central', manager.alias.pubkey): signed_in}):
         yield client
 
 
