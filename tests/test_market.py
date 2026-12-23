@@ -99,6 +99,11 @@ class MemoryDb:
         self.kv[key] = value
 
 
+# what the buyer finds listed of the stream beside its price and market
+LISTED = {'name': 'Predictions for Walk', 'description': 'each step', 'cadence_seconds': 60, 'encrypted': True,
+          'tags': ['walk', 'steps'], 'relay_url': 'ws://seller'}
+
+
 class Relay:
     """What each market sends, in order; deliver() answers whether a relay took it."""
 
@@ -108,8 +113,8 @@ class Relay:
     async def subscription(self, provider, stream, payment_channel):
         self.sent.append(('subscription', provider, stream, payment_channel))
 
-    async def keep_subscribed(self, provider, stream, name, price):
-        self.kept.append((provider, stream, name, price))
+    async def keep_subscribed(self, provider, stream, bought, price):
+        self.kept.append((provider, stream, bought, price))
 
     async def unsubscribe(self, provider, stream):
         self.sent.append(('unsubscribe', provider, stream))
@@ -147,7 +152,7 @@ class World:
     def entry(self, listing='default'):
         """The seller's listing as the buyer finds it: its catalog entry (Lite's discovered stream dict)."""
         listing = self.seller.listing(STREAM) if listing == 'default' else listing
-        return {'stream_name': STREAM, 'nostr_pubkey': S_NOSTR, 'name': 'Predictions for Walk',
+        return {'stream_name': STREAM, 'nostr_pubkey': S_NOSTR, **LISTED,
                 'price_per_obs': (listing or {}).get('price_per_obs', 0),
                 'metadata': {'source_stream_name': 'walk', 'market': (listing or {}).get('market')}}
 
@@ -553,16 +558,37 @@ def test_an_adopted_buy_is_kept_among_the_subscriptions(w):
         run(buy(w))
     assert w.brelay.kept == []
     run(w.buyer.pass_())
-    assert w.brelay.kept[-1] == (S_NOSTR, STREAM, 'Predictions for Walk', 1000)
+    kept = (S_NOSTR, STREAM, {**LISTED, 'metadata': w.entry()['metadata']}, 1000)
+    assert w.brelay.kept[-1] == kept
     run(w.subscription_to_seller())
     run(w.observe(1))
     del w.brelay.kept[:]
     run(w.buyer.pass_())  # and each pass after, a buy that is delivered too
-    assert w.brelay.kept == [(S_NOSTR, STREAM, 'Predictions for Walk', 1000)]
+    assert w.brelay.kept == [kept]
     run(w.buyer.stop(S_NOSTR, STREAM))
     del w.brelay.kept[:]
     run(w.buyer.pass_())
     assert w.brelay.kept == []  # one that is stopped is not brought back
+
+
+def test_a_buy_adopted_after_a_restart_is_kept_with_what_was_listed_when_it_was_bought(w):
+    w.prices[STREAM] = 1000
+    lose_receipt(w)
+    with pytest.raises(mk.MarketError):
+        run(buy(w))
+    again = w.make('b')  # after a restart
+    run(again.load())
+    run(again.pass_())
+    [(_, _, bought, _)] = w.brelay.kept
+    assert bought == {**LISTED, 'metadata': w.entry()['metadata']}
+
+
+def test_a_buy_saved_before_the_listing_was_kept_is_looked_after_too(w):
+    run(w.bought())
+    [b] = w.buyer.m['buys'].values()
+    del b['listed']
+    run(w.buyer.pass_())
+    assert w.brelay.kept == [(S_NOSTR, STREAM, {'name': 'Predictions for Walk'}, 1000)]
 
 
 def test_a_buy_stopped_while_the_pass_looks_after_it_is_not_subscribed_again(w):

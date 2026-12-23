@@ -2640,8 +2640,8 @@ class TestKeepSubscribed:
         harness._networkRefreshFollowed = refresh
         return harness
 
-    def keep(self, h, price=1000):
-        asyncio.run(start._MarketRelays(h).keep_subscribed('p' * 64, 'walk', 'Walk', price))
+    def keep(self, h, price=1000, **bought):
+        asyncio.run(start._MarketRelays(h).keep_subscribed('p' * 64, 'walk', {'name': 'Walk', **bought}, price))
         return h.networkDB.get_active()
 
     def test_it_is_saved_as_discovery_lists_it(self, relays):
@@ -2658,12 +2658,35 @@ class TestKeepSubscribed:
         [row] = self.keep(relays)
         assert (row['name'], row['price_per_obs']) == ('Walk', 1000)
 
-    def test_an_earlier_subscription_gives_what_is_not_listed(self, relays):
+    def test_before_any_discovery_it_is_saved_as_it_was_listed_when_bought(self, relays):
+        """After a restart nothing is discovered yet. With no cadence a row is
+        never seen as stale again once a value came, so nothing would look for
+        the stream on another relay."""
+        alias = '02' + 'a' * 64
+        [row] = self.keep(relays, description='steps', cadence_seconds=60, encrypted=True, tags=['a', 'b'],
+                          relay_url='ws://r', metadata={'alias_pubkey': alias})
+        assert (row['name'], row['description'], row['cadence_seconds'], row['encrypted'], row['tags'],
+                row['relay_url'], row['provider_alias_pubkey'], row['price_per_obs']) == (
+                    'Walk', 'steps', 60, 1, 'a,b', 'ws://r', alias, 1000)
+        db = relays.networkDB
+        db.save_observation('walk', 'p' * 64, json.dumps({'value': '1'}), 'e1', seq_num=1)
+        assert not db.is_locally_stale('walk', 'p' * 64, row['cadence_seconds'])
+        later = time.time() + 3600
+        with mock.patch('satorineuron.network_db.time.time', return_value=later):
+            assert db.is_locally_stale('walk', 'p' * 64, row['cadence_seconds'])
+
+    def test_what_is_listed_now_comes_before_what_was_listed_when_bought(self, relays):
+        relays.networkStreams = [{'stream_name': 'walk', 'nostr_pubkey': 'p' * 64, 'cadence_seconds': 30,
+                                  'relay_url': 'ws://new'}]
+        [row] = self.keep(relays, cadence_seconds=60, relay_url='ws://r', description='steps')
+        assert (row['cadence_seconds'], row['relay_url'], row['description']) == (30, 'ws://new', 'steps')
+
+    def test_an_earlier_subscription_gives_what_neither_lists(self, relays):
         relays.networkDB.subscribe({'stream_name': 'walk', 'nostr_pubkey': 'p' * 64, 'name': 'Old',
                                     'cadence_seconds': 30, 'tags': ['x']}, 'ws://old')
         relays.networkDB.unsubscribe('walk', 'p' * 64)
         [row] = self.keep(relays)
-        assert (row['name'], row['cadence_seconds'], row['tags'], row['relay_url']) == ('Old', 30, 'x', 'ws://old')
+        assert (row['name'], row['cadence_seconds'], row['tags'], row['relay_url']) == ('Walk', 30, 'x', 'ws://old')
 
     def test_one_already_subscribed_is_left_as_it_is(self, relays):
         relays.networkDB.subscribe({'stream_name': 'walk', 'nostr_pubkey': 'p' * 64, 'name': 'Mine'}, 'ws://r')

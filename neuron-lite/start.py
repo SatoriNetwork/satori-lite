@@ -85,9 +85,10 @@ class _MarketRelays:
             except Exception as e:
                 logging.warning(f'Market: subscribe failed {stream} on {url}: {e}')
 
-    async def keep_subscribed(self, provider, stream, name, price):
+    async def keep_subscribed(self, provider, stream, bought, price):
         """A bought stream is among our own subscriptions, with what
-        discovery lists for it, else what an earlier subscription holds."""
+        discovery lists for it, else what was listed when it was bought
+        (`bought`), else what an earlier subscription holds."""
         db = self.startup.networkDB
         if await asyncio.to_thread(db.is_subscribed, stream, provider):
             return
@@ -97,11 +98,11 @@ class _MarketRelays:
         listed = next(
             (s for s in self.startup.networkStreams
              if s.get('stream_name') == stream and s.get('nostr_pubkey') == provider), {})
-        known = {k: v for d in (earlier, listed) for k, v in d.items() if v not in (None, '')}
+        known = {k: v for d in (earlier, bought, listed) for k, v in d.items() if v not in (None, '')}
         tags = known.get('tags') or []
         await asyncio.to_thread(db.subscribe, {
             **known, 'stream_name': stream, 'nostr_pubkey': provider,
-            'name': known.get('name') or name, 'price_per_obs': price,
+            'price_per_obs': price,
             'tags': [t for t in tags.split(',') if t] if isinstance(tags, str) else tags,
             'privacy': PUBLIC}, known.get('relay_url') or '')
         await self.startup._networkRefreshFollowed()

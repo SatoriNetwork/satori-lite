@@ -50,6 +50,10 @@ class MarketError(Exception):
     """A market action refused, in plain words."""
 
 
+# what a buy keeps of the stream's listing, for the subscription it may have to make when nothing is discovered yet
+LISTED = ('description', 'cadence_seconds', 'encrypted', 'tags', 'relay_url', 'metadata')
+
+
 def sat(wei) -> str:
     """Wei as SATORI, '0.00001' (no trailing zeros)."""
     return format((Decimal(int(wei)) / Decimal(10 ** 18)).normalize(), 'f')
@@ -92,6 +96,7 @@ class Market:
     wallet_address: () → the wallet's address (the seller's payee), or None
     chain: () → satorilib's PaymentChannels on the current chain
     send: async subscription(provider, stream, payment_channel), unsubscribe(provider, stream),
+          keep_subscribed(provider, stream, bought (its listing then), price (satoshis)),
           payment(provider, stream, seq, amount_sats, voucher), deliver(observation, buyer) → a relay took it
     prices: () → {stream: price_per_obs (satoshis)} of our priced publications
     """
@@ -328,6 +333,7 @@ class Market:
         except Exception as e:
             raise MarketError(channel_error_text(e)) from e
         new = {'pubkey': provider, 'stream': stream, 'name': entry.get('name') or '', 'channel': cid,
+               'listed': {k: entry[k] for k in LISTED if k in entry},
                'hash': None, 'price': listing['price'], 'deposit': amount, 'cumulative': 0,
                'seq': None, 'status': 'opening', 'close_at': None, 'at': self._t()}
         self.m['buys'][cid] = new
@@ -362,7 +368,8 @@ class Market:
         """An open buy is one of the neuron's own subscriptions, or what it pays for is dropped as it arrives and
         nothing offers its Stop: a Buy that raised, or was cut short, saved none."""
         try:
-            await self.send.keep_subscribed(b['pubkey'], b['stream'], b['name'], b['price'] // SAT)
+            await self.send.keep_subscribed(b['pubkey'], b['stream'], {'name': b['name'], **b.get('listed', {})},
+                                            b['price'] // SAT)
         except Exception as e:
             logger.warning('market: subscribing to %s failed: %s', b['stream'], e)
 
