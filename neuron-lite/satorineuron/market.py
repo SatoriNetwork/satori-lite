@@ -234,10 +234,11 @@ class Market:
         s['signature'] = v['signature']
         await self._save()
 
-    async def _collect(self):
+    async def _collect(self, unknown):
         """Once a day at most: every sale's newest voucher above what is settled, in one transaction (the
-        seller's alias, into the wallet). A closing sale goes once nothing is due."""
-        sales = list(self.m['sales'].values())
+        seller's alias, into the wallet). A closing sale goes once nothing is due. A sale whose channel this node
+        does not know (`unknown`) is left as it is."""
+        sales = [s for s in self.m['sales'].values() if s['channel'] not in unknown]
         due = [s for s in sales if s['signature'] and s['cumulative'] > s['settled']]
         if due and self._t() - self.m.get('settled_at', 0) >= SETTLE_EVERY_S:
             r = await asyncio.to_thread(self._chain().settle_many, self._need_alias(),
@@ -427,7 +428,9 @@ class Market:
     async def pass_(self):
         """Each open buy's newest voucher sent again. Each 'opening' buy asked of the chain (found: adopted, too old: dropped). Each sale's channel read
         again (its deposit, what is settled, a close asked: no more deliveries, closed: gone), then at most once a day one settleMany for every voucher above what is settled; each
-        bought channel whose grace period has ended is withdrawn (the refund to the wallet)."""
+        bought channel whose grace period has ended is withdrawn (the refund to the wallet). A channel the node
+        does not know (it is behind, or on another chain) is left as it is: the contract keeps a closed one and
+        says so."""
         try:
             await self._pay_again()
             sales = list(self.m['sales'].values())
@@ -443,23 +446,29 @@ class Market:
                 except Exception as e:  # asked again next pass; the others go on
                     failed = channel_error_text(e)
                     logger.warning('market: could not check the buy of %s: %s', b['stream'], failed)
+            unknown = set()
             for s in sales:
                 ch = await asyncio.to_thread(chans.read_channel, s['channel'])
-                if not ch or ch['closed']:
+                if not ch:
+                    unknown.add(s['channel'])
+                    continue
+                if ch['closed']:
                     del self.m['sales'][s['channel']]
                     continue
                 s['deposit'], s['settled'] = ch['deposit'], ch['settled']
                 s['closing'] = (s['closing'] or bool(ch['close_requested_at'])
                                 or not self._price(s['stream']))
-            await self._collect()
+            await self._collect(unknown)
             at = await asyncio.to_thread(chans.chain_time) if closing else 0
             for b in closing:
                 ch = await asyncio.to_thread(chans.read_channel, b['channel'])
-                if ch and ch['grace_ends_at'] is not None:
+                if not ch:
+                    continue
+                if ch['grace_ends_at'] is not None:
                     b['close_at'] = ch['grace_ends_at']
-                if ch and not ch['closed'] and not (ch['grace_ends_at'] is not None and ch['grace_ends_at'] <= at):
+                if not ch['closed'] and not (ch['grace_ends_at'] is not None and ch['grace_ends_at'] <= at):
                     continue  # its grace period runs
-                if ch and not ch['closed']:
+                if not ch['closed']:
                     await asyncio.to_thread(chans.withdraw, self._need_alias(), b['channel'])
                 del self.m['buys'][b['channel']]  # refunded to the wallet
             await self._save()

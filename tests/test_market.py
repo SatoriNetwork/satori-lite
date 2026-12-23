@@ -678,3 +678,49 @@ def test_a_voucher_that_fails_to_send_does_not_stop_the_pass(w):
     run(w.buyer.pass_())
     assert 'withdraw' in w.chain.calls and w.buyer.last_error is None
     assert [b['status'] for b in saved_buys(w)] == ['open']
+
+
+# ── a channel the node does not know ───────────────────────────────────
+
+def test_a_channel_the_node_does_not_know_is_kept_the_others_go_on(w):
+    v = run(w.bought())
+    run(w.observe(1))
+    run(w.buyer.stop(S_NOSTR, STREAM))  # a closing buy, and the sale it pays for
+    second = run(buy(w))
+    run(w.subscription_to_seller())
+    run(w.observe(2))  # the new channel's sale, something due
+    lost = w.chain.map.pop(v['channel'])  # a node behind, or on another chain
+    w.clock[0] += CLOSE_GRACE_S
+    run(w.buyer.pass_())
+    run(w.seller.pass_())
+    assert {b['channel']: b['status'] for b in saved_buys(w)} == {v['channel']: 'closing', second['channel']: 'open'}
+    sales = json.loads(w.sdb.kv['market'])['sales']
+    assert (sales[v['channel']]['cumulative'], sales[v['channel']]['settled']) == (PRICE, 0)
+    assert w.chain.map[second['channel']]['settled'] == PRICE  # the other was settled
+    assert w.buyer.last_error is None and w.seller.last_error is None
+    w.chain.map[v['channel']] = lost  # known again: settled and refunded
+    w.clock[0] += mk.SETTLE_EVERY_S
+    run(w.seller.pass_())
+    assert lost['settled'] == PRICE
+    run(w.buyer.pass_())
+    assert lost['closed'] and [b['channel'] for b in saved_buys(w)] == [second['channel']]
+
+
+def test_a_closing_sale_with_nothing_due_is_kept_while_unknown_and_goes_once_closed(w):
+    v = run(w.bought())
+    run(w.buyer.stop(S_NOSTR, STREAM))
+    run(w.seller.pass_())
+    assert w.seller.status()['selling'][0]['buyers'] == []  # read, closing, nothing due: it goes
+    w.chain.map[v['channel']]['close_requested_at'] = None
+    run(w.subscription_to_seller(('subscription', S_NOSTR, STREAM, {
+        'chain': CHAIN, 'contract': ADDRESS, 'id': v['channel'],
+        'binding': sign_binding(B_ID, v['channel'], B_NOSTR)})))
+    run(w.seller.on_subscription(InboundSubscription(subscription=SubscriptionAnnouncement(
+        subscriber_pubkey=B_NOSTR, stream_name=STREAM, nostr_pubkey=S_NOSTR, timestamp=w.clock[0]),
+        unsubscribe=True, event_id='u')))
+    lost = w.chain.map.pop(v['channel'])
+    run(w.seller.pass_())
+    assert [b['closing'] for b in w.seller.status()['selling'][0]['buyers']] == [True]
+    w.chain.map[v['channel']] = {**lost, 'closed': True}
+    run(w.seller.pass_())
+    assert w.seller.status()['selling'][0]['buyers'] == []
