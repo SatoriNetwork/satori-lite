@@ -284,7 +284,7 @@ class Market:
         if ch and not ch['closed']:
             b['status'] = 'open'
             await self._save()
-            await self.send.subscription(b['pubkey'], b['stream'], self._payment_channel(b))
+            await self._announce(b)
         elif ch or min(at, self._t()) > b['at'] + OPENING_KEEP_S:
             del self.m['buys'][b['channel']]
             await self._save()
@@ -358,6 +358,24 @@ class Market:
         await self.send.subscription(provider, stream, self._payment_channel(b))
         return self._view(cid)
 
+    async def _keep_subscribed(self, b):
+        """An open buy is one of the neuron's own subscriptions, or what it pays for is dropped as it arrives and
+        nothing offers its Stop: a Buy that raised, or was cut short, saved none."""
+        try:
+            await self.send.keep_subscribed(b['pubkey'], b['stream'], b['name'], b['price'] // SAT)
+        except Exception as e:
+            logger.warning('market: subscribing to %s failed: %s', b['stream'], e)
+
+    async def _announce(self, b):
+        """The 34602 that names an open buy's channel, for a buy the pass or a later Buy looks after."""
+        await self._keep_subscribed(b)
+        if b['status'] != 'open':
+            return  # stopped meanwhile: its unsubscribe stays the last word
+        try:
+            await self.send.subscription(b['pubkey'], b['stream'], self._payment_channel(b))
+        except Exception as e:  # the next pass sends it again
+            logger.warning('market: subscription to %s failed: %s', b['stream'], e)
+
     def _voucher(self, b, cumulative) -> dict:
         signature = sign_voucher(self._need_alias(), self.chain_id, b['channel'], cumulative, self.contract)
         return {'channel': b['channel'], 'cumulative': str(cumulative), 'signature': signature}
@@ -369,16 +387,27 @@ class Market:
         except Exception as e:
             logger.warning('market: payment for %s failed: %s', b['stream'], e)
 
-    async def _pay_again(self):
-        """Each open buy's newest voucher sent again: one that no relay took, or the seller never got, would
-        stop the deliveries for good. It is cumulative and the seller takes only a rise, so it is never paid
-        twice."""
-        due = [(b, b['cumulative'], b['seq']) for b in self.m['buys'].values()
-               if b['status'] == 'open' and b['cumulative'] > 0]
-        if not due:
-            return
-        await self._save()  # never a voucher above what is saved
-        for b, cumulative, seq in due:
+    async def _tend_buys(self):
+        """Each open buy, once a pass: kept among the subscriptions, and its last word to the seller sent again,
+        as one that no relay took would stop the deliveries for good. That is the 34602 until something is
+        received, then the newest voucher: it is cumulative and the seller takes only a rise, so it is never
+        paid twice."""
+        buys = [b for b in self.m['buys'].values() if b['status'] == 'open']
+        for b in buys:
+            if b['status'] != 'open':
+                continue  # stopped meanwhile
+            if b['seq'] is None:
+                await self._announce(b)
+                continue
+            await self._keep_subscribed(b)
+            # never a voucher above what is saved, nor one older than a delivery paid meanwhile
+            cumulative = None
+            while cumulative != b['cumulative']:
+                cumulative = b['cumulative']
+                await self._save()
+            seq = b['seq']
+            if cumulative <= 0 or b['status'] != 'open':
+                continue
             try:
                 voucher = self._voucher(b, cumulative)
             except Exception as e:
@@ -426,13 +455,14 @@ class Market:
     # ── the hourly pass ──────────────────────────────────────────────────
 
     async def pass_(self):
-        """Each open buy's newest voucher sent again. Each 'opening' buy asked of the chain (found: adopted, too old: dropped). Each sale's channel read
-        again (its deposit, what is settled, a close asked: no more deliveries, closed: gone), then at most once a day one settleMany for every voucher above what is settled; each
-        bought channel whose grace period has ended is withdrawn (the refund to the wallet). A channel the node
-        does not know (it is behind, or on another chain) is left as it is: the contract keeps a closed one and
-        says so."""
+        """Each open buy looked after (_tend_buys). Each 'opening' buy asked of the chain (found: adopted, too
+        old: dropped). Each sale's channel read again (its deposit, what is settled, a close asked: no more
+        deliveries, closed: gone), then at most once a day one settleMany for every voucher above what is
+        settled; each bought channel whose grace period has ended is withdrawn (the refund to the wallet). A
+        channel the node does not know (it is behind, or on another chain) is left as it is: the contract keeps
+        a closed one and says so."""
         try:
-            await self._pay_again()
+            await self._tend_buys()
             sales = list(self.m['sales'].values())
             closing = [b for b in self.m['buys'].values() if b['status'] == 'closing']
             opening = [b for b in self.m['buys'].values() if b['status'] == 'opening']

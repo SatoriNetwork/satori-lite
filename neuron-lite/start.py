@@ -25,7 +25,7 @@ from satorineuron import config
 from satorineuron import derived
 from satorineuron import ingest
 from satorineuron import VERSION
-from satorineuron.network_db import is_private, getMaxTotalStreams
+from satorineuron.network_db import PUBLIC, is_private, getMaxTotalStreams
 from satorineuron.relay_manager import LocalRelayManager
 from satorineuron.relay_watch import RelayWatch
 from satorineuron.init.wallet import WalletManager, readWalletLink
@@ -84,6 +84,27 @@ class _MarketRelays:
                     stream, provider, payment_channel=payment_channel)
             except Exception as e:
                 logging.warning(f'Market: subscribe failed {stream} on {url}: {e}')
+
+    async def keep_subscribed(self, provider, stream, name, price):
+        """A bought stream is among our own subscriptions, with what
+        discovery lists for it, else what an earlier subscription holds."""
+        db = self.startup.networkDB
+        if await asyncio.to_thread(db.is_subscribed, stream, provider):
+            return
+        earlier = next(
+            (s for s in await asyncio.to_thread(db.get_all)
+             if s['stream_name'] == stream and s['provider_pubkey'] == provider), {})
+        listed = next(
+            (s for s in self.startup.networkStreams
+             if s.get('stream_name') == stream and s.get('nostr_pubkey') == provider), {})
+        known = {k: v for d in (earlier, listed) for k, v in d.items() if v not in (None, '')}
+        tags = known.get('tags') or []
+        await asyncio.to_thread(db.subscribe, {
+            **known, 'stream_name': stream, 'nostr_pubkey': provider,
+            'name': known.get('name') or name, 'price_per_obs': price,
+            'tags': [t for t in tags.split(',') if t] if isinstance(tags, str) else tags,
+            'privacy': PUBLIC}, known.get('relay_url') or '')
+        await self.startup._networkRefreshFollowed()
 
     async def unsubscribe(self, provider, stream):
         await self.startup._publishUnsubscribeNow(stream, provider)
@@ -181,7 +202,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self._networkSubscribed: dict = {}  # relay_url -> set of (stream_name, provider_pubkey)
         self._networkRecentSeqs: dict = {}  # (stream_name, provider_pubkey) -> seqs of the values last taken
         self._networkProcessLocks: dict = {}  # (stream_name, provider_pubkey) -> the lock its values are processed under
-        self._networkRelayLocks: dict = {}  # relay_url -> the lock its client is made and stopped under
+        self._networkRelayLocks: dict = {}  # event loop -> {relay_url: the lock its client is made and stopped under}
         self._networkPlan: dict = {}  # central's relay plan for this neuron: relays (in order), keep, publisher
         self._centralStreamUuids: dict = {}  # stream name -> central's uuid of it (_backfillCentralHistory)
         self._networkExplored: Optional[dict] = None  # what is known of central's streams as inputs (_networkExploreOnce)
@@ -1107,8 +1128,13 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
     def _networkRelayLock(self, relay_url: str) -> asyncio.Lock:
         """Held while a relay's client is made or stopped: two connects at once
         make one client, and a disconnect waits for a connect under way. Its
-        holder never waits for _networkPlanLock, whose holder takes this one."""
-        return self._networkRelayLocks.setdefault(relay_url, asyncio.Lock())
+        holder never waits for _networkPlanLock, whose holder takes this one.
+        A lock works in one loop only, and with no network loop each sync call
+        (publishNowSync, tombstonePublicationSync) runs a loop of its own."""
+        loops = self._networkRelayLocks
+        for loop in [loop for loop in list(loops) if loop.is_closed()]:
+            loops.pop(loop, None)
+        return loops.setdefault(asyncio.get_running_loop(), {}).setdefault(relay_url, asyncio.Lock())
 
     async def _networkConnect(self, relay_url: str, ConfigClass):
         """Connect to a relay if not already connected. Returns client or None."""
@@ -3617,9 +3643,10 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             subscription that is not being hunted. Such a relay is kept though
             it has none of the hunted streams: leaving it would silence a
             healthy stream."""
+            subs = await asyncio.to_thread(self.networkDB.get_active)
+            # looked at after the read: a take may have begun during it
             if relay_url in self._networkHeld or relay_url in self._networkTaking:
                 return True
-            subs = await asyncio.to_thread(self.networkDB.get_active)
             return any(
                 s.get('relay_url') == relay_url
                 and (s['stream_name'], s['provider_pubkey']) in followed

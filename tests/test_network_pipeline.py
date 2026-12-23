@@ -2524,6 +2524,32 @@ class TestOneClientPerRelay:
         asyncio.run(run())
         assert relays._networkClients == {}
 
+    def test_two_threads_with_a_loop_each_do_not_wait_for_one_another(self, relays):
+        """With no network loop each sync call runs a loop of its own, and a
+        lock shared by two loops would hang one of them for good."""
+        failed = []
+
+        def call():
+            async def both():
+                await relays._networkConnect('ws://r', dict)
+                await relays._networkDisconnect('ws://r')
+            try:
+                asyncio.run(asyncio.wait_for(both(), 5))
+            except BaseException as e:
+                failed.append(repr(e))
+
+        threads = [threading.Thread(target=call, daemon=True) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(8)
+        assert failed == [] and not any(t.is_alive() for t in threads)
+
+        async def later():
+            relays._networkRelayLock('ws://r')
+        asyncio.run(later())
+        assert len(relays._networkRelayLocks) == 1  # the closed loops' are gone
+
     def test_relays_still_connect_side_by_side(self, relays):
         async def run():
             await asyncio.gather(relays._networkConnect('ws://a', dict),
@@ -2595,3 +2621,51 @@ class TestARelayBeingTaken:
         with pytest.raises(RuntimeError):
             _refresh_and_hold(planned)
         assert planned._networkTaking == set()
+
+
+# ── A bought stream is a subscription ────────────────────────────────
+
+class TestKeepSubscribed:
+    """What the market asks for each open buy (_MarketRelays.keep_subscribed):
+    a Buy whose receipt was lost saved no subscription of its own."""
+
+    @pytest.fixture
+    def relays(self, harness):
+        harness.networkStreams = []
+        harness.refreshed = 0
+
+        async def refresh():
+            harness.refreshed += 1
+
+        harness._networkRefreshFollowed = refresh
+        return harness
+
+    def keep(self, h, price=1000):
+        asyncio.run(start._MarketRelays(h).keep_subscribed('p' * 64, 'walk', 'Walk', price))
+        return h.networkDB.get_active()
+
+    def test_it_is_saved_as_discovery_lists_it(self, relays):
+        relays.networkStreams = [{
+            'stream_name': 'walk', 'nostr_pubkey': 'p' * 64, 'name': 'A walk', 'description': 'steps',
+            'cadence_seconds': 60, 'price_per_obs': 5, 'encrypted': True, 'tags': ['a', 'b'],
+            'relay_url': 'ws://r', 'metadata': None}]
+        [row] = self.keep(relays)
+        assert (row['name'], row['cadence_seconds'], row['price_per_obs'], row['tags'], row['relay_url'],
+                row['privacy']) == ('A walk', 60, 1000, 'a,b', 'ws://r', 'public')
+        assert relays.networkDB.is_subscribed('walk', 'p' * 64) and relays.refreshed == 1
+
+    def test_one_not_listed_is_saved_with_what_the_buy_knows(self, relays):
+        [row] = self.keep(relays)
+        assert (row['name'], row['price_per_obs']) == ('Walk', 1000)
+
+    def test_an_earlier_subscription_gives_what_is_not_listed(self, relays):
+        relays.networkDB.subscribe({'stream_name': 'walk', 'nostr_pubkey': 'p' * 64, 'name': 'Old',
+                                    'cadence_seconds': 30, 'tags': ['x']}, 'ws://old')
+        relays.networkDB.unsubscribe('walk', 'p' * 64)
+        [row] = self.keep(relays)
+        assert (row['name'], row['cadence_seconds'], row['tags'], row['relay_url']) == ('Old', 30, 'x', 'ws://old')
+
+    def test_one_already_subscribed_is_left_as_it_is(self, relays):
+        relays.networkDB.subscribe({'stream_name': 'walk', 'nostr_pubkey': 'p' * 64, 'name': 'Mine'}, 'ws://r')
+        before = relays.networkDB.get_active()
+        assert self.keep(relays) == before and relays.refreshed == 0

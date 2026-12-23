@@ -103,10 +103,13 @@ class Relay:
     """What each market sends, in order; deliver() answers whether a relay took it."""
 
     def __init__(self, author):
-        self.author, self.sent, self.takes = author, [], True
+        self.author, self.sent, self.kept, self.takes = author, [], [], True
 
     async def subscription(self, provider, stream, payment_channel):
         self.sent.append(('subscription', provider, stream, payment_channel))
+
+    async def keep_subscribed(self, provider, stream, name, price):
+        self.kept.append((provider, stream, name, price))
 
     async def unsubscribe(self, provider, stream):
         self.sent.append(('unsubscribe', provider, stream))
@@ -543,6 +546,66 @@ def test_the_pass_adopts_an_opening_buy_found_on_chain(w):
     assert [x[3]['id'] for x in subscriptions(w)] == [b['channel']]
 
 
+def test_an_adopted_buy_is_kept_among_the_subscriptions(w):
+    w.prices[STREAM] = 1000
+    lose_receipt(w)
+    with pytest.raises(mk.MarketError):
+        run(buy(w))
+    assert w.brelay.kept == []
+    run(w.buyer.pass_())
+    assert w.brelay.kept[-1] == (S_NOSTR, STREAM, 'Predictions for Walk', 1000)
+    run(w.subscription_to_seller())
+    run(w.observe(1))
+    del w.brelay.kept[:]
+    run(w.buyer.pass_())  # and each pass after, a buy that is delivered too
+    assert w.brelay.kept == [(S_NOSTR, STREAM, 'Predictions for Walk', 1000)]
+    run(w.buyer.stop(S_NOSTR, STREAM))
+    del w.brelay.kept[:]
+    run(w.buyer.pass_())
+    assert w.brelay.kept == []  # one that is stopped is not brought back
+
+
+def test_a_buy_stopped_while_the_pass_looks_after_it_is_not_subscribed_again(w):
+    run(w.bought())
+
+    async def stopped_now(*a):
+        await w.buyer.stop(S_NOSTR, STREAM)
+
+    w.brelay.keep_subscribed = stopped_now
+    run(w.buyer.pass_())
+    assert [x[0] for x in w.brelay.sent] == ['subscription', 'unsubscribe']
+
+
+def test_the_subscription_is_sent_again_until_something_is_received(w):
+    run(w.bought())
+    [first] = subscriptions(w)
+    w.seller.m['sales'].clear()  # the seller never got it
+    run(w.buyer.pass_())
+    assert subscriptions(w) == [first, first]
+    run(w.subscription_to_seller())
+    run(w.observe(1))
+    run(w.buyer.pass_())
+    assert len(subscriptions(w)) == 2 and len(payments(w)) == 2  # from now on the voucher
+
+
+def test_an_adopted_buy_whose_subscription_fails_to_send_is_sent_again(w):
+    w.prices[STREAM] = 1000
+    lose_receipt(w)
+    with pytest.raises(mk.MarketError):
+        run(buy(w))
+    real = w.brelay.subscription
+
+    async def down(*a):
+        raise RuntimeError('no relay')
+
+    w.brelay.subscription = down
+    run(w.buyer.pass_())
+    assert saved_buys(w)[0]['status'] == 'open' and w.buyer.last_error is None and subscriptions(w) == []
+    w.brelay.subscription = real
+    run(w.buyer.pass_())
+    assert len(subscriptions(w)) == 1
+
+
 def test_the_pass_drops_an_opening_buy_too_old_and_not_on_chain(w):
     w.prices[STREAM] = 1000
     lose_receipt(w, mined=False)
@@ -661,6 +724,25 @@ def test_the_pass_sends_no_voucher_before_one_is_owed_nor_one_that_is_not_saved(
     run(w.buyer.pass_())
     [p] = payments(w)
     assert p[5]['cumulative'] == str(2 * PRICE) and saved_buys(w)[0]['cumulative'] == 2 * PRICE
+
+
+def test_a_voucher_sent_again_is_the_newest_when_it_is_sent(w):
+    run(w.bought())
+    run(w.observe(1))
+    [b] = w.buyer.m['buys'].values()
+    other = {**b, 'channel': '0x' + 'ee' * 32, 'stream': 'other'}
+    w.buyer.m['buys'] = {other['channel']: other, b['channel']: b}
+    del w.brelay.sent[:]
+    send = w.brelay.payment
+
+    async def slow(provider, stream, *a):
+        if stream == 'other':  # while it is sent the other stream is delivered and paid
+            await w.buyer.received(S_NOSTR, STREAM, 2)
+        await send(provider, stream, *a)
+
+    w.brelay.payment = slow
+    run(w.buyer.pass_())
+    assert [p[5]['cumulative'] for p in payments(w) if p[2] == STREAM] == [str(2 * PRICE)] * 2
 
 
 def test_a_voucher_that_fails_to_send_does_not_stop_the_pass(w):
