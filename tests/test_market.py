@@ -17,7 +17,8 @@ pytest.importorskip("web3")
 from eth_account import Account  # noqa: E402
 
 from satorilib.chain.channels import (  # noqa: E402
-    ADDRESS, CLOSE_GRACE_S, ChannelError, sign_binding, sign_voucher, verify_voucher)
+    ADDRESS, CLOSE_GRACE_S, PERMIT_S, ChannelError, channel_id_of, new_salt, sign_binding, sign_voucher,
+    verify_voucher)
 from satorilib.satori_nostr.models import (  # noqa: E402
     DatastreamObservation, InboundPayment, InboundSubscription, PaymentNotification, SubscriptionAnnouncement)
 
@@ -48,7 +49,7 @@ class FakeChannels:
         if self.refuse:
             raise self.refuse
         self.n += 1
-        cid = '0x' + f'{self.n:064x}'
+        cid = channel_id_of(addr(wallet_key), payee, TOKEN, alias_address, salt or new_salt())
         self.map[cid] = {'id': cid, 'payer': addr(wallet_key), 'payee': payee, 'token': TOKEN, 'signer': alias_address,
                          'deposit': deposit, 'settled': 0, 'close_requested_at': None, 'closed': False, 'grace_ends_at': None}
         return {'id': cid, 'hash': f'0xopen{self.n}', 'permit': True}
@@ -431,3 +432,189 @@ def test_kept_a_reload_has_the_buyers_and_what_each_paid_and_what_we_buy(w):
     assert (b['channel'], b['delivered'], b['paid']) == (v['channel'], 1, '0.00001')
     bought = b2.status()['bought'][0]
     assert (bought['channel'], bought['paid'], bought['received']) == (v['channel'], '0.00001', 1)
+
+
+# ── a Buy whose outcome is not known ───────────────────────────────────
+
+def unknown(text='not in the chain after 120 seconds'):
+    e = ChannelError(text)
+    e.tx_hash = '0x' + 'ab' * 32
+    return e
+
+
+def lose_receipt(w, mined=True, error=None):
+    """The next open is sent but its outcome is not heard (`mined`: it is on chain all the same).
+    → the call to put back, and what was on the way"""
+    real, held = w.chain.open_channel, []
+
+    def late(*a, **k):
+        held.append((a, k))
+        if mined:
+            real(*a, **k)
+        raise error or unknown()
+
+    w.chain.open_channel = late
+    return real, held
+
+
+def buy(w, deposit=5 * PRICE):
+    return w.buyer.buy(w.entry(), deposit, wallet_key=B_WALLET)
+
+
+def saved_buys(w):
+    return list(json.loads(w.bdb.kv['market'])['buys'].values())
+
+
+def subscriptions(w):
+    return [x for x in w.brelay.sent if x[0] == 'subscription']
+
+
+def test_a_buy_sent_but_not_heard_of_is_kept_and_the_next_buy_adopts_it_no_second_deposit(w):
+    w.prices[STREAM] = 1000
+    real, _ = lose_receipt(w)
+    with pytest.raises(mk.MarketError, match='not in the chain'):
+        run(buy(w))
+    [kept] = saved_buys(w)
+    assert (kept['status'], kept['deposit'], kept['price']) == ('opening', 5 * PRICE, PRICE)
+    assert kept['channel'] in w.chain.map
+    assert not w.buyer.buying(S_NOSTR, STREAM) and w.buyer.payment_channel(S_NOSTR, STREAM) is None
+    assert run(w.buyer.received(S_NOSTR, STREAM, 1)) is None
+    with pytest.raises(mk.MarketError, match='Not buying'):
+        run(w.buyer.stop(S_NOSTR, STREAM))
+    w.chain.open_channel = real
+    again = w.make('b')  # after a restart
+    run(again.load())
+    v = run(again.buy(w.entry(), 5 * PRICE, wallet_key=B_WALLET))
+    assert (v['channel'], v['status']) == (kept['channel'], 'open')
+    assert len(w.chain.map) == 1 and w.chain.calls.count('open') == 1
+    assert [x[3]['id'] for x in subscriptions(w)] == [kept['channel']]
+    assert saved_buys(w)[0]['status'] == 'open'
+
+
+def test_an_opening_buy_not_on_chain_refuses_until_its_permit_is_over_then_the_buy_goes_on(w):
+    w.prices[STREAM] = 1000
+    real, _ = lose_receipt(w, mined=False)
+    with pytest.raises(mk.MarketError):
+        run(buy(w))
+    w.chain.open_channel = real
+    first = saved_buys(w)[0]['channel']
+    w.clock[0] += PERMIT_S
+    with pytest.raises(mk.MarketError, match='may still go through'):
+        run(buy(w))
+    run(w.buyer.pass_())
+    assert [b['channel'] for b in saved_buys(w)] == [first] and w.chain.map == {}
+    w.clock[0] += mk.OPENING_KEEP_S
+    w.chain.chain_time = lambda: w.clock[0] - mk.OPENING_KEEP_S  # a node that is behind drops nothing
+    with pytest.raises(mk.MarketError, match='may still go through'):
+        run(buy(w))
+    del w.chain.chain_time
+    v = run(buy(w))
+    assert v['status'] == 'open' and v['channel'] != first
+    assert [b['channel'] for b in saved_buys(w)] == [v['channel']] and len(w.chain.map) == 1
+
+
+def test_a_read_that_fails_never_buys(w):
+    w.prices[STREAM] = 1000
+    real, _ = lose_receipt(w, mined=False)
+    with pytest.raises(mk.MarketError):
+        run(buy(w))
+    w.chain.open_channel = real
+    w.clock[0] += 10 * mk.OPENING_KEEP_S
+
+    def down(cid):
+        raise ChannelError('the node is down')
+
+    w.chain.read_channel = down
+    with pytest.raises(mk.MarketError, match='nothing was sent.*the node is down'):
+        run(buy(w))
+    run(w.buyer.pass_())
+    assert w.buyer.last_error == 'the node is down'
+    assert [b['status'] for b in saved_buys(w)] == ['opening'] and w.chain.calls.count('open') == 0
+
+
+def test_the_pass_adopts_an_opening_buy_found_on_chain(w):
+    w.prices[STREAM] = 1000
+    lose_receipt(w)
+    with pytest.raises(mk.MarketError):
+        run(buy(w))
+    run(w.buyer.pass_())
+    [b] = saved_buys(w)
+    assert b['status'] == 'open' and w.buyer.last_error is None
+    assert [x[3]['id'] for x in subscriptions(w)] == [b['channel']]
+
+
+def test_the_pass_drops_an_opening_buy_too_old_and_not_on_chain(w):
+    w.prices[STREAM] = 1000
+    lose_receipt(w, mined=False)
+    with pytest.raises(mk.MarketError):
+        run(buy(w))
+    w.clock[0] += mk.OPENING_KEEP_S + 1
+    run(w.buyer.pass_())
+    assert saved_buys(w) == []
+
+
+def test_the_process_stopping_during_a_buy_leaves_the_entry(w):
+    w.prices[STREAM] = 1000
+    real, _ = lose_receipt(w, error=KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        run(buy(w))
+    assert [b['status'] for b in saved_buys(w)] == ['opening']
+
+
+def test_the_buy_is_saved_before_the_transaction_is_sent_and_nothing_is_sent_when_it_cant_be(w):
+    w.prices[STREAM] = 1000
+    real, seen = w.chain.open_channel, []
+
+    def opening(*a, **k):
+        seen.append(saved_buys(w))
+        return real(*a, **k)
+
+    w.chain.open_channel = opening
+    v = run(buy(w))
+    assert [(b['status'], b['channel']) for b in seen[0]] == [('opening', v['channel'])]
+    other = {**w.entry(), 'stream_name': 'other'}
+
+    def full(key, value):
+        raise OSError('disk full')
+
+    w.bdb.set_meta = full
+    with pytest.raises(OSError):
+        run(w.buyer.buy(other, 5 * PRICE, wallet_key=B_WALLET))
+    assert [b['stream'] for b in w.buyer.status()['bought']] == [STREAM] and len(seen) == 1
+
+
+def test_two_buys_at_once_open_one_channel(w):
+    w.prices[STREAM] = 1000
+
+    async def both():
+        return await asyncio.gather(buy(w), buy(w), return_exceptions=True)
+
+    a, b = run(both())
+    assert a['status'] == 'open' and 'may still go through' in str(b)
+    assert w.chain.calls.count('open') == 1
+
+
+def test_two_buys_at_once_over_an_expired_opening_one_open_one_channel(w):
+    w.prices[STREAM] = 1000
+    real, _ = lose_receipt(w, mined=False)
+    with pytest.raises(mk.MarketError):
+        run(buy(w))
+    w.chain.open_channel = real
+    w.clock[0] += mk.OPENING_KEEP_S + 1
+
+    async def both():
+        return await asyncio.gather(buy(w), buy(w), return_exceptions=True)
+
+    run(both())
+    assert w.chain.calls.count('open') == 1 and len(saved_buys(w)) == 1
+
+
+def test_a_closing_buy_and_a_failed_one_do_not_block_a_buy(w):
+    run(w.bought())
+    run(w.buyer.stop(S_NOSTR, STREAM))
+    w.chain.refuse = ChannelError('Not enough SATORI in the wallet.')
+    with pytest.raises(mk.MarketError, match='Not enough'):
+        run(buy(w))
+    assert [b['status'] for b in saved_buys(w)] == ['closing']
+    w.chain.refuse = None
+    assert run(buy(w))['status'] == 'open'
