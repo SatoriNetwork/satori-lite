@@ -228,9 +228,9 @@ class ETSAdapter(ModelAdapter):
         """Forecast `steps` ahead, extending the cached state when possible.
 
         Fast path: if structural params match and the new series starts with
-        the values of the cached one and is longer by at most _MAX_APPEND_BEFORE_REFIT rows, walk the new
-        observations through the HW update equations and forecast - no
-        optimiser, no statsmodels call.
+        the values of the cached one and is longer by at most
+        _MAX_APPEND_BEFORE_REFIT rows, walk the new observations through the
+        HW update equations and forecast - no optimiser, no statsmodels call.
 
         Slow path: cold refit, warm-started from cached smoothing params if
         the structural triple still matches.
