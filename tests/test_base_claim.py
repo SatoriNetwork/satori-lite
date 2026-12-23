@@ -157,3 +157,12 @@ def test_token_balance_reads_balance_of(monkeypatch):
 
 def test_token_optional(claimer):
     assert claimer.token is None
+
+
+def test_the_claimer_of_the_config_is_wired_to_its_addresses(monkeypatch):
+    """The web UI and the CLI build their claimer in one place."""
+    from satorineuron.base_claim import base_claimer
+    monkeypatch.setattr(bc, "base_config", lambda: {**bc.DEFAULTS, "rpcUrl": "http://127.0.0.1:1"})
+    claimer = base_claimer()
+    assert (claimer.contract.address, claimer.airdrop.address) == (MERKLE, AIRDROP)
+    assert (claimer.hub.address, claimer.lens.address, claimer.token.address) == (HUB, LENS, TOKEN)

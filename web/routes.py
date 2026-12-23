@@ -44,16 +44,8 @@ def _base_token_info() -> dict:
 
 def _base_claimer():
     """A BaseClaimer wired to the current Base addresses (single-source config)."""
-    from satorineuron.base_claim import BaseClaimer
-    from satorineuron.base_config import base_config
-    cfg = base_config()
-    return BaseClaimer(
-        rpc_url=cfg['rpcUrl'],
-        merkle_address=cfg['merkle'],
-        airdrop_address=cfg['airdrop'],
-        hub_address=cfg.get('hub'),
-        lens_address=cfg.get('lens'),
-        token_address=cfg.get('token'))
+    from satorineuron.base_claim import base_claimer
+    return base_claimer()
 
 
 from flask import (
