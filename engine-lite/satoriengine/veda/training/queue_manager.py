@@ -120,7 +120,8 @@ class TrainingQueueManager:
                 self.current_stream = None
             delay = max(stream_model.trainingDelay, MIN_REQUEUE_DELAY_SECONDS)
             time.sleep(delay)
-            self.queue_training(stream_model)
+            if not getattr(stream_model, 'retired', False):
+                self.queue_training(stream_model)
 
     def queue_training(self, stream_model):
         """Add stream to training queue."""

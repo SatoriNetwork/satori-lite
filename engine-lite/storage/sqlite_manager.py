@@ -85,6 +85,12 @@ class EngineSqliteDatabase:
             error(f"Engine DB: Error checking table existence: {e}")
             return False
 
+    def dropTable(self, table_uuid: str):
+        """Drop a stream's table, if there is one. Raises when it cannot."""
+        with self._lock:
+            self.conn.execute(f'DROP TABLE IF EXISTS "{table_uuid}"')
+            self.conn.commit()
+
     def migrateTimestampFormat(self, table_uuid: str) -> int:
         """
         Migrate datetime string timestamps to Unix timestamps.

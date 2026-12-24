@@ -94,7 +94,7 @@ def test_it_lists_each_private_stream_and_nothing_else(neuron, browser):
 
 def test_no_private_stream_is_an_empty_list(neuron, browser):
     neuron.networkDB.add_publication('rain', privacy='public')
-    assert browser.get('/api/my-life').get_json() == {'streams': []}
+    assert browser.get('/api/my-life').get_json() == {'streams': [], 'phone': False}
 
 
 # ── The latest value, as a person reads it ──────────────────────────

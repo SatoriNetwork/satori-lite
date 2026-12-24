@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import urllib.request
+import pytest
 from unittest.mock import patch
 
 from satorineuron.relay_manager import LocalRelayManager
@@ -282,3 +283,49 @@ def test_local_url_does_not_probe_the_relay(tmp_path, monkeypatch):
         for child in children:
             child.kill()
             child.wait()
+
+
+# ── A Wipe of the phone's location takes Ingest's events out of this relay ──
+
+def _strfry(tmp_path, monkeypatch, exit_code=0):
+    said = tmp_path / 'strfry-said'
+    bin_ = tmp_path / 'strfry'
+    bin_.write_text(f'#!/bin/sh\nfor a in "$@"; do echo "$a" >> {said}; done\necho "strfry error: no" >&2\nexit {exit_code}\n')
+    bin_.chmod(0o755)
+    monkeypatch.setattr('satorineuron.relay_manager.shutil.which', lambda name: str(bin_))
+    manager = LocalRelayManager(DummyStartup())
+    monkeypatch.setattr(manager, '_mode_dir', lambda mode: tmp_path / mode)
+    return manager, said
+
+
+def _database(tmp_path, mode):
+    (tmp_path / mode / 'strfry-db').mkdir(parents=True)
+    (tmp_path / mode / 'strfry-db' / 'data.mdb').write_bytes(b'x')
+
+
+def test_delete_events_deletes_those_keys_from_each_relay_database(tmp_path, monkeypatch):
+    manager, said = _strfry(tmp_path, monkeypatch)
+    _database(tmp_path, 'private')
+    (tmp_path / 'public' / 'strfry-db').mkdir(parents=True)     # turned on once, never held an event
+    manager.delete_events({'bb', 'aa'})
+    assert said.read_text().splitlines() == [
+        f"--config={tmp_path / 'private' / 'strfry.conf'}", 'delete', '--filter={"authors": ["aa", "bb"]}']
+
+
+def test_delete_events_with_no_relay_or_no_key_is_nothing_to_do(tmp_path, monkeypatch):
+    manager, said = _strfry(tmp_path, monkeypatch, exit_code=1)
+    manager.delete_events({'aa'})
+    _database(tmp_path, 'private')
+    manager.delete_events(set())                                # no key is not "every author"
+    assert not said.exists()
+
+
+def test_delete_events_that_fails_says_so(tmp_path, monkeypatch):
+    manager, _ = _strfry(tmp_path, monkeypatch, exit_code=1)
+    _database(tmp_path, 'private')
+    with pytest.raises(RuntimeError, match='strfry error: no'):
+        manager.delete_events({'aa'})
+    monkeypatch.setattr('satorineuron.relay_manager.shutil.which', lambda name: None)
+    monkeypatch.setattr('satorineuron.relay_manager.DEFAULT_STRFRY_BIN', str(tmp_path / 'none'))
+    with pytest.raises(RuntimeError, match='strfry'):
+        manager.delete_events({'aa'})

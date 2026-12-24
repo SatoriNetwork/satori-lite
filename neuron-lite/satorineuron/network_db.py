@@ -98,6 +98,19 @@ def stored_value(raw):
     return raw
 
 
+# What a Wipe of the phone's location deleted is not saved again (a relay's newest point at a reconnect, a phone's
+# queue, a forecast or a day's number still being made): nothing dated at or before the wipe's mark, or undated, of a
+# provider or a stream the wipe named. Part of the INSERT itself, so a wipe cannot come between the check and the save.
+# Lookups by meta's primary key: the mark alone while there is none or the value is newer, two more for an older one.
+_NOT_WIPED = """
+    WHERE NOT EXISTS (
+        SELECT 1 FROM meta WHERE key = 'phone_wiped_at'
+          AND (typeof(:observed_at) NOT IN ('integer', 'real') OR :observed_at <= CAST(value AS INTEGER))
+          AND EXISTS (SELECT 1 FROM meta WHERE key IN (
+              'phone_wiped:' || :provider_pubkey, 'phone_wiped:' || :provider_pubkey || '/' || :stream_name)))
+"""
+
+
 def _ensureAliasPubkeyColumn(conn, table: str, role: str) -> None:
     """Give `table` its <role>_alias_pubkey column. A database from before the
     rename holds the same keys as <role>_wallet_pubkey: that column is renamed
@@ -683,7 +696,8 @@ class NetworkDB:
         """Record a received observation. Skips duplicates by event_id, seq_num
         (unless observed later than the value held under that seq),
         or — for bridge streams, which carry one — the on-chain round.
-        Returns True if a new row was inserted, False if skipped as duplicate.
+        Returns True if a new row was inserted, False if skipped as duplicate,
+        or as one a Wipe deleted (_NOT_WIPED).
 
         Round is checked FIRST because it is the only one of the three that is
         a property of the data rather than of the delivery: a bridge restart
@@ -719,15 +733,18 @@ class NetworkDB:
                 and observed_at > latest)
             if held and not restarted:
                 return False
-        conn.execute("""
+        saved = conn.execute("""
             INSERT INTO observations
                 (stream_name, provider_pubkey, seq_num, observed_at,
                  received_at, value, event_id, round)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (stream_name, provider_pubkey, seq_num, observed_at,
-              int(time.time()), value, event_id, round_num))
+            SELECT :stream_name, :provider_pubkey, :seq_num, :observed_at,
+                   :received_at, :value, :event_id, :round
+        """ + _NOT_WIPED, {
+            'stream_name': stream_name, 'provider_pubkey': provider_pubkey, 'seq_num': seq_num,
+            'observed_at': observed_at, 'received_at': int(time.time()), 'value': value, 'event_id': event_id,
+            'round': round_num}).rowcount
         conn.commit()
-        return True
+        return saved == 1
 
     def get_observations(self, stream_name: str, provider_pubkey: str,
                          limit: int = 50) -> list[dict]:
@@ -1039,20 +1056,20 @@ class NetworkDB:
                         observed_at: int = None,
                         range_: tuple = None) -> int:
         """Save a prediction, with the range (low, high) sent beside it if
-        any. Returns row id."""
+        any. Returns row id, 0 for one a Wipe deleted (_NOT_WIPED)."""
         low, high = range_ or (None, None)
         conn = self._get_conn()
-        conn.execute("""
+        saved = conn.execute("""
             INSERT INTO predictions
                 (stream_name, provider_pubkey, observation_seq,
                  value, observed_at, created_at, low, high)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            stream_name, provider_pubkey, observation_seq,
-            value, observed_at, int(time.time()), low, high,
-        ))
+            SELECT :stream_name, :provider_pubkey, :seq, :value,
+                   :observed_at, :created_at, :low, :high
+        """ + _NOT_WIPED, {
+            'stream_name': stream_name, 'provider_pubkey': provider_pubkey, 'seq': observation_seq, 'value': value,
+            'observed_at': observed_at, 'created_at': int(time.time()), 'low': low, 'high': high})
         conn.commit()
-        return conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        return saved.lastrowid if saved.rowcount == 1 else 0
 
     def get_predictions(self, stream_name: str,
                         provider_pubkey: str = None,
@@ -1172,6 +1189,41 @@ class NetworkDB:
             "SELECT * FROM data_sources WHERE stream_name = ?",
             (stream_name,)).fetchone()
         return dict(row) if row else None
+
+    # ── The Wipe of a phone's location (satorineuron.places.holding) ──
+
+    WIPED_AT = 'phone_wiped_at'     # meta: the mark (_NOT_WIPED)
+
+    def newest_observed(self, providers) -> float | None:
+        """The newest time of a value held of any of these providers."""
+        times = [self._get_conn().execute(
+            "SELECT MAX(observed_at) FROM observations WHERE provider_pubkey = ? "
+            "AND typeof(observed_at) IN ('integer', 'real')", (p,)).fetchone()[0] for p in providers]
+        return max((t for t in times if t is not None), default=None)
+
+    @_writes
+    def wipe_streams(self, providers, streams, mark: int, cursors=(), forget_meta=()):
+        """In one transaction: the mark and what it covers (_NOT_WIPED), every value and forecast of `providers` and
+        of `streams` [(stream, provider)], the meta keys `forget_meta`, and the derived cursors [(cursor, stream)]."""
+        conn = self._get_conn()
+        conn.execute('BEGIN IMMEDIATE')
+        covered = [*providers, *(f'{provider}/{stream}' for stream, provider in streams)]
+        conn.executemany('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)',
+                         [(self.WIPED_AT, str(mark)), *((f'phone_wiped:{c}', '') for c in covered)])
+        for table in ('observations', 'predictions'):
+            conn.executemany(f'DELETE FROM {table} WHERE provider_pubkey = ?', [(p,) for p in providers])
+            conn.executemany(f'DELETE FROM {table} WHERE stream_name = ? AND provider_pubkey = ?', list(streams))
+        conn.executemany('DELETE FROM meta WHERE key = ?', [(k,) for k in forget_meta])
+        conn.executemany('UPDATE derived_streams SET cursor = ? WHERE stream_name = ?', cursors)
+        conn.commit()
+
+    def scrub(self):
+        """Rewrite the database without the bytes of what was deleted and empty its WAL, so neither file holds them.
+        Raises when another connection keeps the WAL from being emptied."""
+        conn = self._get_conn()
+        conn.execute('VACUUM')
+        if conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0]:
+            raise sqlite3.OperationalError('the database is in use')
 
     # ── Derived streams ──────────────────────────────────────────
 

@@ -5,7 +5,9 @@ import copy
 import warnings
 import threading
 import hashlib
+import shutil
 import numpy as np
+import joblib
 import pandas as pd
 from satorilib.concepts import Stream
 from satorilib.logging import INFO, setup, debug, info, warning, error
@@ -66,6 +68,9 @@ CENTRAL_HORIZON_SECONDS = 24 * 3600
 
 # A model with a horizon trains only once its history spans this many of them.
 MIN_HORIZONS_FOR_TRAINED_MODEL = 3
+
+# Where each stream's model files are, in a folder named by its prediction stream's uuid.
+MODELS = '/Satori/Neuron/models/veda'
 
 # How many of its newest values a stream held as an input alone keeps on hand
 # (Engine.holdInput): what a model reads of a stream (interface.CHECK_HISTORY).
@@ -159,6 +164,34 @@ class Engine:
             if uuid != streamUuid and len(getattr(model, 'data', ())) > 0})
         return held
 
+    def forget(self, streamUuid: str, predictionStreamUuid: str) -> None:
+        """Takes one stream out whole (a Wipe of the phone's location): its model in memory, its files and its place
+        in the training queue, its stored values and forecasts, and every other model that took it as an input, which
+        is made again without it. A stream already gone is nothing to do."""
+        self.inputs.pop(streamUuid, None)
+        model = self.streamModels.pop(streamUuid, None)
+        if model is not None:
+            with model._modelLock:      # after what it is doing now; nothing it does later writes
+                model.retired = True
+        for other in list(self.streamModels.values()):
+            other.forgetInput(streamUuid)
+        folder = os.path.join(MODELS, predictionStreamUuid)
+        if os.path.isdir(folder):
+            shutil.rmtree(folder)
+        # Models on disk that took it, of streams not heard from since the start.
+        for name in os.listdir(MODELS) if os.path.isdir(MODELS) else ():
+            path = os.path.join(MODELS, name, f'{NeighboursAdapter.__name__}.joblib')
+            try:
+                taken = joblib.load(path).get('neighbours', ())
+            except Exception:
+                continue                # no file, or one no model loads
+            if streamUuid in taken:
+                os.remove(path)
+                passed = os.path.join(MODELS, name, f'{NeighboursAdapter.__name__}.passed')
+                if os.path.isfile(passed):
+                    os.remove(passed)
+        self.storage.forget(streamUuid, predictionStreamUuid)
+
     def queuePrediction(self, stream_uuid: str, stream_name: str, value: str, observed_at: str, hash_val: str, t1_value: str = None):
         """Add a prediction to the queue for batch submission."""
         with self.predictionQueueLock:
@@ -234,6 +267,22 @@ class StreamModel:
     # the newest one's time, the horizon and the pilot
     # (_single_training_iteration).
     _turnDone: Union[tuple, None] = None
+    # Forgotten (Engine.forget): it stores, trains and saves nothing more.
+    retired: bool = False
+    # How many streams have been forgotten beside it: a search under way at
+    # one of them read that stream, so what it found is dropped (_tryExtras).
+    _forgot: int = 0
+
+    def forgetInput(self, streamUuid: str) -> None:
+        """Drops every use of a forgotten stream: a model that takes it as an input is unmade, and trains again."""
+        with self._modelLock:
+            self._forgot += 1
+            for name in ('pilot', 'stable', 'extra'):
+                model = getattr(self, name, None)
+                if streamUuid in getattr(model, 'neighbours', ()):
+                    setattr(self, name, None if name == 'extra' else type(model)(uid=self.streamUuid))
+                    self._turnDone = None
+            self.inputsProfile = tuple(e for e in self.inputsProfile if e['uuid'] != streamUuid)
 
     @classmethod
     def createFromServer(
@@ -340,7 +389,7 @@ class StreamModel:
             data: DataFrame with columns [date_time (datetime64 UTC), value, id]
         """
         data = self._finite(data)
-        if data.empty:
+        if data.empty or self.retired:
             return 0
 
         # Build storage frame [epoch, value, id] from the datetime64 column.
@@ -509,7 +558,7 @@ class StreamModel:
         Shared by producePrediction (central sink) and predictForRelay (returns
         the value). Callers hold self._modelLock.
         """
-        if model is None:
+        if model is None or self.retired:
             return None
         forecast = self._forecaster(model).predict(
             data=self.data, horizonSeconds=self.horizonSeconds)
@@ -560,7 +609,7 @@ class StreamModel:
 
     def modelPath(self) -> str:
         return (
-            '/Satori/Neuron/models/veda/'
+            f'{MODELS}/'
             f'{self.predictionStreamUuid}/'
             f'{self.adapter.__name__}.joblib')
 
@@ -626,6 +675,8 @@ class StreamModel:
         restart: the horizon it passed at in its _passedPath file, and no
         such file for the other extras."""
         with self._modelLock:
+            if self.retired:
+                return
             self.extra, self._extraHorizon = model, horizon
         for adapter in AUTO_EXTRAS:
             path = self._passedPath(adapter)
@@ -648,7 +699,7 @@ class StreamModel:
         a chosen adapter is. One that raises, or whose condition the stream
         or the machine does not meet, is passed over. False, and nothing is
         changed, while one is still loading: the turn is tried again."""
-        found, tried = None, []
+        found, tried, forgot = None, [], self._forgot
         for adapter in AUTO_EXTRAS:
             try:
                 if adapter.condition(data=data, cpu=self.cpu) != 1:
@@ -670,7 +721,10 @@ class StreamModel:
             if passed:
                 found = model
                 break
-        self._keepExtra(found, horizon)
+        with self._modelLock:
+            if forgot != self._forgot:
+                return False        # a stream it may have read is gone: the turn is tried again
+            self._keepExtra(found, horizon)
         info(
             f"Stream {self.streamUuid[:8]}: the default model gives the last value; "
             + (f"{type(found).__name__} beat the last value on the stream's past and is used"
@@ -757,7 +811,7 @@ class StreamModel:
         nothing: the same values at the same horizon give the same model, so
         a stream trains once for each new value."""
         with self._modelLock:
-            if len(self.data) == 0:
+            if len(self.data) == 0 or self.retired:
                 return
             # First: a choice made in Settings gives another pilot, so a turn.
             self.chooseAdapter(inplace=True)
@@ -827,8 +881,11 @@ class StreamModel:
         fallback = XgbAdapter(uid=self.streamUuid)
         try:
             fallback.fit(data=data, horizonSeconds=self.horizonSeconds)
-            if fallback.model is not None:
-                fallback.save(self._fallbackPath())
+            with self._modelLock:
+                if self.retired:
+                    return
+                if fallback.model is not None:
+                    fallback.save(self._fallbackPath())
         except Exception as e:
             warning(f"The default model did not train for {self.streamUuid[:8]}: {e}")
             fallback = None

@@ -25,6 +25,7 @@ LABEL_PREFIX = b"satori-ingest:v1:label:"  # what a label's HMAC is over, before
 NIP98_KIND = 27235
 META_PUBKEY = "ingest_pubkey"    # networkDB meta: Ingest's key, as its last valid answer gave it
 META_COUNTER = "ingest_counter"  # networkDB meta: the counter of the newest code this neuron made
+META_PUBKEYS = "ingest_pubkeys"  # networkDB meta: every key of Ingest's this neuron kept, JSON (a Wipe covers them)
 MAX_STREAMS = 32                 # a key's streams at Ingest (its directory.py MAX_STREAMS)
 MAX_AHEAD = 86400                # Ingest refuses a counter more than a day past its clock (SPEC part 1)
 OWNTRACKS_PATH = "/owntracks"    # where a phone posts (SPEC part 2)
@@ -155,6 +156,12 @@ def ingest_pubkey(db) -> str | None:
     return db.get_meta(META_PUBKEY)
 
 
+def ingest_pubkeys(db) -> set[str]:
+    """Every key of Ingest's this neuron has kept, the current one with those before it."""
+    current = ingest_pubkey(db)
+    return set(json.loads(db.get_meta(META_PUBKEYS) or "[]")) | ({current} if current else set())
+
+
 def validate_answer(answer) -> tuple[str, str, list[str]]:
     """(Ingest's key, the relay, the stream names) of an answer `{ingest, relay, streams}`, or IngestError."""
     if not isinstance(answer, dict):
@@ -181,6 +188,7 @@ def apply_answer(db, answer) -> list[str]:
         for row in db.get_active():
             if row["provider_pubkey"] == kept:
                 db.unsubscribe(row["stream_name"], kept)
+    db.set_meta(META_PUBKEYS, json.dumps(sorted(ingest_pubkeys(db) | {key})))
     db.set_meta(META_PUBKEY, key)
     rows = {r["stream_name"]: r for r in db.get_all() if r["provider_pubkey"] == key}
     changed = []

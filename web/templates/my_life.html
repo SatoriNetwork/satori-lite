@@ -136,6 +136,34 @@
     </div>
   </div>
 
+  <div id="phoneBlock" class="card mt-3" style="display: none;">
+    <div class="card-header"><span class="ml-name">Your phone's location</span></div>
+    <div class="card-body">
+      <div class="row g-3">
+        <div class="col-md-4">
+          <div class="ml-way-title mb-1">Stop</div>
+          <div class="small">On the phone, turn off Settings &gt; Phone data in the Satori app, or uninstall OwnTracks.
+            Without the phone, <a href="{{ url_for('p2p_page') }}">New code</a> cuts off every phone set up before.</div>
+        </div>
+        <div class="col-md-4">
+          <a class="bnt-btn mb-2" href="{{ url_for('my_life.location_file') }}" download>
+            <i class="material-icons align-middle">download</i>
+            Download
+          </a>
+          <div class="small">Every point held here from your phones, as sent, with your place names and daily kilometres.</div>
+        </div>
+        <div class="col-md-4">
+          <button class="bnt-btn ml-further mb-2" id="wipeBtn" onclick="wipeLocation(this)">
+            <i class="material-icons align-middle">delete_forever</i>
+            Wipe
+          </button>
+          <div class="small">Deletes them from this neuron. A relay keeps each phone's newest point, encrypted so only this
+            neuron and our server can read it, until a newer one replaces it.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
 </div>
 
 <script>
@@ -239,6 +267,24 @@ function renamePlace(button) {
   input.select();
 }
 
+async function wipeLocation(button) {
+  if (!confirm('Wipe all phone location from this neuron? This cannot be undone. A phone still sending goes on adding points.')) return;
+  button.disabled = true;
+  showAlert('Wiping… this can take a minute. Leave the page open.', 'info');
+  let said, type = 'danger';
+  try {
+    const resp = await fetch('/api/my-life/location/wipe', {method: 'POST',
+      headers: {'Content-Type': 'application/json'}, body: '{}'});
+    const data = await resp.json();
+    if (data.success) { said = 'Wiped.'; type = 'success'; } else said = data.error;
+  } catch (err) {
+    said = 'The Wipe may not have finished: press Wipe again. (' + err + ')';
+  }
+  await loadStreams();
+  showAlert(said, type);
+  button.disabled = false;
+}
+
 // A stream's card: its latest value, its next prediction, how its past predictions did.
 function renderStream(s) {
   const latest = s.places ? placesNow(s.places, s.latest) : s.latest
@@ -273,6 +319,7 @@ async function loadStreams() {
     document.getElementById('streamList').innerHTML = streams.map(renderStream).join('');
     document.getElementById('streams').style.display = streams.length ? '' : 'none';
     document.getElementById('emptyState').style.display = streams.length ? 'none' : '';
+    document.getElementById('phoneBlock').style.display = data.phone ? '' : 'none';
   } catch(e) {
     showAlert('Your streams could not be loaded: ' + e);
   } finally {

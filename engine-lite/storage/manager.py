@@ -72,6 +72,12 @@ class EngineStorageManager:
         """The oldest observation's epoch seconds, None if it has none."""
         return self.stream_store.oldest_epoch(streamUuid)
 
+    def forget(self, streamUuid: str, predictionStreamUuid: str) -> None:
+        """Delete a stream's observations and its table of forecasts."""
+        self.stream_store.delete(streamUuid)
+        self.db.dropTable(streamUuid)
+        self.db.dropTable(predictionStreamUuid)
+
     # ==================== Prediction Data Methods ====================
 
     def storePrediction(

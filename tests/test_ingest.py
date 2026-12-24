@@ -490,3 +490,12 @@ def test_a_full_valid_answer_with_a_stream_at_each_limit_is_applied(db, secret, 
     ingest.make_code(db, secret, now=NOW)
     server.override = (200, bad(streams=names))
     assert sorted(ask(db, secret, server)) == sorted(names)
+
+
+def test_the_keys_of_ingests_from_before_are_kept(db):
+    """A Wipe and a Download cover the points an earlier key of Ingest's signed."""
+    old, new = '1' * 64, '2' * 64
+    db.set_meta(ingest.META_PUBKEY, old)                       # a neuron from before the keys were listed
+    assert ingest.ingest_pubkeys(db) == {old}
+    ingest.apply_answer(db, {'ingest': new, 'relay': 'wss://r', 'streams': []})
+    assert ingest.ingest_pubkeys(db) == {old, new} and ingest.ingest_pubkey(db) == new

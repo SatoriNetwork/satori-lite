@@ -7,14 +7,16 @@ record over the pairs (skill against repeating the last value), are web/own.py's
 reads it (`readable`); the template places them. A phone's location stream has its places instead (satorineuron.places):
 where the person is, where they will be today and tomorrow, and how those forecasts did.
 """
+import json
 import logging
 import math
 import time
 
-from flask import Blueprint, jsonify, render_template, request
+from flask import Blueprint, jsonify, make_response, render_template, request
 
 from satorineuron import derived, ingest, places
 from satorineuron.network_db import stored_value
+from satorineuron.places import holding
 from web import own, routes
 
 my_life = Blueprint('my_life', __name__)
@@ -260,7 +262,7 @@ def data():
     if startup is None:
         return jsonify({'error': 'The neuron has not started yet; try again in a minute.'}), 503
     try:
-        return jsonify({'streams': private_streams(startup)})
+        return jsonify({'streams': private_streams(startup), 'phone': holding.holds(startup.networkDB)})
     except Exception:
         logger.exception('My life could not read the streams')
         return jsonify({'error': "Your streams could not be read. The neuron's log says why."}), 500
@@ -281,4 +283,38 @@ def name_place():
         places.name_place(startup.networkDB, lat, lon, name)
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
+    return jsonify({'success': True})
+
+
+# ── Your phone's location: Download and Wipe (satorineuron.places.holding) ──
+
+@my_life.route('/api/my-life/location')
+@routes.login_required
+def location_file():
+    """Every point held here from the person's phones, their places' names and daily kilometres, as one JSON file."""
+    startup = routes.get_startup()
+    if startup is None:
+        return jsonify({'error': 'The neuron has not started yet; try again in a minute.'}), 503
+    response = make_response(json.dumps(holding.export(startup.networkDB, startup.nostrPubkey), indent=1))
+    response.mimetype = 'application/json'
+    day = time.strftime('%Y-%m-%d', time.gmtime())
+    response.headers['Content-Disposition'] = f'attachment; filename="phone-location-{day}.json"'
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+@my_life.route('/api/my-life/location/wipe', methods=['POST'])
+@routes.login_required
+def location_wipe():
+    """Delete it all. A JSON body, which a form on another site cannot send."""
+    if not isinstance(request.get_json(silent=True), dict):
+        return jsonify({'error': 'A JSON body is needed'}), 400
+    startup = routes.get_startup()
+    if startup is None:
+        return jsonify({'error': 'The neuron has not started yet; try again in a minute.'}), 503
+    try:
+        holding.wipe(startup)
+    except holding.NotWiped as e:
+        logger.exception('The phone location was not wiped')
+        return jsonify({'error': f'Not wiped: {e}. Press Wipe again.'}), 500
     return jsonify({'success': True})

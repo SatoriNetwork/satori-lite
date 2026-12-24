@@ -169,6 +169,13 @@ class StreamStore:
             self._conn.commit()
             return self._conn.total_changes - before
 
+    def delete(self, stream_uuid: str) -> None:
+        """Delete every row of a stream."""
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM observations WHERE stream_uuid = ?", (stream_uuid,))
+            self._conn.commit()
+
     def observations(self, stream_uuid: str) -> pd.DataFrame:
         """A stream's stored rows as stored, oldest first: columns
         ``[epoch, value, id]``."""
