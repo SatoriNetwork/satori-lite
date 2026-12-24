@@ -30,6 +30,7 @@ OLD_LOC = 'owntracks-cd-location'
 NOW = 1_797_800_000
 DAY = 86400
 LAT, PLACE = 51.512345678, 'Grandmother Quillfeather flat'
+MEALS = 'meals-per-day'
 PHONE_KEYS = (OLD_KEY, INGEST)
 
 
@@ -80,6 +81,7 @@ def world(db):
     db.subscribe({'stream_name': 'gold', 'nostr_pubkey': OTHER}, RELAY)
     db.add_derived(KM, 'km_moved', [{'stream_name': LOC, 'provider_pubkey': INGEST}], {}, 'default', ME)
     db.add_publication('lunch', privacy='private')
+    db.add_derived(MEALS, 'km_moved', [{'stream_name': 'lunch', 'provider_pubkey': ME}], {}, 'default', ME)
     for at in (NOW - 3 * DAY, NOW - DAY, NOW - 60):
         assert point(db, LOC, INGEST, at)
         assert point(db, OLD_LOC, OLD_KEY, at)
@@ -92,6 +94,9 @@ def world(db):
     assert point(db, KM, ME, midnight, 4.5)
     db.save_prediction(KM, ME, '5.1', observed_at=midnight)
     db.set_derived_cursor(KM, midnight)
+    assert point(db, MEALS, ME, midnight, 3)
+    db.save_prediction(MEALS, ME, '2', observed_at=midnight)
+    db.set_derived_cursor(MEALS, midnight)
 
 
 def held(db, providers_and_streams=None):
@@ -104,6 +109,12 @@ def held(db, providers_and_streams=None):
 
 
 NOTHING = {'observations': [], 'predictions': []}
+
+
+def keeps_freed_bytes(db):
+    """This box's SQLite zeroes what it frees (SECURE_DELETE) and not every build does: without it here, so the bytes
+    are the Wipe's own doing."""
+    db._get_conn().execute('PRAGMA secure_delete = OFF')
 
 
 def files(db):
@@ -184,6 +195,84 @@ def test_download_is_one_file_of_every_point_the_place_names_and_the_kilometres(
     assert b'burrito' not in r.get_data() and b'gold' not in r.get_data()
 
 
+def test_download_is_sent_a_page_at_a_time_as_it_is_read(neuron, browser, monkeypatch):
+    world(neuron.networkDB)
+    monkeypatch.setattr(holding, 'PAGE', 2, raising=False)
+    read, real = [], holding.stored_value
+    monkeypatch.setattr(holding, 'stored_value', lambda raw: read.append(1) or real(raw))
+    r = browser.get('/api/my-life/location', buffered=False)
+    begun = len(read)
+    body = b''.join(r.response)
+    assert r.status_code == 200
+    assert begun <= 3 < len(read)                      # the kilometres' one day and at most a page, of seven points
+    assert body.decode() == json.dumps(json.loads(body), indent=1)
+
+
+def test_download_has_every_point_once_and_in_order_across_pages(neuron, browser, monkeypatch):
+    db = neuron.networkDB
+    db.set_meta(ingest.META_PUBKEY, INGEST)
+    db.subscribe({'stream_name': LOC, 'nostr_pubkey': INGEST, 'privacy': 'private'}, RELAY)
+    monkeypatch.setattr(holding, 'PAGE', 2, raising=False)
+
+    def got():
+        body = browser.get('/api/my-life/location').get_data()
+        assert body.decode() == json.dumps(json.loads(body), indent=1)
+        return json.loads(body)
+
+    assert got() == {'streams': [], 'place_names': [], 'daily_kilometres': []}
+    for n, at in enumerate((None, NOW, NOW, None, NOW - DAY, None, NOW, NOW + 1, NOW)):
+        assert db.save_observation(LOC, INGEST, json.dumps({'n': n}), observed_at=at)
+    assert [p['value']['n'] for p in got()['streams'][0]['points']] == [0, 3, 5, 4, 1, 2, 6, 8, 7]
+
+
+def test_a_page_of_the_download_is_read_off_the_index_and_never_sorted(tmp_path, monkeypatch):
+    db = NetworkDB(str(tmp_path / 'network.db'))
+    for at in (None, None, NOW, NOW, NOW + 1):
+        db.save_observation(LOC, INGEST, 'v', observed_at=at)
+    real, seen = sqlite3.connect, []
+
+    def traced(*a, **k):
+        conn = real(*a, **k)
+        conn.set_trace_callback(seen.append)
+        return conn
+
+    monkeypatch.setattr(network_db.sqlite3, 'connect', traced)
+    assert [len(rows) for _, rows in db.observation_pages([(LOC, INGEST)], 1)] == [1] * 5
+    reads = [sql for sql in seen if sql.lstrip().startswith('SELECT')]
+    assert reads
+    for sql in reads:
+        plan = [r[3] for r in db._get_conn().execute('EXPLAIN QUERY PLAN ' + sql)]
+        assert [p for p in plan if 'idx_obs_observed' in p], (sql, plan)
+        assert not [p for p in plan if 'TEMP B-TREE' in p], (sql, plan)
+
+
+def test_a_wipe_while_a_download_is_being_sent_loses_none_of_the_file(neuron, parts, browser, monkeypatch):
+    monkeypatch.setattr(network_db, 'SQLITE_BUSY_TIMEOUT_MS', 100)
+    db = neuron.networkDB = NetworkDB(neuron.networkDB._db_path + '.2')
+    world(db)
+    monkeypatch.setattr(holding, 'PAGE', 2, raising=False)
+    r = browser.get('/api/my-life/location', buffered=False)
+    sending = iter(r.response)
+    body = next(sending) + next(sending)               # the first page is on its way
+    w = wipe(browser)
+    body += b''.join(sending)
+    assert {s['stream']: len(s['points']) for s in json.loads(body)['streams']} == {LOC: 4, OLD_LOC: 3}
+    assert w.status_code == 500 and w.get_json() == {'error': 'Not wiped: the database is in use. Press Wipe again.'}
+    assert wipe(browser).status_code == 200 and held(db) == NOTHING and str(LAT).encode() not in files(db)
+
+
+def test_a_download_given_up_halfway_holds_nothing_back(neuron, parts, browser, monkeypatch):
+    monkeypatch.setattr(network_db, 'SQLITE_BUSY_TIMEOUT_MS', 100)
+    db = neuron.networkDB = NetworkDB(neuron.networkDB._db_path + '.2')
+    world(db)
+    monkeypatch.setattr(holding, 'PAGE', 2, raising=False)
+    r = browser.get('/api/my-life/location', buffered=False)
+    sending = iter(r.response)
+    next(sending), next(sending)
+    r.close()
+    assert wipe(browser).status_code == 200 and held(db) == NOTHING
+
+
 @pytest.mark.parametrize('method, path', [('get', '/api/my-life/location'), ('post', '/api/my-life/location/wipe')])
 def test_the_agents_token_neither_downloads_nor_wipes(neuron, parts, agent, token, method, path):
     world(neuron.networkDB)
@@ -197,6 +286,7 @@ def test_the_agents_token_neither_downloads_nor_wipes(neuron, parts, agent, toke
 
 def test_wipe_deletes_the_five(neuron, parts, browser):
     db = neuron.networkDB
+    keeps_freed_bytes(db)
     world(db)
     db.set_meta('place_names', json.dumps([{'lat': LAT, 'lon': -0.1, 'name': 'Renamed since'}]))
     assert PLACE.encode() in files(db) and str(LAT).encode() in files(db)      # there to be deleted
@@ -252,9 +342,8 @@ def test_the_mark_is_the_later_of_now_and_the_newest_point_at_most_a_day_ahead(n
     db.subscribe({'stream_name': LOC, 'nostr_pubkey': INGEST, 'privacy': 'private'}, RELAY)
     point(db, LOC, INGEST, newest)
     assert wipe(browser).status_code == 200 and held(db) == NOTHING
+    assert wipe(browser).status_code == 200            # again, with no point left to say how far ahead the phone was
     assert not point(db, LOC, INGEST, mark) and point(db, LOC, INGEST, mark + 1)
-    assert wipe(browser).status_code == 200                    # a second wipe never lowers the mark
-    assert not point(db, LOC, INGEST, mark)
 
 
 def test_the_km_stream_starts_again_at_the_next_whole_day(neuron, parts, browser):
@@ -320,10 +409,11 @@ def test_the_rest_stays_as_it_was(neuron, parts, browser):
         return {t: [tuple(r) for r in conn.execute(f'SELECT * FROM {t} ORDER BY rowid')]
                 for t in ('subscriptions', 'publications', 'derived_inputs', 'relays')}
 
-    before, others = kept(), held(db, 'others')
+    before, others, meals = kept(), held(db, 'others'), db.get_derived(MEALS)
     assert others['observations'] and others['predictions']
+    assert MEALS in {r[1] for r in others['observations']} & {r[1] for r in others['predictions']}
     assert wipe(browser).status_code == 200
-    assert kept() == before and held(db, 'others') == others
+    assert kept() == before and held(db, 'others') == others and db.get_derived(MEALS) == meals
     assert [db.get_meta(k) for k in (ingest.META_PUBKEY, ingest.META_COUNTER, 'owner_tz')] == [INGEST, '17', 'UTC']
     assert db.get_derived(KM)['active']
 
@@ -362,18 +452,43 @@ def test_a_wipe_cut_off_is_finished_by_the_next(neuron, parts, browser, monkeypa
 @pytest.mark.parametrize('part, error, said', [
     ('forget', RuntimeError('the model is stuck'), 'the model is stuck'),
     ('delete_events', RuntimeError('strfry said no'), 'strfry said no'),
-    ('scrub', sqlite3.OperationalError('database or disk is full'), 'disk is short')])
+    ('scrub', sqlite3.OperationalError('database or disk is full'), 'disk is short'),
+    ('wipe_streams', sqlite3.OperationalError('database or disk is full'), 'disk is short'),
+    ('get_all_derived', sqlite3.DatabaseError('database disk image is malformed'), 'malformed')])
 def test_a_part_that_fails_is_said_and_never_wiped(neuron, parts, browser, monkeypatch, part, error, said):
     world(neuron.networkDB)
 
     def fail(*a, **k):
         raise error
 
-    monkeypatch.setattr(NetworkDB if part == 'scrub' else parts, part, fail)
+    monkeypatch.setattr(parts if hasattr(parts, part) else NetworkDB, part, fail)
     r = wipe(browser)
     assert r.status_code == 500 and 'success' not in r.get_json()
     assert r.get_json()['error'].startswith('Not wiped: ') and said in r.get_json()['error']
     assert r.get_json()['error'].endswith('Press Wipe again.')
+
+
+def test_no_ai_engine_is_said_and_never_wiped(neuron, parts, browser):
+    world(neuron.networkDB)
+    neuron.aiengine, neuron.ensureEngine = None, lambda: None
+    r = wipe(browser)
+    assert r.status_code == 500
+    assert r.get_json() == {'error': 'Not wiped: the AI engine did not start. Press Wipe again.'}
+
+
+def test_a_database_another_is_writing_is_not_wiped_and_says_so(neuron, parts, browser, monkeypatch):
+    monkeypatch.setattr(network_db, 'SQLITE_BUSY_TIMEOUT_MS', 100)
+    db = neuron.networkDB = NetworkDB(neuron.networkDB._db_path + '.2')
+    world(db)
+    before = held(db)
+    writer = sqlite3.connect(db._db_path)
+    writer.execute('BEGIN IMMEDIATE')                  # the Wipe's first step cannot begin
+    r = wipe(browser)
+    assert r.status_code == 500
+    assert r.get_json() == {'error': 'Not wiped: database is locked. Press Wipe again.'}
+    writer.rollback()
+    assert held(db) == before
+    assert wipe(browser).status_code == 200 and held(db) == NOTHING
 
 
 def test_a_database_held_open_by_another_is_not_wiped(neuron, parts, browser, monkeypatch):

@@ -7,12 +7,11 @@ record over the pairs (skill against repeating the last value), are web/own.py's
 reads it (`readable`); the template places them. A phone's location stream has its places instead (satorineuron.places):
 where the person is, where they will be today and tomorrow, and how those forecasts did.
 """
-import json
 import logging
 import math
 import time
 
-from flask import Blueprint, jsonify, make_response, render_template, request
+from flask import Blueprint, Response, jsonify, render_template, request
 
 from satorineuron import derived, ingest, places
 from satorineuron.network_db import stored_value
@@ -295,8 +294,7 @@ def location_file():
     startup = routes.get_startup()
     if startup is None:
         return jsonify({'error': 'The neuron has not started yet; try again in a minute.'}), 503
-    response = make_response(json.dumps(holding.export(startup.networkDB, startup.nostrPubkey), indent=1))
-    response.mimetype = 'application/json'
+    response = Response(holding.export(startup.networkDB, startup.nostrPubkey), mimetype='application/json')
     day = time.strftime('%Y-%m-%d', time.gmtime())
     response.headers['Content-Disposition'] = f'attachment; filename="phone-location-{day}.json"'
     response.headers['Cache-Control'] = 'no-store'

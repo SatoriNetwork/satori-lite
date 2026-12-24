@@ -1,6 +1,7 @@
 """What a neuron holds of its person's phones, given to them as one file (Download) or deleted (Wipe): every point and
 event Ingest signed, what was made from them (km a day, each forecast, the models that read them), the names of their
 places, and Ingest's events on the neuron's own relay. The pairing, the stream names and the time zone stay."""
+import json
 import math
 import sqlite3
 import time
@@ -10,6 +11,9 @@ from ..derived.windows import next_boundary
 from ..network_db import stored_value
 from ..relay_ids import relay_stream_ids
 from .life import NAMES, _names
+
+
+PAGE = 5000        # how many points a Download reads and sends at once
 
 
 class NotWiped(Exception):
@@ -44,15 +48,10 @@ def holds(db):
 
 
 def export(db, me):
-    """Every point held from the phones, as sent, with the places' names and the daily kilometres."""
-    streams, kilometres = [], []
-    for row in sorted(_phone_rows(db), key=lambda r: r["stream_name"]):
-        held = db.get_observations(row["stream_name"], row["provider_pubkey"], limit=-1)
-        points = [{"observed_at": o["observed_at"], "received_at": o["received_at"], "value": stored_value(o["value"])}
-                  for o in sorted(held, key=lambda o: (o["observed_at"] or 0, o["id"]))]
-        if points:
-            streams.append({"stream": row["stream_name"], "points": points})
-    made = wiped_streams(db, me)
+    """Every point held from the phones, as sent, with the places' names and the daily kilometres: the text of one JSON
+    file, as json.dumps(..., indent=1) writes it, given a page of points at a time, so that what a Download takes in
+    memory does not grow with what is held."""
+    made, kilometres = wiped_streams(db, me), []
     for row in db.get_all_derived():
         name, provider = row["stream_name"], row["provider_pubkey"]
         if row["transform"] == "km_moved" and (name, provider) in made:
@@ -61,23 +60,39 @@ def export(db, me):
                     for at, raw in db.observed_range(name, provider)]
             if days:
                 kilometres.append({"stream": name, "days": days})
-    return {"streams": streams, "place_names": _names(db), "daily_kilometres": kilometres}
+    rest = json.dumps({"place_names": _names(db), "daily_kilometres": kilometres}, indent=1)
+    yield '{\n "streams": ['
+    streams = [(row["stream_name"], row["provider_pubkey"])
+               for row in sorted(_phone_rows(db), key=lambda r: r["stream_name"])]
+    last = None                 # the stream being written: one with no point is not in the file
+    for stream, rows in db.observation_pages(streams, PAGE):
+        points = ",\n".join("    " + json.dumps(
+            {"observed_at": o["observed_at"], "received_at": o["received_at"], "value": stored_value(o["value"])},
+            indent=1).replace("\n", "\n    ") for o in rows)         # the only bare newlines are indent's
+        if stream == last:
+            yield ",\n" + points
+        else:
+            yield (("\n   ]\n  }," if last else "") + '\n  {\n   "stream": ' + json.dumps(stream[0])
+                   + ',\n   "points": [\n' + points)
+            last = stream
+    yield ("\n   ]\n  }\n ]" if last else "]") + "," + rest[1:]
 
 
 def wipe(startup):
     """Delete all of it. Every step can run again and finds its work without what an earlier one deleted, so a Wipe cut
-    off is finished by the next. NotWiped when a part did not finish."""
-    db, me = startup.networkDB, startup.nostrPubkey
-    keys, made = ingest.ingest_pubkeys(db), wiped_streams(db, me)
-    now = int(time.time())
-    # A point dated at or before the mark is never saved again. A phone's clock may run ahead of this one's: the newest
-    # point held counts, at most a day ahead.
-    mark = max(int(db.get_meta(db.WIPED_AT) or 0), min(max(now, math.ceil(db.newest_observed(keys) or 0)), now + 86400))
-    # A derived stream starts again at the first whole day after the mark.
-    cursors = [(next_boundary(mark, derived.rules(db, name)["tz"]), name)
-               for name, _ in made if derived.rules(db, name)]
-    db.wipe_streams(keys, made, mark, cursors, forget_meta=[NAMES])
+    off is finished by the next. NotWiped, with words for the person, whatever did not finish."""
     try:
+        db, me = startup.networkDB, startup.nostrPubkey
+        keys, made = ingest.ingest_pubkeys(db), wiped_streams(db, me)
+        now = int(time.time())
+        # A point dated at or before the mark is never saved again. A phone's clock may run ahead of this one's: the
+        # newest point held counts, at most a day ahead.
+        mark = max(int(db.get_meta(db.WIPED_AT) or 0),
+                   min(max(now, math.ceil(db.newest_observed(keys) or 0)), now + 86400))
+        # A derived stream starts again at the first whole day after the mark.
+        cursors = [(next_boundary(mark, derived.rules(db, name)["tz"]), name)
+                   for name, _ in made if derived.rules(db, name)]
+        db.wipe_streams(keys, made, mark, cursors, forget_meta=[NAMES])
         db.scrub()
         streams = [(r["stream_name"], r["provider_pubkey"]) for r in _phone_rows(db)] + sorted(made)
         if streams:

@@ -890,18 +890,20 @@ class StreamModel:
             warning(f"The default model did not train for {self.streamUuid[:8]}: {e}")
             fallback = None
         with self._modelLock:
+            if self.retired:
+                return
             self._passedCheck = type(model) if passed else None
             self._checkedRange = model.missRange if passed else None
             self.fallback = fallback or self.fallback
-        try:
-            path = self._passedPath(type(model))
-            if passed:
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                open(path, 'w').close()
-            elif os.path.isfile(path):
-                os.remove(path)
-        except OSError as e:
-            warning(f"Could not keep the check's verdict for {self.streamUuid[:8]}: {e}")
+            try:
+                path = self._passedPath(type(model))
+                if passed:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    open(path, 'w').close()
+                elif os.path.isfile(path):
+                    os.remove(path)
+            except OSError as e:
+                warning(f"Could not keep the check's verdict for {self.streamUuid[:8]}: {e}")
         info(
             f"Stream {self.streamUuid[:8]}: {type(model).__name__} "
             + ("beat the last value on the stream's past and is used" if passed
@@ -933,7 +935,8 @@ class StreamModel:
         or raised, the model was not saved) is tried again at the next turn.
         """
         with self._modelLock:
-            if len(self.data) == 0:
+            # A Wipe may have come since the turn's own look, and took this lock to say so.
+            if len(self.data) == 0 or self.retired:
                 return True
 
             self.chooseAdapter(inplace=True)

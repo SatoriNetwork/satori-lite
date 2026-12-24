@@ -763,6 +763,24 @@ class NetworkDB:
         """, (stream_name, provider_pubkey, limit)).fetchall()
         return [dict(r) for r in rows]
 
+    def observation_pages(self, streams, size: int):
+        """(stream, rows) for every observation of `streams` [(stream_name, provider_pubkey)], one stream after the other
+        and each oldest first by observed_at (the undated before all), at most `size` rows at a time: a Download at any
+        size. All of it is read as the database was at the first page, through a connection of its own, so what a Wipe
+        deletes while it is being sent is still in it, and that Wipe says it did not finish (scrub)."""
+        conn = sqlite3.connect(self._db_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute('BEGIN')
+            for stream in streams:
+                found = conn.execute(
+                    "SELECT observed_at, received_at, value FROM observations "
+                    "WHERE stream_name = ? AND provider_pubkey = ? ORDER BY observed_at, id", stream)
+                while rows := found.fetchmany(size):        # off idx_obs_observed: never all of them in memory
+                    yield stream, rows
+        finally:
+            conn.close()
+
     def last_observation_time(self, stream_name: str,
                               provider_pubkey: str) -> int | None:
         """Get the timestamp of the last received observation for a stream."""

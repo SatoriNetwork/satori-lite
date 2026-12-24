@@ -71,6 +71,8 @@ observations: + INDEX idx_obs_observed (stream_name, provider_pubkey, observed_a
 - Inputs are a child table, not JSON, so "which derived streams read this stream" and the privacy rule are one query.
 
 Window state is only `cursor`. Nothing about an open window is kept anywhere, so a restart loses nothing.
+A Wipe of the phone's location (`places/holding.py`) sets the cursor of each stream made from it to the first local
+midnight after its mark, and no value dated at or before the mark is saved again.
 
 ### NetworkDB
 
