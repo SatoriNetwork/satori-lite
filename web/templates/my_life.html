@@ -146,7 +146,7 @@
             Without the phone, <a href="{{ url_for('p2p_page') }}">New code</a> cuts off every phone set up before.</div>
         </div>
         <div class="col-md-4">
-          <a class="bnt-btn mb-2" href="{{ url_for('my_life.location_file') }}" download>
+          <a class="bnt-btn mb-2" href="{{ url_for('my_life.location_file') }}">
             <i class="material-icons align-middle">download</i>
             Download
           </a>
@@ -157,6 +157,7 @@
             <i class="material-icons align-middle">delete_forever</i>
             Wipe
           </button>
+          <div id="wipeSaid" aria-live="polite"></div>
           <div class="small">Deletes them from this neuron. A relay keeps each phone's newest point, encrypted so only this
             neuron and our server can read it, until a newer one replaces it.</div>
         </div>
@@ -175,12 +176,15 @@ function esc(s) {
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
-function showAlert(msg, type='danger') {
-  document.getElementById('alertArea').innerHTML =
+// At the top of the page, or in `area`: an answer stands where the person who asked for it is looking.
+function showAlert(msg, type='danger', area='alertArea') {
+  const at = document.getElementById(area);
+  at.innerHTML =
     `<div class="alert alert-${type} alert-dismissible fade show" role="alert">
       ${esc(msg)}
       <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
     </div>`;
+  if (area !== 'alertArea') at.scrollIntoView({block: 'nearest'});  // under its button, which may be the last thing on screen
 }
 
 function timeText(at) {
@@ -221,7 +225,7 @@ function placesNext(p) {
       <div class="ml-sub">${esc(whenText(v, p.tz, here))}, ${Math.round(v.chance * 100)}% likely</div></div>`;
   }).join('') || '<div class="ml-sub">No place is likely enough to say</div>');
   return `<div class="col-md-4"><div class="ml-label d-md-none">Next prediction</div>
-    ${day('Today', p.today)}${day('Tomorrow', p.tomorrow)}</div>`;
+    ${p.today ? day('Today', p.today) : ''}${day('Tomorrow', p.tomorrow)}</div>`;
 }
 
 // Where they are, from a phone's location: the place and since when, with its newest point under it.
@@ -238,7 +242,7 @@ const placesOpen = new Set();                 // the streams whose places are un
 function placesList(s) {
   const rows = s.places.places.map((p) => `<div class="ml-place" data-lat="${p.lat}" data-lon="${p.lon}">
     <div><span class="ml-name">${esc(p.name)}</span>
-      <div class="ml-sub">${p.visits} ${p.visits === 1 ? 'visit' : 'visits'}, last ${esc(timeText(p.last))}, at ${p.lat}, ${p.lon}</div></div>
+      <div class="ml-sub">${p.visits} ${p.visits === 1 ? 'visit' : 'visits'}, last ${esc(timeText(p.last))}, at ${esc(p.where)}</div></div>
     <button class="bnt-btn" onclick="renamePlace(this)">Rename</button>
   </div>`);
   return rows.length ? `<details class="ml-places" data-stream="${esc(s.stream)}" ${placesOpen.has(s.stream) ? 'open' : ''}
@@ -270,7 +274,7 @@ function renamePlace(button) {
 async function wipeLocation(button) {
   if (!confirm('Wipe all phone location from this neuron? This cannot be undone. A phone still sending goes on adding points.')) return;
   button.disabled = true;
-  showAlert('Wiping… this can take a minute. Leave the page open.', 'info');
+  showAlert('Wiping… this can take a minute. Leave the page open.', 'info', 'wipeSaid');
   let said, type = 'danger';
   try {
     const resp = await fetch('/api/my-life/location/wipe', {method: 'POST',
@@ -281,7 +285,7 @@ async function wipeLocation(button) {
     said = 'The Wipe may not have finished: press Wipe again. (' + err + ')';
   }
   await loadStreams();
-  showAlert(said, type);
+  showAlert(said, type, 'wipeSaid');
   button.disabled = false;
 }
 

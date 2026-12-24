@@ -1038,7 +1038,17 @@ def test_a_phones_location_shows_where_its_person_is_and_will_be(phone, browser)
     assert [(p['name'], p['visits']) for p in card['places']['places']] == [('Home', 3), ('Place 2', 2)]
     assert [v['name'] for v in card['places']['tomorrow']] == ['Home', 'Place 2', 'Home']
     assert 'visits' not in card['places']
+    home = card['places']['places'][0]                    # where they are: its coordinates read as the Latest line's
+    assert home['where'] == '35.6000 N, 139.7000 E' and card['latest']['text'].startswith(home['where'])
     assert streams(browser)[LOC]['accuracy']['headline'].endswith('% of hours right')
+
+
+@pytest.mark.parametrize('hour, left', [(22.9, True), (23, False), (23.9, False)])
+def test_today_is_nothing_to_say_once_no_hour_of_it_is_left(phone, browser, monkeypatch, hour, left):
+    now = epoch(2026, 12, 16, tz='Asia/Tokyo') + round(hour * 3600)
+    monkeypatch.setattr('web.my_life.time', SimpleNamespace(time=lambda: now))
+    today = streams(browser)[LOC]['places']['today']
+    assert isinstance(today, list) if left else today is None
 
 
 def test_only_a_phones_location_has_places(neuron, browser):
@@ -1102,7 +1112,8 @@ def a_phone(**over):
             {'place': 0, 'name': '<b>Home</b>', 'start': tokyo(17, 0), 'end': tokyo(17, 8), 'chance': 0.914},
             {'place': 1, 'name': 'Work', 'start': tokyo(17, 9), 'end': tokyo(17, 17), 'chance': 0.61},
             {'place': 0, 'name': '<b>Home</b>', 'start': tokyo(17, 18), 'end': tokyo(18, 0), 'chance': 0.8}],
-        'places': [{'place': 0, 'name': '<b>Home</b>', 'lat': 35.6, 'lon': 139.7, 'visits': 1, 'last': 9}], **over})
+        'places': [{'place': 0, 'name': '<b>Home</b>', 'lat': 35.6, 'lon': 139.7, 'where': '35.6000 N, 139.7000 E',
+                    'visits': 1, 'last': 9}], **over})
 
 
 def words(html):
@@ -1118,8 +1129,16 @@ def test_the_card_of_a_phone_says_where_and_when_in_the_persons_own_hours():
     assert 'Latest <b>Home</b> Since T5 the point, T7' in shown
     assert re.search(r'Today No place is likely enough to say Tomorrow <b>Home</b> Until 0?8:00( AM)?, 91% likely '
                      r'Work 0?9:00( AM)? to (17:00|0?5:00 PM), 61% likely <b>Home</b> From (18:00|0?6:00 PM), 80% likely', shown)
-    assert '1 place <b>Home</b> 1 visit, last T9, at 35.6, 139.7 Rename' in shown
+    assert '1 place <b>Home</b> 1 visit, last T9, at 35.6000 N, 139.7000 E Rename' in shown
     assert 'Not predicted' not in shown
+
+
+@needs_node
+def test_the_card_of_a_phone_has_no_today_once_no_hour_of_it_is_left():
+    page = (TEMPLATES / 'my_life.html').read_text()
+    shown = words(render(page, a_phone(today=None)))
+    assert 'Today' not in shown and 'No place is likely enough to say' not in shown
+    assert 'Tomorrow <b>Home</b>' in shown
 
 
 @needs_node

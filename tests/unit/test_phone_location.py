@@ -175,6 +175,39 @@ def test_the_page_shows_the_block_as_the_data_says(browser):
         assert json.loads(done.stdout) == shown, done.stderr
 
 
+def test_the_download_is_a_plain_link_and_the_route_names_the_file(browser):
+    """Behind a certificate warning clicked through, as a neuron's own certificate is met, Chrome fails a link that has
+    `download` ('Failed - Network error') and saves the same answer of a plain one."""
+    page = browser.get('/my-life').get_data(as_text=True)
+    [link] = re.findall(r'<a [^>]*href="/api/my-life/location"[^>]*>', page)
+    assert not re.search(r'\sdownload\b', link)
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason="no node here to run the page's function")
+def test_the_wipes_answer_is_said_at_its_button_and_nowhere_else(browser):
+    page = browser.get('/my-life').get_data(as_text=True)
+    assert re.search(r'id="wipeBtn"(?:(?!</button>).)*</button>\s*<div id="wipeSaid"', page, re.S)
+    for answer, said in (
+            ('({json: async () => ({success: true})})', 'Wiped.'),
+            ('({json: async () => ({error: "Not wiped: the disk is short. Press Wipe again."})})',
+             'Not wiped: the disk is short. Press Wipe again.'),
+            ('Promise.reject("gone")', 'The Wipe may not have finished: press Wipe again. (gone)')):
+        script = f'''const els = {{}}; const seen = [];
+            const el = (id) => els[id] ||= {{innerHTML: '', scrollIntoView: () => seen.push('shown ' + id)}};
+            const document = {{getElementById: el}}; const confirm = () => true; const loadStreams = async () => {{}};
+            const fetch = () => {{ seen.push(el('wipeSaid').innerHTML); return {answer}; }};
+            {function_source(page, 'esc')}
+            {function_source(page, 'showAlert')}
+            {function_source(page, 'wipeLocation')}
+            wipeLocation({{}}).then(() => console.log(JSON.stringify([seen, el('wipeSaid').innerHTML,
+                el('alertArea').innerHTML])));'''
+        done = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        (first, while_asking, last), after, top = json.loads(done.stdout)
+        assert 'Wiping…' in while_asking and said in after and top == ''
+        assert first == last == 'shown wipeSaid'              # each answer is brought on screen
+
+
 # ── 2. Download ─────────────────────────────────────────────────────
 
 def test_download_is_one_file_of_every_point_the_place_names_and_the_kilometres(neuron, browser):

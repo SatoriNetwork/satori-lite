@@ -142,13 +142,19 @@ def _visits_of(chance, slots):
     return [Expected(place, start, end, sum(c) / len(c)) for place, start, end, c in runs]
 
 
+def left_today(now: int, tz: str) -> list:
+    """The hours of today still to begin on the clocks of zone `tz`, [(hour, start, end)]: none from 23:00 on."""
+    today = datetime.fromtimestamp(now, ZoneInfo(tz)).date()
+    return [s for s in hours(today, tz) if s[1] > now]
+
+
 def expect(visits: List[Visit], now: int, tz: str) -> Tuple[List[Expected], List[Expected]]:
     """The visits to expect in what is left of today after this hour, and tomorrow, on the clocks of zone `tz`."""
     spans, seen = _spans(visits, now), by_hour(visits, now, tz)
     here = datetime.fromtimestamp(now, ZoneInfo(tz))
     today, at = here.date(), (here.date(), here.hour, spans[-1][2] if spans and spans[-1][1] == now else None)
     tomorrow = today + timedelta(days=1)
-    return (_visits_of(chances(seen, today, at), [s for s in hours(today, tz) if s[1] > now]),
+    return (_visits_of(chances(seen, today, at), left_today(now, tz)),
             _visits_of(chances(seen, tomorrow, at), hours(tomorrow, tz)))
 
 

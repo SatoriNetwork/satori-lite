@@ -57,12 +57,17 @@ def _piece(value):
     return None
 
 
+def coordinates(lat, lon):
+    """'51.5000 N, 0.1000 W', as every place on the page reads."""
+    return f'{abs(lat):.4f} {"N" if lat >= 0 else "S"}, {abs(lon):.4f} {"E" if lon >= 0 else "W"}'
+
+
 def _place(point):
     """A location as words: '51.5000 N, 0.1000 W · battery 81%, charging · wifi', or None when it has no place."""
     lat, lon = point.get('lat'), point.get('lon')
     if not (own.is_number(lat) and own.is_number(lon)):
         return None
-    parts = [f'{abs(lat):.4f} {"N" if lat >= 0 else "S"}, {abs(lon):.4f} {"E" if lon >= 0 else "W"}']
+    parts = [coordinates(lat, lon)]
     battery = []
     if own.is_number(point.get('batt')):
         battery.append(f'battery {figure(point["batt"], 3)}%')
@@ -229,8 +234,13 @@ def _entry(startup, stream):
         latest['day'] = derived.day_of(latest['at'], rules['tz'])
     where = None
     if places.is_location(name, provider, ingest.ingest_pubkey(db)):
-        where = places.life(db, name, provider, int(time.time()))
+        now = int(time.time())
+        where = places.life(db, name, provider, now)
         del where['visits']                               # the page says each place's last, the agent's route has them all
+        for place in where['places']:
+            place['where'] = coordinates(place['lat'], place['lon'])
+        if not places.left_today(now, where['tz']):
+            where['today'] = None                         # none of today is left to say anything of
     pairs, record = own.prediction_record(db, name, provider) if predicted else ([], None)
     open_one = pairs[0] if pairs and pairs[0]['actual'] is None else None
     return {'stream': name, 'provider': provider, 'predicted': predicted, 'latest': latest,
