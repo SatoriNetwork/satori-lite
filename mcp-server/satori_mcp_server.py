@@ -404,9 +404,10 @@ async def places(
     """Where the person is, was and will be, from their phone's location. now: the place they are at and since when, or
     moving, or unknown (not heard from for days). today and tomorrow: the visits to expect, each with its chance (0 to 1);
     an hour with no place at a chance of 0.5 or more is left out, so a gap means not sure. skill: the share of past hours
-    those forecasts had right, beside guessing the place of a day before (yesterday). places: each place by the name the
-    person gave it, or Home, or Place N while it has none. visits: where they stayed 20 minutes or more, newest first.
-    Times are seconds since 1970; tz is the zone their days are cut in."""
+    those forecasts had right, beside guessing the place of a day before (yesterday) and of the same weekday a week before
+    (week, null in the first week). places: each place by the name the person gave it, or Home, or Place N while it has
+    none. visits: where they stayed 20 minutes or more, newest first. Times are seconds since 1970; tz is the zone their
+    days are cut in."""
     return await asyncio.to_thread(_ask, "GET", "/api/own/places", params={"stream": stream, "limit": limit, "before": before})
 
 

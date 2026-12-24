@@ -69,4 +69,5 @@ def life(db, stream, provider, now):
             "places": [{"place": p.number, "name": called[p.number], "lat": round(p.lat, 5), "lon": round(p.lon, 5),
                         "visits": sum(s["place"] == p.number for s in stays),
                         "last": next(s["end"] or now for s in reversed(stays) if s["place"] == p.number)} for p in places],
-            "skill": done and {"right": round(done.right, 3), "yesterday": round(done.yesterday, 3), "hours": done.hours}}
+            "skill": done and {"right": round(done.right, 3), "yesterday": round(done.yesterday, 3),
+                               "week": done.week and round(done.week, 3), "hours": done.hours}}

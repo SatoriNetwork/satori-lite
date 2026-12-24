@@ -66,6 +66,7 @@ def test_where_they_are_were_and_will_be_in_their_own_days(db):
         {"place": 0, "name": "Home", "lat": 35.6, "lon": 139.7, "visits": 11, "last": now},
         {"place": 1, "name": "Place 2", "lat": 35.68, "lon": 139.76, "visits": 10, "last": utc(11, 17)}]
     assert got["skill"]["hours"] == 12 * 24 and got["skill"]["right"] > got["skill"]["yesterday"]
+    assert set(got["skill"]) == {"right", "yesterday", "week", "hours"} and 0 <= got["skill"]["week"] <= 1
     json.dumps(got)
 
 

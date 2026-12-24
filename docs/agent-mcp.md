@@ -153,8 +153,9 @@ gave their places on My life, which shows the same.
   first place.
 - `today` (what is left after this hour) and `tomorrow`: `[{place, name, start, end, chance}]`, whole hours in `tz`.
   An hour with no place at a chance of 0.5 or more is left out.
-- `skill`: `{right, yesterday, hours}`, the share of hours the forecast made at each midnight of the last 28 days had right,
-  beside the place of a day before; `null` until there are two whole days.
+- `skill`: `{right, yesterday, week, hours}`, the share of hours the forecast made at each midnight of the last 28 days had
+  right, beside the place of a day before (`yesterday`) and of the same weekday a week before (`week`: over those of the
+  hours that have one, `null` until one has); `null` until there are two whole days.
 - `places`: `[{place, name, lat, lon, visits, last}]`; `visits`: `[{place, name, start, end}]`, newest first, `limit` and
   `before` (a visit's start) as in history; `end` is `null` for the one that goes on.
 

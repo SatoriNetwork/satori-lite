@@ -1195,12 +1195,19 @@ def test_naming_a_place_needs_the_login(agent, phone):
 
 @pytest.mark.parametrize('skill, state, headline, detail', [
     (None, 'too_few', 'No forecast is scored yet', 'The first is after two whole days of places'),
-    ({'right': 0.764, 'yesterday': 0.7, 'hours': 55}, 'closer', '76% of hours right',
+    ({'right': 0.764, 'yesterday': 0.7, 'week': None, 'hours': 55}, 'closer', '76% of hours right',
      'Guessing the place of a day before: 70% (55 hours, up to 28 days)'),
-    ({'right': 0.5, 'yesterday': 0.6, 'hours': 48}, 'further', '50% of hours right',
+    ({'right': 0.5, 'yesterday': 0.6, 'week': None, 'hours': 48}, 'further', '50% of hours right',
      'Guessing the place of a day before: 60% (48 hours, up to 28 days)'),
-    ({'right': 0.501, 'yesterday': 0.5, 'hours': 48}, 'as_close', '50% of hours right',
-     'Guessing the place of a day before: 50% (48 hours, up to 28 days)')])
+    ({'right': 0.501, 'yesterday': 0.5, 'week': None, 'hours': 48}, 'as_close', '50% of hours right',
+     'Guessing the place of a day before: 50% (48 hours, up to 28 days)'),
+    # The same weekday a week before is the harder guess after a weekend: the forecast is held to the better of the two.
+    ({'right': 0.78, 'yesterday': 0.64, 'week': 0.7, 'hours': 600}, 'closer', '78% of hours right',
+     'Guessing the place of a day before: 64% (600 hours, up to 28 days), of a week before: 70%'),
+    ({'right': 0.78, 'yesterday': 0.64, 'week': 0.81, 'hours': 600}, 'further', '78% of hours right',
+     'Guessing the place of a day before: 64% (600 hours, up to 28 days), of a week before: 81%'),
+    ({'right': 0.78, 'yesterday': 0.64, 'week': 0.784, 'hours': 600}, 'as_close', '78% of hours right',
+     'Guessing the place of a day before: 64% (600 hours, up to 28 days), of a week before: 78%')])
 def test_how_the_forecasts_of_places_did_in_words(skill, state, headline, detail):
     from web.my_life import places_accuracy_words
     said = places_accuracy_words(skill)

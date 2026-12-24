@@ -141,12 +141,21 @@ def test_its_skill_beats_yesterdays_hours_where_the_weekday_matters():
     assert got.hours == 28 * 24
     # Yesterday's place is wrong on Saturdays, Sundays and Mondays; the weekday's own is wrong on none of them.
     assert got.right > 0.99 > 0.9 > got.yesterday
+    assert got.week == 1.0  # the same weekday a week before is the guess a person would make, and here never wrong
 
 
 def test_its_skill_reads_only_whole_days_with_a_day_before():
     now = utc(MONDAY + timedelta(2), 12)
     got = skill(lived(MONDAY, 3, lambda d: [], now), now, LONDON)
-    assert (got.hours, got.right, got.yesterday) == (24, 1.0, 1.0)      # Tuesday against Monday, no more
+    assert (got.hours, got.right, got.yesterday, got.week) == (24, 1.0, 1.0, None)  # Tuesday against Monday, no more
+
+
+def test_the_week_before_is_scored_over_the_hours_that_have_one():
+    """Ten days, a second Tuesday at work unlike the first: of the eight scored days two have a week before."""
+    odd = MONDAY + timedelta(8)
+    now = utc(MONDAY + timedelta(9), 12)
+    got = skill(lived(MONDAY, 10, lambda d: [(WORK, 9, 17)] if d == odd else [], now), now, LONDON)
+    assert (got.hours, got.yesterday, got.week) == (8 * 24, 1 - 10 / (8 * 24), 1 - 10 / (2 * 24))
 
 
 def test_the_forecast_a_day_is_scored_by_never_saw_that_day():

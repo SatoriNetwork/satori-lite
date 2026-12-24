@@ -140,10 +140,12 @@ def places_accuracy_words(skill):
     if skill is None:
         return {'state': 'too_few', 'headline': 'No forecast is scored yet',
                 'detail': 'The first is after two whole days of places', 'track_record': None}
-    right, before = (int(skill[k] * 100 + 0.5) for k in ('right', 'yesterday'))
-    return {'state': 'closer' if right > before else 'further' if right < before else 'as_close',
+    right, before, week = (v if v is None else int(v * 100 + 0.5) for v in map(skill.get, ('right', 'yesterday', 'week')))
+    best = before if week is None else max(before, week)  # the forecast is held to the better of the two simple guesses
+    return {'state': 'closer' if right > best else 'further' if right < best else 'as_close',
             'headline': f'{right}% of hours right',
-            'detail': f'Guessing the place of a day before: {before}% ({skill["hours"]} hours, up to 28 days)',
+            'detail': f'Guessing the place of a day before: {before}% ({skill["hours"]} hours, up to 28 days)'
+                      + ('' if week is None else f', of a week before: {week}%'),
             'track_record': skill}
 
 

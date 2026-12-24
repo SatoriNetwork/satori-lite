@@ -41,6 +41,7 @@ class Expected:
 class Skill:
     right: float      # the share of hours the forecast of the midnight before had right
     yesterday: float  # and of those where they were a day before
+    week: Optional[float]  # and, of the hours that have one, where they were a week before; None while none has
     hours: int
 
 
@@ -153,17 +154,21 @@ def expect(visits: List[Visit], now: int, tz: str) -> Tuple[List[Expected], List
 
 def skill(visits: List[Visit], now: int, tz: str) -> Optional[Skill]:
     """How the forecasts made at each midnight of the last SKILL_DAYS whole days did, beside where they were at the same
-    hour a day before; None while there is no hour to compare."""
+    hour a day before and, the guess that knows a Monday from a Sunday, a week before; None while there is no hour to
+    compare."""
     seen = by_hour(visits, now, tz)
     today = datetime.fromtimestamp(now, ZoneInfo(tz)).date()
-    right = yesterday = n = 0
+    right = yesterday = n = week = weeks = 0
     for day in (today - timedelta(days=d) for d in range(SKILL_DAYS, 0, -1)):
         eve = day - timedelta(days=1)
-        before = seen.get(eve, {})
+        before, week_before = seen.get(eve, {}), seen.get(day - timedelta(days=7), {})
         chance = chances(seen, day, (eve, 23, before.get(23)))
         for hour, place in seen.get(day, {}).items():
             if hour in before:
                 n += 1
                 right += max(chance[hour], key=chance[hour].get) == place
                 yesterday += before[hour] == place
-    return Skill(right / n, yesterday / n, n) if n else None
+                if hour in week_before:
+                    weeks += 1
+                    week += week_before[hour] == place
+    return Skill(right / n, yesterday / n, week / weeks if weeks else None, n) if n else None
