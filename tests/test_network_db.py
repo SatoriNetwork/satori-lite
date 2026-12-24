@@ -1,10 +1,13 @@
 """Tests for NetworkDB — local SQLite storage for network datastreams."""
 
 import importlib.util
+import inspect
 import os
+import sqlite3
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 # Import NetworkDB directly to avoid __init__.py dependency chain
@@ -622,6 +625,23 @@ class TestRoundDedupe:
         assert db.save_observation('btc-price', 'abc', '100') is True
         assert db.save_observation('btc-price', 'abc', '100') is True
 
+    def test_migration_adds_the_range_of_a_prediction_to_an_existing_db(self, tmp_path):
+        import sqlite3
+        path = str(tmp_path / 'old.db')
+        old = sqlite3.connect(path)
+        old.execute("""CREATE TABLE predictions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, stream_name TEXT NOT NULL, provider_pubkey TEXT NOT NULL,
+            observation_seq INTEGER, value TEXT NOT NULL, observed_at INTEGER, created_at INTEGER NOT NULL,
+            published INTEGER NOT NULL DEFAULT 0)""")
+        old.execute("INSERT INTO predictions (stream_name, provider_pubkey, value, created_at) VALUES ('a', 'k', '1', 1)")
+        old.commit()
+        old.close()
+        for _ in range(2):      # a second start changes nothing
+            db = NetworkDB(path)
+        db.save_prediction('a', 'k', '2', range_=(1.5, 2.5))
+        assert [(r['value'], r['low'], r['high']) for r in db.get_predictions('a', 'k')] == [
+            ('2', 1.5, 2.5), ('1', None, None)]
+
     def test_migration_adds_round_to_an_existing_db(self, tmp_path):
         """An existing database (no round column) must migrate on open, keep
         its rows, and dedupe from then on."""
@@ -993,3 +1013,66 @@ class TestSharedRefusals:
         db.add_publication('btc_pred', source_stream_name='btc', source_provider_pubkey='other')
         db.remove_publication('btc_pred')
         assert _mod.foreign_prediction_refusal(db, 'btc', 'me') is None
+
+
+# ── A write that raises ──────────────────────────────────────────
+
+
+def _in_another_thread(call):
+    """Run `call` in a thread of its own (with its own connection), raising
+    what it raised."""
+    with ThreadPoolExecutor(1) as pool:
+        return pool.submit(call).result()
+
+
+class TestFailedWrite:
+    """A write that raises rolls its connection back: left in a transaction,
+    it keeps the database locked against every later write."""
+
+    @pytest.fixture(autouse=True)
+    def short_wait(self, db, monkeypatch):
+        # for the connections made from here on: a locked database is told at once
+        monkeypatch.setattr(_mod, 'SQLITE_BUSY_TIMEOUT_MS', 300)
+        db._local.conn = None
+
+    @pytest.mark.parametrize('bad, error', [
+        (dict(stream_name='x', requester_pubkey='r', requested_at=2**70), OverflowError),
+        (dict(stream_name=None, requester_pubkey='r'), sqlite3.IntegrityError),
+    ])
+    def test_that_thread_and_the_others_write_on(self, db, bad, error):
+        with pytest.raises(error):
+            db.add_access_request(**bad)
+        assert not db._get_conn().in_transaction
+        db.get_all()
+        _in_another_thread(lambda: db.save_observation('s', 'p', '1', event_id='e1'))
+        db.save_observation('s', 'p', '2', event_id='e2')
+        db.save_observation('s', 'p', '3', event_id='e3')
+        _in_another_thread(lambda: db.save_observation('s', 'p', '4', event_id='e4'))
+        assert db.observation_count('s', 'p') == 4
+
+    def test_nothing_of_a_subscribe_is_kept(self, db, sample_stream, monkeypatch):
+        """The failure comes from cascade_privacy, in the middle of subscribe's
+        own transaction."""
+        def fail(*args):
+            raise RuntimeError('boom')
+        monkeypatch.setattr(db, '_set_publications_privacy', fail)
+        with pytest.raises(RuntimeError, match='boom'):
+            db.subscribe({**sample_stream, 'privacy': 'private'}, 'wss://relay')
+        assert not db._get_conn().in_transaction
+        db.set_meta('k', 'v')  # commits whatever was left open
+        assert db.get_all() == []
+
+    def test_nothing_of_a_derived_stream_is_kept(self, db):
+        with pytest.raises(sqlite3.IntegrityError):
+            db.add_derived('out', 'sum', [{'stream_name': None, 'provider_pubkey': 'p'}],
+                           {}, 'default', 'me')
+        db.set_meta('k', 'v')
+        assert db.get_all_derived() == []
+
+    def test_every_method_that_writes_is_covered(self):
+        writing = {name for name, method in vars(NetworkDB).items()
+                   if callable(method) and not name.startswith('_')
+                   and 'commit()' in inspect.getsource(method)}
+        assert len(writing) > 20
+        assert not {name for name in writing
+                    if not hasattr(getattr(NetworkDB, name), '__wrapped__')}

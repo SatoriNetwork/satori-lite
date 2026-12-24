@@ -190,7 +190,8 @@ adapter on it.
     >= 64 points, so it auto-disables on thin nodes and short streams.
 - Register in `engine.py ADAPTER_REGISTRY` and add an optional try/except import
   in `adapters/__init__.py` (same pattern as the optional Chronos import).
-- Config key `engine.preferred_adapter = timesfm` (default unchanged). When TimesFM
+- `SATORI_ADAPTER=timesfm` in the environment, for development (default unchanged; `engine.preferred_adapter` is not
+  read since 2026-12-20). When TimesFM
   is unavailable or ineligible, the engine falls back to the current predictor.
 
 ### Blocker to resolve before shipping

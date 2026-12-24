@@ -183,3 +183,16 @@ class BaseClaimer:
         """Submit SatoriHub.claim() signed by the wallet key. Mints the wallet's
         prediction rewards to itself."""
         return self.client.send(self.hub.functions.claim(), private_key=private_key)
+
+
+def base_claimer() -> BaseClaimer:
+    """A BaseClaimer wired to the current Base addresses (single-source config)."""
+    from satorineuron.base_config import base_config
+    cfg = base_config()
+    return BaseClaimer(
+        rpc_url=cfg['rpcUrl'],
+        merkle_address=cfg['merkle'],
+        airdrop_address=cfg['airdrop'],
+        hub_address=cfg.get('hub'),
+        lens_address=cfg.get('lens'),
+        token_address=cfg.get('token'))

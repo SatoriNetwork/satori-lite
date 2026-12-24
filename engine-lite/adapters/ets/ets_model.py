@@ -10,8 +10,9 @@ Guards:
 - Fit failure -> fall back to last-value naive.
 
 Caching: after a successful fit we extract (α, β, φ, last level, last trend)
-from the result. A subsequent predict() on the same (or longer-by-a-few-rows)
-series walks the new observations through the Holt-Winters update equations
+from the result, with a digest of the values it saw. A subsequent predict() on
+a series that starts with those very values (the same, or longer by a few rows)
+walks the new observations through the Holt-Winters update equations
 to extend the state and forecasts one step ahead - this is the equivalent of
 statsmodels' `.append(refit=False)` on the state-space ETS model (which
 `HoltWintersResults` does not expose). When a cold refit IS needed and the
@@ -19,6 +20,7 @@ structural params still match, we warm-start L-BFGS-B from the cached
 smoothing params via `start_params`.
 """
 from typing import Union
+import hashlib
 import os
 import warnings
 import joblib
@@ -70,7 +72,12 @@ class ETSAdapter(ModelAdapter):
         self._cache = None
         self._fittedStructural = None
 
-    def _cacheFromResult(self, result, series_len: int) -> Union[dict, None]:
+    @staticmethod
+    def _digest(values: np.ndarray) -> str:
+        """Which values a cached state has seen."""
+        return hashlib.sha256(np.asarray(values, dtype=np.float64).tobytes()).hexdigest()
+
+    def _cacheFromResult(self, result, series: np.ndarray) -> Union[dict, None]:
         """Pull (alpha, beta, phi, level_n, trend_n) off the fit so we can
         forecast / extend without re-fitting. Returns None if extraction
         fails - caller should treat the cache as cold."""
@@ -104,7 +111,8 @@ class ETSAdapter(ModelAdapter):
                 'level': level,
                 'trend': trend,
                 'trend_kind': trend_kind,
-                'series_len': series_len,
+                'series_len': len(series),
+                'digest': self._digest(series),
                 'raw_params': p,  # for warm-start
             }
         except Exception:
@@ -150,6 +158,7 @@ class ETSAdapter(ModelAdapter):
             try:
                 saved = joblib.load(modelPath)
                 self.modelError = saved.get('modelError')
+                self.missRange = saved.get('missRange')
                 # The fitted state, so a restart forecasts as before it. A
                 # file from before it was saved, or of another setting, has
                 # none: the first forecast fits anew.
@@ -169,6 +178,7 @@ class ETSAdapter(ModelAdapter):
             os.makedirs(os.path.dirname(modelPath), exist_ok=True)
             joblib.dump({
                 'modelError': self.modelError,
+                'missRange': self.missRange,
                 'cache': self._cache,
                 'fittedStructural': self._fittedStructural}, modelPath)
             return True
@@ -189,7 +199,7 @@ class ETSAdapter(ModelAdapter):
         if series is not None and len(series) >= 5 and np.nanstd(series) >= 1e-12:
             _, result = self._fitFresh(series, self._fitParams)
             if result is not None:
-                cache = self._cacheFromResult(result, len(series))
+                cache = self._cacheFromResult(result, series)
                 if cache is not None:
                     self._cache = cache
                     self._fittedStructural = self._structuralKey()
@@ -217,10 +227,10 @@ class ETSAdapter(ModelAdapter):
     def _forecastCached(self, series: np.ndarray, steps: int = 1) -> float:
         """Forecast `steps` ahead, extending the cached state when possible.
 
-        Fast path: if structural params match and the new series extends the
-        cached series by at most _MAX_APPEND_BEFORE_REFIT rows, walk the new
-        observations through the HW update equations and forecast - no
-        optimiser, no statsmodels call.
+        Fast path: if structural params match and the new series starts with
+        the values of the cached one and is longer by at most
+        _MAX_APPEND_BEFORE_REFIT rows, walk the new observations through the
+        HW update equations and forecast - no optimiser, no statsmodels call.
 
         Slow path: cold refit, warm-started from cached smoothing params if
         the structural triple still matches.
@@ -233,6 +243,8 @@ class ETSAdapter(ModelAdapter):
             and self._fittedStructural == self._structuralKey()
             and 0 < self._cache['series_len'] <= len(series)
             and len(series) - self._cache['series_len'] <= _MAX_APPEND_BEFORE_REFIT
+            # A window that moved on has the same length and other values.
+            and self._cache.get('digest') == self._digest(series[:self._cache['series_len']])
         ):
             cached_len = self._cache['series_len']
             if len(series) == cached_len:
@@ -240,6 +252,7 @@ class ETSAdapter(ModelAdapter):
             else:
                 new_obs = np.asarray(series[cached_len:], dtype=float)
                 self._cache = self._extendState(self._cache, new_obs)
+                self._cache['digest'] = self._digest(series)
                 pred = self._forecastFromCache(self._cache, steps)
             if np.isfinite(pred):
                 return float(pred)
@@ -248,7 +261,7 @@ class ETSAdapter(ModelAdapter):
         start_params = self._warmStartParams()
         pred, result = self._fitFresh(series, self._fitParams, start_params=start_params, steps=steps)
         if result is not None:
-            cache = self._cacheFromResult(result, len(series))
+            cache = self._cacheFromResult(result, series)
             if cache is not None:
                 self._cache = cache
                 self._fittedStructural = self._structuralKey()

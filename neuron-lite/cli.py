@@ -6,10 +6,10 @@ Provides commands to check balances and manage the wallet.
 
 import sys
 import os
-import time
 import codecs
 import tty
 import termios
+from decimal import Decimal
 
 # Save original file descriptors for console I/O
 _original_stdout_fd = os.dup(1)
@@ -18,11 +18,6 @@ _original_stdin_fd = os.dup(0)
 # Create file objects from the duplicated fds
 _console_out = os.fdopen(os.dup(_original_stdout_fd), 'w', buffering=1)
 _console_in = os.fdopen(os.dup(_original_stdin_fd), 'r', buffering=1)
-
-# Command history
-_command_history: list[str] = []
-_history_index: int = 0
-
 
 def console_print(msg: str = ""):
     """Print to actual console."""
@@ -39,94 +34,6 @@ def console_write(msg: str):
 def console_readline() -> str:
     """Read a line from console."""
     return _console_in.readline()
-
-
-def console_input(prompt: str = "") -> str:
-    """Read input with arrow key support for command history."""
-    global _history_index
-
-    console_write(prompt)
-
-    # Use the original stdin fd for reading
-    fd = _original_stdin_fd
-    old_settings = termios.tcgetattr(fd)
-
-    try:
-        tty.setraw(fd)
-
-        line = ""
-        cursor_pos = 0
-        _history_index = len(_command_history)
-        saved_line = ""  # Save current line when browsing history
-
-        while True:
-            # Read one character
-            ch = os.read(fd, 1).decode('utf-8', errors='ignore')
-
-            if ch == '\r' or ch == '\n':  # Enter
-                console_write('\r\n')
-                break
-            elif ch == '\x03':  # Ctrl+C
-                console_write('\r\n')
-                raise KeyboardInterrupt
-            elif ch == '\x04':  # Ctrl+D
-                console_write('\r\n')
-                raise EOFError
-            elif ch == '\x7f' or ch == '\x08':  # Backspace
-                if cursor_pos > 0:
-                    line = line[:cursor_pos-1] + line[cursor_pos:]
-                    cursor_pos -= 1
-                    # Redraw line
-                    console_write(f'\r{prompt}{line} \r{prompt}{line[:cursor_pos]}')
-            elif ch == '\x1b':  # Escape sequence (arrow keys or Esc)
-                seq1 = os.read(fd, 1).decode('utf-8', errors='ignore')
-                if seq1 == '[':
-                    seq2 = os.read(fd, 1).decode('utf-8', errors='ignore')
-                    if seq2 == 'A':  # Up arrow - previous command
-                        if _command_history and _history_index > 0:
-                            if _history_index == len(_command_history):
-                                saved_line = line
-                            _history_index -= 1
-                            line = _command_history[_history_index]
-                            cursor_pos = len(line)
-                            # Clear and redraw
-                            console_write(f'\r{prompt}{" " * 50}\r{prompt}{line}')
-                    elif seq2 == 'B':  # Down arrow - next command
-                        if _history_index < len(_command_history):
-                            _history_index += 1
-                            if _history_index == len(_command_history):
-                                line = saved_line
-                            else:
-                                line = _command_history[_history_index]
-                            cursor_pos = len(line)
-                            # Clear and redraw
-                            console_write(f'\r{prompt}{" " * 50}\r{prompt}{line}')
-                    elif seq2 == 'C':  # Right arrow
-                        if cursor_pos < len(line):
-                            cursor_pos += 1
-                            console_write('\x1b[C')
-                    elif seq2 == 'D':  # Left arrow
-                        if cursor_pos > 0:
-                            cursor_pos -= 1
-                            console_write('\x1b[D')
-                else:
-                    # Esc key pressed (not followed by '[')
-                    console_write('\r\n')
-                    return None  # Return None to indicate cancellation
-            elif ch >= ' ':  # Printable character
-                line = line[:cursor_pos] + ch + line[cursor_pos:]
-                cursor_pos += 1
-                # Redraw from cursor
-                console_write(f'{line[cursor_pos-1:]}\r{prompt}{line[:cursor_pos]}')
-
-        # Add to history if non-empty
-        if line.strip() and (not _command_history or _command_history[-1] != line):
-            _command_history.append(line)
-
-        return line
-
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
 
 
 def console_password_input(prompt: str = "") -> str:
@@ -190,80 +97,6 @@ class NeuronCLI:
             return os.path.exists(config.walletPath())
         except Exception:
             return False
-
-    def check_wallet_password_exists(self) -> bool:
-        """Check if wallet password exists in config."""
-        from satorineuron import config
-        wallet_password = config.walletPassword()
-        return wallet_password is not None and len(str(wallet_password)) > 0
-
-    def prompt_mandatory_wallet_password(self) -> bool:
-        """Prompt user to create a wallet password. Returns True if successful."""
-        # Check if wallet password already exists (could be set via web UI or another CLI instance)
-        if self.check_wallet_password_exists():
-            console_print()
-            console_print("=" * 60)
-            console_print("  WALLET PASSWORD ALREADY EXISTS")
-            console_print("=" * 60)
-            console_print()
-            console_print("A wallet password has already been created.")
-            console_print("You can use it to unlock your wallet.")
-            console_print()
-            console_print("If you set it in another interface (web UI), use that password.")
-            console_print("=" * 60)
-            console_print()
-            return True
-
-        console_print()
-        console_print("=" * 60)
-        console_print("  WALLET PASSWORD SETUP REQUIRED")
-        console_print("=" * 60)
-        console_print()
-        console_print("A wallet password is required to secure your wallet.")
-        console_print("This password encrypts your private keys and funds.")
-        console_print()
-        console_print("IMPORTANT: Save this password in a secure location!")
-        console_print("If you lose this password, you will lose access to your wallet.")
-        console_print("There is no way to recover a lost wallet password.")
-        console_print()
-        console_print("=" * 60)
-        console_print()
-
-        while True:
-            password1 = console_password_input("Enter new wallet password (min 4 characters): ")
-
-            if len(password1) < 4:
-                console_print("Password must be at least 4 characters. Please try again.")
-                console_print()
-                continue
-
-            password2 = console_password_input("Confirm password: ")
-
-            if password1 != password2:
-                console_print("Passwords do not match. Please try again.")
-                console_print()
-                continue
-
-            # Double-check if password was created elsewhere (race condition protection)
-            if self.check_wallet_password_exists():
-                console_print()
-                console_print("Wallet password was already created by another process.")
-                console_print("Please use the existing password to unlock your wallet.")
-                console_print()
-                return True
-
-            # Save password to config
-            from satorineuron import config
-            config.add(data={'wallet password': password1})
-            self._wallet_password_set = True
-
-            console_print()
-            console_print("Wallet password saved successfully!")
-            console_print()
-            console_print("REMINDER: Please save your password securely!")
-            console_print("         You will need it to access your wallet.")
-            console_print()
-            return True
 
     def prompt_wallet_setup_or_unlock(self) -> bool:
         """
@@ -496,80 +329,30 @@ class NeuronCLI:
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
 
-    def get_alias_balance_electrumx(self) -> str:
-        """Fetch alias balance from ElectrumX servers."""
+    def get_alias_balance(self) -> str:
+        """SATORI and ETH on Base of the alias: this neuron's, and the Satori
+        contract's too when that is another (init/onchain_alias.py)."""
         if not self.wallet_manager:
             return "Wallet manager not initialized."
-
-        console_print("Fetching alias balance...")
-        console_print()
-
         try:
-            # Ensure ElectrumX connection with retry
-            if hasattr(self.wallet_manager, 'connect'):
-                for _ in range(3):
-                    if self.wallet_manager.connect():
-                        break
-                    time.sleep(1)
-
-            # Get alias
             alias = self.wallet_manager.alias
             if not alias:
                 return "Alias not available."
-
-            # Fetch balances from ElectrumX (retry if connection not ready)
-            if hasattr(alias, 'getBalances'):
-                for _ in range(3):
-                    if alias.electrumx and alias.electrumx.connected():
-                        alias.getBalances()
-                        break
-                    time.sleep(1)
-                else:
-                    # Final attempt even if connection check failed
-                    alias.getBalances()
-
-            # Format and return balance information
-            lines = ["Alias Balance:"]
-            lines.append("-" * 40)
-
-            # SATORIEVR balance
-            if hasattr(alias, 'balance') and alias.balance:
-                satori_amount = alias.balance.amount
-                lines.append(f"  SATORIEVR: {satori_amount:.8f}")
-            else:
-                lines.append("  SATORIEVR: 0.00000000")
-
-            # EVR balance
-            if hasattr(alias, 'currency') and alias.currency:
-                evr_amount = alias.currency.amount
-                lines.append(f"  EVR:       {evr_amount:.8f}")
-            else:
-                lines.append("  EVR:       0.00000000")
-
-            lines.append("")
-            lines.append("Note: SATORIEVR is the official Satori token (migrated from SATORI).")
-
-            return "\n".join(lines)
-
+            address = alias.ethAddress
+            shown = [(None, address)]
+            onchain = self.wallet_manager.onchainAlias
+            if onchain and onchain.ethAddress != address:
+                shown = [("This neuron's alias", address),
+                         ("Satori contract's alias", onchain.ethAddress)]
         except Exception as e:
-            return f"Error fetching alias balance: {e}"
+            return f"Error reading the alias: {e}"
+        return self._base_balances("Alias Balance:", shown)
 
-    def get_wallet_balance_electrumx(self) -> str:
-        """Fetch wallet balance from ElectrumX servers."""
+    def get_wallet_balance(self) -> str:
+        """SATORI and ETH on Base of the wallet."""
         if not self.wallet_manager:
             return "Wallet manager not initialized."
-
-        console_print("Fetching wallet balance...")
-        console_print()
-
         try:
-            # Ensure ElectrumX connection with retry
-            if hasattr(self.wallet_manager, 'connect'):
-                for _ in range(3):
-                    if self.wallet_manager.connect():
-                        break
-                    time.sleep(1)
-
             # Re-open wallet with stored password to ensure it's decrypted
             if self._wallet_password:
                 wallet = self.wallet_manager.openWallet(password=self._wallet_password)
@@ -579,269 +362,39 @@ class NeuronCLI:
             if not wallet:
                 return "Wallet not available.\nPlease create or unlock your wallet first."
 
-            # Check if wallet is decrypted
-            if hasattr(wallet, 'isDecrypted') and not wallet.isDecrypted:
+            # The Base address comes from the key, so a locked wallet has none
+            if not wallet.isDecrypted:
                 return "Wallet is locked.\nPlease unlock your wallet first."
-
-            # Fetch balances from ElectrumX (retry if connection not ready)
-            if hasattr(wallet, 'getBalances'):
-                for _ in range(3):
-                    if wallet.electrumx and wallet.electrumx.connected():
-                        wallet.getBalances()
-                        break
-                    time.sleep(1)
-                else:
-                    # Final attempt even if connection check failed
-                    wallet.getBalances()
-
-            # Format and return balance information
-            lines = ["Wallet Balance:"]
-            lines.append("-" * 40)
-
-            # SATORIEVR balance
-            if hasattr(wallet, 'balance') and wallet.balance:
-                satori_amount = wallet.balance.amount
-                lines.append(f"  SATORIEVR: {satori_amount:.8f}")
-            else:
-                lines.append("  SATORIEVR: 0.00000000")
-
-            # EVR balance
-            if hasattr(wallet, 'currency') and wallet.currency:
-                evr_amount = wallet.currency.amount
-                lines.append(f"  EVR:       {evr_amount:.8f}")
-            else:
-                lines.append("  EVR:       0.00000000")
-
-            lines.append("")
-            lines.append("Note: SATORIEVR is the official Satori token (migrated from SATORI).")
-
-            return "\n".join(lines)
-
+            address = wallet.ethAddress
         except Exception as e:
-            return f"Error fetching wallet balance: {e}"
+            return f"Error opening the wallet: {e}"
+        return self._base_balances("Wallet Balance:", [(None, address)])
 
-    def send_transaction_alias(self) -> str:
-        """Send SATORI transaction from alias."""
-        if not self.wallet_manager:
-            return "Wallet manager not initialized."
-
-        try:
-            # Ensure ElectrumX connection
-            if hasattr(self.wallet_manager, 'connect'):
-                for _ in range(3):
-                    if self.wallet_manager.connect():
-                        break
-                    time.sleep(1)
-
-            # Get alias
-            alias = self.wallet_manager.alias
-            if not alias:
-                return "Alias not available."
-
-            # Fetch current balance
-            console_print("Fetching current balance...")
-            if hasattr(alias, 'getBalances'):
-                alias.getBalances()
-
-            console_print()
-            console_print("Send Transaction from Alias                    [Esc to cancel]")
-            console_print("=" * 60)
-            console_print()
-            console_print("Current Balance:")
-            console_print(f"  SATORIEVR: {alias.balance.amount:.8f}")
-            console_print(f"  EVR:       {alias.currency.amount:.8f}")
-            console_print()
-
-            # Get recipient address
-            address = console_input("Enter recipient address: ")
-            if address is None:
-                return "Transaction cancelled. Returning to main menu."
-            address = address.strip()
-            if not address:
-                return "Transaction cancelled. Returning to main menu."
-
-            # Validate address
-            from satorilib.wallet.utils.validate import Validate
-            if not Validate.address(address, alias.symbol):
-                return f"Invalid address: {address}\nReturning to main menu."
-
-            # Clear screen and show amount prompt
-            console_write("\033[2J\033[H")
-            console_print()
-            console_print("Send Transaction from Alias                    [Esc to cancel]")
-            console_print("=" * 60)
-            console_print(f"Recipient: {address}")
-            console_print()
-            console_print("Current Balance:")
-            console_print(f"  SATORIEVR: {alias.balance.amount:.8f}")
-            console_print(f"  EVR:       {alias.currency.amount:.8f}")
-            console_print()
-
-            # Get amount
-            console_print("Note: SATORIEVR is the official Satori token (migrated from SATORI).")
-            amount_str = console_input("Enter amount of SATORIEVR to send: ")
-            if amount_str is None:
-                return "Transaction cancelled. Returning to main menu."
-            amount_str = amount_str.strip()
-            if not amount_str:
-                return "Transaction cancelled. Returning to main menu."
-
+    def _base_balances(self, title: str, shown: list) -> str:
+        """The balances on Base of each (name or None, address)."""
+        console_print("Reading from Base...")
+        console_print()
+        lines = [title, "-" * 40]
+        for name, address in shown:
+            if name:
+                lines.append(f"{name}:")
+            lines.append(f"  Address: {address}")
             try:
-                amount = float(amount_str)
-            except ValueError:
-                return f"Invalid amount: {amount_str}\nReturning to main menu."
+                from satorineuron.base_claim import base_claimer
+                claimer = base_claimer()
+                satori = claimer.token_balance(address)
+                eth = claimer.eth_balance(address)
+                lines.append(f"  SATORI:  {self._from_wei(satori)}")
+                lines.append(f"  ETH:     {self._from_wei(eth)}")
+            except Exception as e:
+                lines.append(f"  Could not read the balance from Base, try again in a moment. ({e})")
+        return "\n".join(lines)
 
-            if amount <= 0:
-                return "Amount must be greater than 0.\nReturning to main menu."
-
-            if amount > alias.balance.amount:
-                return f"Insufficient balance. You have {alias.balance.amount:.8f} SATORIEVR\nReturning to main menu."
-
-            # Show confirmation
-            console_print()
-            console_print("Transaction Confirmation                        [Esc to cancel]")
-            console_print("=" * 60)
-            console_print(f"  From:   Alias")
-            console_print(f"  To:     {address}")
-            console_print(f"  Amount: {amount} SATORIEVR")
-            console_print("=" * 60)
-            console_print()
-
-            confirm = console_input("Type 'yes' to confirm: ")
-            if confirm is None:
-                return "Transaction cancelled. Returning to main menu."
-            confirm = confirm.strip().lower()
-            if confirm not in ['yes', 'y']:
-                return "Transaction cancelled. Returning to main menu."
-
-            # Prepare for transaction
-            console_print()
-            console_print("Preparing transaction...")
-            alias.getReadyToSend(balance=True, save=True)
-
-            # Send transaction
-            console_print("Sending transaction...")
-            txid = alias.satoriTransaction(amount=amount, address=address)
-
-            return f"\nTransaction successful!\nTransaction ID: {txid}"
-
-        except Exception as e:
-            return f"Error sending transaction: {e}"
-
-    def send_transaction_wallet(self) -> str:
-        """Send SATORI transaction from wallet."""
-        if not self.wallet_manager:
-            return "Wallet manager not initialized."
-
-        try:
-            # Ensure ElectrumX connection
-            if hasattr(self.wallet_manager, 'connect'):
-                for _ in range(3):
-                    if self.wallet_manager.connect():
-                        break
-                    time.sleep(1)
-
-            # Get wallet
-            if self._wallet_password:
-                wallet = self.wallet_manager.openWallet(password=self._wallet_password)
-            else:
-                wallet = self.wallet_manager.wallet
-
-            if not wallet:
-                return "Wallet not available.\nPlease create or unlock your wallet first."
-
-            if hasattr(wallet, 'isDecrypted') and not wallet.isDecrypted:
-                return "Wallet is locked.\nPlease unlock your wallet first."
-
-            # Fetch current balance
-            console_print("Fetching current balance...")
-            if hasattr(wallet, 'getBalances'):
-                wallet.getBalances()
-
-            console_print()
-            console_print("Send Transaction from Wallet                     [Esc to cancel]")
-            console_print("=" * 60)
-            console_print()
-            console_print("Current Balance:")
-            console_print(f"  SATORIEVR: {wallet.balance.amount:.8f}")
-            console_print(f"  EVR:       {wallet.currency.amount:.8f}")
-            console_print()
-
-            # Get recipient address
-            address = console_input("Enter recipient address: ")
-            if address is None:
-                return "Transaction cancelled. Returning to main menu."
-            address = address.strip()
-            if not address:
-                return "Transaction cancelled. Returning to main menu."
-
-            # Validate address
-            from satorilib.wallet.utils.validate import Validate
-            if not Validate.address(address, wallet.symbol):
-                return f"Invalid address: {address}\nReturning to main menu."
-
-            # Clear screen and show amount prompt
-            console_write("\033[2J\033[H")
-            console_print()
-            console_print("Send Transaction from Wallet                     [Esc to cancel]")
-            console_print("=" * 60)
-            console_print(f"Recipient: {address}")
-            console_print()
-            console_print("Current Balance:")
-            console_print(f"  SATORIEVR: {wallet.balance.amount:.8f}")
-            console_print(f"  EVR:       {wallet.currency.amount:.8f}")
-            console_print()
-
-            # Get amount
-            console_print("Note: SATORIEVR is the official Satori token (migrated from SATORI).")
-            amount_str = console_input("Enter amount of SATORIEVR to send: ")
-            if amount_str is None:
-                return "Transaction cancelled. Returning to main menu."
-            amount_str = amount_str.strip()
-            if not amount_str:
-                return "Transaction cancelled. Returning to main menu."
-
-            try:
-                amount = float(amount_str)
-            except ValueError:
-                return f"Invalid amount: {amount_str}\nReturning to main menu."
-
-            if amount <= 0:
-                return "Amount must be greater than 0.\nReturning to main menu."
-
-            if amount > wallet.balance.amount:
-                return f"Insufficient balance. You have {wallet.balance.amount:.8f} SATORIEVR\nReturning to main menu."
-
-            # Show confirmation
-            console_print()
-            console_print("Transaction Confirmation                        [Esc to cancel]")
-            console_print("=" * 60)
-            console_print(f"  From:   Wallet")
-            console_print(f"  To:     {address}")
-            console_print(f"  Amount: {amount} SATORIEVR")
-            console_print("=" * 60)
-            console_print()
-
-            confirm = console_input("Type 'yes' to confirm: ")
-            if confirm is None:
-                return "Transaction cancelled. Returning to main menu."
-            confirm = confirm.strip().lower()
-            if confirm not in ['yes', 'y']:
-                return "Transaction cancelled. Returning to main menu."
-
-            # Prepare for transaction
-            console_print()
-            console_print("Preparing transaction...")
-            wallet.getReadyToSend(balance=True, save=True)
-
-            # Send transaction
-            console_print("Sending transaction...")
-            txid = wallet.satoriTransaction(amount=amount, address=address)
-
-            return f"\nTransaction successful!\nTransaction ID: {txid}"
-
-        except Exception as e:
-            return f"Error sending transaction: {e}"
+    @staticmethod
+    def _from_wei(wei: int) -> str:
+        """Wei as a whole number of coins, exact."""
+        amount = f"{Decimal(wei).scaleb(-18):f}"
+        return amount.rstrip('0').rstrip('.') if '.' in amount else amount
 
     def handle_command(self, user_input: str) -> str | None:
         """Process user commands and return response."""
@@ -881,9 +434,9 @@ System:
             if action == 'back':
                 return None
             elif action == 'alias':
-                return self.get_alias_balance_electrumx()
+                return self.get_alias_balance()
             elif action == 'wallet':
-                return self.get_wallet_balance_electrumx()
+                return self.get_wallet_balance()
 
         elif user_input == "/wallet-status":
             if not self.wallet_manager:
@@ -894,8 +447,8 @@ System:
                 return "Wallet: Not created"
 
             status_lines = [
-                f"Wallet Address: {wallet.address}",
-                f"Decrypted: {wallet.isDecrypted if hasattr(wallet, 'isDecrypted') else 'Unknown'}",
+                f"Base Address: {wallet.ethAddress if wallet.isDecrypted else 'unlock the wallet to see it'}",
+                f"Decrypted: {wallet.isDecrypted}",
             ]
             return "\n".join(status_lines)
 
@@ -943,7 +496,6 @@ System:
 
         options = [
             {'label': 'Check Balance', 'action': 'balance'},
-            {'label': 'Send Transaction', 'action': 'send'},
             {'label': 'Wallet Status', 'action': 'wallet-status'},
             {'label': 'Clear Screen', 'action': 'clear'},
             {'label': 'Exit', 'action': 'exit'}
@@ -1025,27 +577,6 @@ System:
                 # Execute the selected action
                 if action == 'balance':
                     response = self.handle_command("/balance")
-                elif action == 'send':
-                    # Show submenu for alias vs wallet
-                    send_options = [
-                        {'label': 'From Alias', 'action': 'alias'},
-                        {'label': 'From Wallet', 'action': 'wallet'},
-                        {'label': 'Back to Main Menu', 'action': 'back'}
-                    ]
-                    send_selected = self.interactive_menu("Send Transaction", send_options)
-
-                    if send_selected is None:
-                        continue
-
-                    send_action = send_options[send_selected]['action']
-                    if send_action == 'back':
-                        continue
-                    elif send_action == 'alias':
-                        response = self.send_transaction_alias()
-                    elif send_action == 'wallet':
-                        response = self.send_transaction_wallet()
-                    else:
-                        response = "Unknown send action"
                 elif action == 'wallet-status':
                     response = self.handle_command("/wallet-status")
                 elif action == 'clear':

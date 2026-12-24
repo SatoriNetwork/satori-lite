@@ -11,6 +11,7 @@ from satoriengine.veda.adapters.interface import (
     ModelAdapter, TrainingResult,
     CHECK_MIN_ROWS as _MIN_ROWS, CHECK_PERIODS as _PERIODS,
     CHECK_MAX_ERROR as _MAX_ERROR, CHECK_MIN_WINS as _MIN_WINS)
+from satoriengine.veda.adapters.ranges import missRange
 
 
 # Bumped when the on-disk model semantics change. v4 = the change over the
@@ -140,6 +141,7 @@ class XgbAdapter(ModelAdapter):
                 warning(f"Refusing to load model with other inputs. Will retrain. Path: {modelPath}")
                 return None
             state = {name: saved[name] for name in self._SAVED}
+            state['missRange'] = saved.get('missRange')     # none in a file from before it was saved
             self.model = saved['stableModel']
             for name, value in state.items():
                 setattr(self, name, value)
@@ -170,7 +172,7 @@ class XgbAdapter(ModelAdapter):
         """saves the stable model to disk"""
         try:
             os.makedirs(os.path.dirname(modelpath), exist_ok=True)
-            state = {name: getattr(self, name) for name in self._SAVED}
+            state = {name: getattr(self, name) for name in (*self._SAVED, 'missRange')}
             state['stableModel'] = self.model
             state['features'] = _FEATURES
             state['schema_version'] = _XGB_SCHEMA_VERSION
@@ -205,8 +207,9 @@ class XgbAdapter(ModelAdapter):
             self.model = None
             return TrainingResult(1, self)
         x, y = rows[_FEATURES], rows['tomorrow']
+        misses = {kind: [] for kind in self.kinds}
         checked = {
-            kind: self._check(x, y, times, self._targetTimes[answered], _SEED, kind)
+            kind: self._check(x, y, times, self._targetTimes[answered], _SEED, kind, misses[kind])
             for kind in self.kinds}
         passed = [
             kind for kind, (error, wins) in checked.items()
@@ -214,6 +217,7 @@ class XgbAdapter(ModelAdapter):
         self.belowFloor = not passed
         self.kind = min(passed or self.kinds, key=lambda kind: checked[kind][0])
         self.modelError, self.wins = checked[self.kind]
+        self.missRange = missRange(misses[self.kind])
         self.model, self.scale = self._train(x, y, _SEED, self.kind)
         self.horizonSeconds = horizonSeconds
         info(
@@ -251,12 +255,13 @@ class XgbAdapter(ModelAdapter):
         targetTimes: pd.Series,
         seed: int,
         kind: str,
+        misses: Union[list, None] = None,
     ) -> tuple[float, int]:
         """
         The error of forecasts made over the newest half of the rows, as a
         share of the last value's, and in how many of the periods it was lower.
         Each period is forecast by a model of only the rows whose targets were
-        observed by its start.
+        observed by its start. `misses` gets how far each forecast was off.
         """
         half = len(x) // 2
         error, lastValueError, wins = 0.0, 0.0, 0
@@ -270,6 +275,8 @@ class XgbAdapter(ModelAdapter):
             # The target is a change, so the last value predicts 0.
             periodError = float(np.abs(change - predicted).sum())
             periodLast = float(np.abs(change).sum())
+            if misses is not None:
+                misses.extend(change - predicted)
             error += periodError
             lastValueError += periodLast
             wins += periodError < periodLast

@@ -3773,22 +3773,24 @@
             }
             buildPaginationUI('obsDrawerPagination', allItems.length, obsObsCurrentPage, PAGE_SIZE, 'goToObsObsPage');
         } else {
-            head.innerHTML = '<tr><th>Obs Seq</th><th>Observed At</th><th>Created At</th><th>Value</th><th>Published</th></tr>';
+            head.innerHTML = '<tr><th>Obs Seq</th><th>Observed At</th><th>Created At</th><th>Value</th><th title="Where the neuron expects the value 8 times in 10">80% range</th><th>Published</th></tr>';
             const allItems = obsDrawerData.predictions;
             const start = (obsPredCurrentPage - 1) * PAGE_SIZE;
             allItems.slice(start, start + PAGE_SIZE).forEach(p => {
                 const row = document.createElement('tr');
                 const val = storedValueText(p.value, 80);
+                const range = p.low == null ? '-' : Number(p.low.toPrecision(6)) + ' to ' + Number(p.high.toPrecision(6));
                 row.innerHTML =
                     '<td>' + esc(p.observation_seq != null ? p.observation_seq : '-') + '</td>' +
                     '<td>' + (p.observed_at ? formatTimeAgo(p.observed_at) : '-') + '</td>' +
                     '<td>' + formatTimeAgo(p.created_at) + '</td>' +
                     '<td><code>' + esc(val) + '</code></td>' +
+                    '<td>' + esc(range) + '</td>' +
                     '<td>' + (p.published ? '<span class="badge bg-success">Yes</span>' : '<span class="badge bg-secondary">No</span>') + '</td>';
                 body.appendChild(row);
             });
             if (body.children.length === 0) {
-                body.innerHTML = '<tr><td colspan="5" class="text-center text-muted">No data yet.</td></tr>';
+                body.innerHTML = '<tr><td colspan="6" class="text-center text-muted">No data yet.</td></tr>';
             }
             buildPaginationUI('obsDrawerPagination', allItems.length, obsPredCurrentPage, PAGE_SIZE, 'goToObsPredPage');
         }

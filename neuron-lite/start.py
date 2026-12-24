@@ -25,7 +25,7 @@ from satorineuron import config
 from satorineuron import derived
 from satorineuron import ingest
 from satorineuron import VERSION
-from satorineuron.network_db import is_private
+from satorineuron.network_db import PUBLIC, is_private
 from satorineuron.relay_manager import LocalRelayManager
 from satorineuron.relay_watch import RelayWatch
 from satorineuron.init.wallet import WalletManager, readWalletLink
@@ -84,6 +84,28 @@ class _MarketRelays:
                     stream, provider, payment_channel=payment_channel)
             except Exception as e:
                 logging.warning(f'Market: subscribe failed {stream} on {url}: {e}')
+
+    async def keep_subscribed(self, provider, stream, bought, price):
+        """A bought stream is among our own subscriptions, with what
+        discovery lists for it, else what was listed when it was bought
+        (`bought`), else what an earlier subscription holds."""
+        db = self.startup.networkDB
+        if await asyncio.to_thread(db.is_subscribed, stream, provider):
+            return
+        earlier = next(
+            (s for s in await asyncio.to_thread(db.get_all)
+             if s['stream_name'] == stream and s['provider_pubkey'] == provider), {})
+        listed = next(
+            (s for s in self.startup.networkStreams
+             if s.get('stream_name') == stream and s.get('nostr_pubkey') == provider), {})
+        known = {k: v for d in (earlier, bought, listed) for k, v in d.items() if v not in (None, '')}
+        tags = known.get('tags') or []
+        await asyncio.to_thread(db.subscribe, {
+            **known, 'stream_name': stream, 'nostr_pubkey': provider,
+            'price_per_obs': price,
+            'tags': [t for t in tags.split(',') if t] if isinstance(tags, str) else tags,
+            'privacy': PUBLIC}, known.get('relay_url') or '')
+        await self.startup._networkRefreshFollowed()
 
     async def unsubscribe(self, provider, stream):
         await self.startup._publishUnsubscribeNow(stream, provider)
@@ -181,11 +203,13 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self._networkSubscribed: dict = {}  # relay_url -> set of (stream_name, provider_pubkey)
         self._networkRecentSeqs: dict = {}  # (stream_name, provider_pubkey) -> seqs of the values last taken
         self._networkProcessLocks: dict = {}  # (stream_name, provider_pubkey) -> the lock its values are processed under
+        self._networkRelayLocks: dict = {}  # event loop -> {relay_url: the lock its client is made and stopped under}
         self._networkPlan: dict = {}  # central's relay plan for this neuron: relays (in order), keep, publisher
         self._centralStreamUuids: dict = {}  # stream name -> central's uuid of it (_backfillCentralHistory)
         self._networkExplored: Optional[dict] = None  # what is known of central's streams as inputs (_networkExploreOnce)
         self._networkInputs: set = set()  # names of central's streams followed as inputs alone
         self._networkHeld: list = []  # the relays of the plan this neuron holds now
+        self._networkTaking: set = set()  # relays being taken for the plan: needed too (_neededRelays)
         self._networkWatch = RelayWatch()  # what each held relay delivered, and which to leave
         self._networkUnsent: dict = {}  # stream_name -> (observation, metadata) no relay took yet
         self._networkListeners: dict = {}  # relay_url -> asyncio.Task
@@ -330,9 +354,11 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         # contamination and silent crashes on every await.
         self._networkClients.clear()
         self._networkHeld = []
+        self._networkTaking = set()
         self._networkWatch = RelayWatch()
         self._networkPlanLock = asyncio.Lock()
         self._networkProcessLocks = {}  # a lock a value waited on was bound to the previous loop
+        self._networkRelayLocks = {}  # the same
         self._derivedWake = None  # the derived loop's (below) was bound to the previous loop
         self._networkListeners.clear()
         self._networkLinks = {}  # the earlier loop's closed its own; these were bound to it
@@ -619,18 +645,23 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
     async def _networkTake(self, relay_url: str, ConfigClass) -> bool:
         """Connect to a relay of the plan and announce our streams there.
         True when it answers."""
-        new = relay_url not in self._networkClients
-        client = await self._networkConnect(relay_url, ConfigClass)
-        if not client:
-            return False
-        if new:
-            await self._networkAnnouncePublications(relay_url)
-            if await asyncio.to_thread(self.networkDB.get_active_publications):
-                self._networkEnsureAccessRequestListener(relay_url)
+        self._networkTaking.add(relay_url)
         try:
-            return bool(await client.is_connected())
-        except Exception:
-            return False
+            before = self._networkClients.get(relay_url)
+            client = await self._networkConnect(relay_url, ConfigClass)
+            if not client:
+                return False
+            # a client that was being disconnected is not the one held now
+            if client is not before:
+                await self._networkAnnouncePublications(relay_url)
+                if await asyncio.to_thread(self.networkDB.get_active_publications):
+                    self._networkEnsureAccessRequestListener(relay_url)
+            try:
+                return bool(await client.is_connected())
+            except Exception:
+                return False
+        finally:
+            self._networkTaking.discard(relay_url)
 
     async def _networkHoldPlan(self, ConfigClass) -> None:
         """Hold the first `keep` relays of central's list that answer.
@@ -641,19 +672,24 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         hourly pass is also when a neuron returns to a relay it had left.
         """
         held = []
-        for relay_url in self._networkPlanRelays():
-            if len(held) >= self._networkPlanKeep():
-                break
-            if await self._networkTake(relay_url, ConfigClass):
-                held.append(relay_url)
-        if held != self._networkHeld and (held or self._networkHeld):
-            logging.info(
-                f"Network: holding {', '.join(held) or 'no relay'} "
-                f"of central's list", color='green')
-        for relay_url in set(self._networkHeld) - set(held):
-            self._networkWatch.forget(relay_url)
-        self._networkWatch.let_go.clear()  # central's order decides again
-        self._networkHeld = held
+        try:
+            for relay_url in self._networkPlanRelays():
+                if len(held) >= self._networkPlanKeep():
+                    break
+                if await self._networkTake(relay_url, ConfigClass):
+                    held.append(relay_url)
+                    # needed while the next is taken, not held yet
+                    self._networkTaking.add(relay_url)
+            if held != self._networkHeld and (held or self._networkHeld):
+                logging.info(
+                    f"Network: holding {', '.join(held) or 'no relay'} "
+                    f"of central's list", color='green')
+            for relay_url in set(self._networkHeld) - set(held):
+                self._networkWatch.forget(relay_url)
+            self._networkWatch.let_go.clear()  # central's order decides again
+            self._networkHeld = held
+        finally:
+            self._networkTaking.difference_update(held)
 
     async def _networkWatchLoop(self, ConfigClass) -> None:
         """Between the hourly passes, look at the held relays every few seconds."""
@@ -1090,55 +1126,67 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             except Exception as e:
                 logging.debug(f'Network: direct link to {link.label}: closing a part of it failed: {e}')
 
+    def _networkRelayLock(self, relay_url: str) -> asyncio.Lock:
+        """Held while a relay's client is made or stopped: two connects at once
+        make one client, and a disconnect waits for a connect under way. Its
+        holder never waits for _networkPlanLock, whose holder takes this one.
+        A lock works in one loop only, and with no network loop each sync call
+        (publishNowSync, tombstonePublicationSync) runs a loop of its own."""
+        loops = self._networkRelayLocks
+        for loop in [loop for loop in list(loops) if loop.is_closed()]:
+            loops.pop(loop, None)
+        return loops.setdefault(asyncio.get_running_loop(), {}).setdefault(relay_url, asyncio.Lock())
+
     async def _networkConnect(self, relay_url: str, ConfigClass):
         """Connect to a relay if not already connected. Returns client or None."""
         from satorilib.satori_nostr import SatoriNostr
-        if relay_url in self._networkClients:
-            return self._networkClients[relay_url]
-        try:
-            # follow_public off: the connection asks the relay for nothing
-            # public until it is told which streams, so it never pulls the
-            # relay's whole observation firehose, not even for a moment.
-            cfg = ConfigClass(
-                keys=self._networkSecretHex,
-                relay_urls=[relay_url],
-                follow_public=False,
-                direct=self._direct is not None)
-            client = SatoriNostr(cfg)
-            # Before start(): its subscription is what brings a setup message,
-            # and one that comes at once must find its handler.
-            if self._direct is not None:
-                client.set_direct_hooks(
-                    on_signal=self._direct.onSignal,
-                    record=self._direct.record)
-            await client.start()
+        async with self._networkRelayLock(relay_url):
+            if relay_url in self._networkClients:
+                return self._networkClients[relay_url]
             try:
-                await client.set_followed_streams(
-                    await self._networkFollowed())
+                # follow_public off: the connection asks the relay for nothing
+                # public until it is told which streams, so it never pulls the
+                # relay's whole observation firehose, not even for a moment.
+                cfg = ConfigClass(
+                    keys=self._networkSecretHex,
+                    relay_urls=[relay_url],
+                    follow_public=False,
+                    direct=self._direct is not None)
+                client = SatoriNostr(cfg)
+                # Before start(): its subscription is what brings a setup message,
+                # and one that comes at once must find its handler.
+                if self._direct is not None:
+                    client.set_direct_hooks(
+                        on_signal=self._direct.onSignal,
+                        record=self._direct.record)
+                await client.start()
+                try:
+                    await client.set_followed_streams(
+                        await self._networkFollowed())
+                except Exception as e:
+                    logging.warning(
+                        f'Network: follow setup failed on {relay_url}: {e}')
+                self._networkClients[relay_url] = client
+                self._networkSubscribed[relay_url] = set()
+                # start() does not fail on a relay it cannot reach; the client
+                # stays and keeps retrying, so a relay that is down now is used
+                # once it is back.
+                if await client.is_connected():
+                    logging.info(f'Network: connected to {relay_url}', color='green')
+                else:
+                    logging.warning(f'Network: no answer from {relay_url} yet')
+                # From the moment of connecting, for a pure publisher too: a
+                # buyer's subscription and payments come to a seller with no
+                # subscription of its own.
+                self._networkEnsureMarketListener(relay_url)
+                obs_task = self._networkListeners.get(relay_url)
+                if not (obs_task and not obs_task.done()):
+                    self._networkListeners[relay_url] = asyncio.ensure_future(
+                        self._networkListen(relay_url))
+                return client
             except Exception as e:
-                logging.warning(
-                    f'Network: follow setup failed on {relay_url}: {e}')
-            self._networkClients[relay_url] = client
-            self._networkSubscribed[relay_url] = set()
-            # start() does not fail on a relay it cannot reach; the client
-            # stays and keeps retrying, so a relay that is down now is used
-            # once it is back.
-            if await client.is_connected():
-                logging.info(f'Network: connected to {relay_url}', color='green')
-            else:
-                logging.warning(f'Network: no answer from {relay_url} yet')
-            # From the moment of connecting, for a pure publisher too: a
-            # buyer's subscription and payments come to a seller with no
-            # subscription of its own.
-            self._networkEnsureMarketListener(relay_url)
-            obs_task = self._networkListeners.get(relay_url)
-            if not (obs_task and not obs_task.done()):
-                self._networkListeners[relay_url] = asyncio.ensure_future(
-                    self._networkListen(relay_url))
-            return client
-        except Exception as e:
-            logging.warning(f'Network: failed to connect to {relay_url}: {e}')
-            return None
+                logging.warning(f'Network: failed to connect to {relay_url}: {e}')
+                return None
 
     async def _networkFollowed(self) -> list:
         """The events we need from a relay: the streams we subscribe to, as
@@ -1459,23 +1507,24 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
 
     async def _networkDisconnect(self, relay_url: str):
         """Disconnect from a relay and cancel its listeners."""
-        task = self._networkListeners.pop(relay_url, None)
-        if task and not task.done():
-            task.cancel()
-        artask = self._accessRequestListeners.pop(relay_url, None)
-        if artask and not artask.done():
-            artask.cancel()
-        mtask = self._marketListeners.pop(relay_url, None)
-        if mtask and not mtask.done():
-            mtask.cancel()
-        if relay_url in self._networkClients:
-            try:
-                await self._networkClients[relay_url].stop()
-            except Exception:
-                pass
-            del self._networkClients[relay_url]
-            self._networkSubscribed.pop(relay_url, None)
-            logging.info(f'Network: disconnected from {relay_url}', color='yellow')
+        async with self._networkRelayLock(relay_url):
+            task = self._networkListeners.pop(relay_url, None)
+            if task and not task.done():
+                task.cancel()
+            artask = self._accessRequestListeners.pop(relay_url, None)
+            if artask and not artask.done():
+                artask.cancel()
+            mtask = self._marketListeners.pop(relay_url, None)
+            if mtask and not mtask.done():
+                mtask.cancel()
+            if relay_url in self._networkClients:
+                try:
+                    await self._networkClients[relay_url].stop()
+                except Exception:
+                    pass
+                self._networkClients.pop(relay_url, None)
+                self._networkSubscribed.pop(relay_url, None)
+                logging.info(f'Network: disconnected from {relay_url}', color='yellow')
 
     async def _networkProcessObservation(
             self, obs, *, round_num: Optional[int] = None,
@@ -1653,11 +1702,13 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         # The streams a model forecasts with now.
         names = {uuid: name for name, uuid in uuids.items()}
         known = {}      # the streams it predicts that have a model now: the inputs it forecasts with
+        more = {}       # and what else central is told of them: what the inputs add, the stream's profile
         newly = set()   # inputs a model starts to use, followed from the end of this step
         for streamUuid, model in list(engine.streamModels.items()):
-            taken = []
+            taken, adds = [], None
             if model.forecastsWith() == engines.NeighboursAdapter.__name__:
                 taken = [names[uuid] for uuid in model.extra.neighbours if uuid in names]
+                adds = getattr(model.extra, 'adds', lambda: None)()
                 for name in taken:
                     entry = explored.setdefault(name, {})
                     if name not in predicted and now - (entry.get('used') or 0) >= explore.KEEP_FOLLOWING:
@@ -1666,7 +1717,21 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             mine = names.get(streamUuid)
             if mine in predicted:
                 known[mine] = sorted(set(taken) - {mine})
-        self._networkReportInputs(known, predicted, now)
+                said = {}
+                if known[mine] and adds is not None:
+                    # The check's error with the inputs over its error without them.
+                    said['error'] = round(max(0.0, 1.0 - adds), 6)
+                profile = [
+                    {'input': names[e['uuid']], 'score': round(float(e['score']), 6),
+                     'strength': round(float(e['strength']), 6), 'lead': int(e['lead']), 'sign': int(e['sign']),
+                     'steady': int(e['steady']), 'tries': int(e['tries']), 'rows': int(e['rows'])}
+                    for e in getattr(model, 'inputsProfile', ())
+                    if e['score'] > 0 and names.get(e['uuid'], mine) != mine][:explore.PROFILE_TOLD]
+                if profile:
+                    said['profile'] = profile
+                if said:
+                    more[mine] = said
+        self._networkReportInputs(known, predicted, now, more)
         for name in listed:
             entry = explored.get(name) or {}
             # A stream whose values are gone from the store is read afresh.
@@ -1678,7 +1743,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             elif (entry.get('seen') or entry.get('used')) and uuids[name] not in engine.inputs:
                 engine.holdInput(uuids[name])
         name = explore.nextLook(self.nostrPubkey or '', listed, predicted, explored, now,
-                                explore.hints(plan['streams'], predicted))
+                                explore.hints(plan['streams'], predicted),
+                                explore.scores(plan['streams'], predicted))
         if name is not None:
             self._networkExploreLook(engine, publisher, name, uuids[name], name in predicted, explored, now)
         # An input a model starts to use is looked at once more at the next
@@ -1689,13 +1755,18 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self.networkDB.set_meta(self.EXPLORE_META_KEY, json.dumps(explored))
         return self._networkSetInputs(explore.followed(explored, predicted, now) & set(listed))
 
-    def _networkReportInputs(self, known: dict, predicted, now: float) -> None:
+    def _networkReportInputs(self, known: dict, predicted, now: float, more: dict = None) -> None:
         """Tells central the inputs this neuron's models use, {stream:
         [inputs]}, when that changed since central last took it, and again
         each week while in use (explore.inUse, explore.toReport). `known`:
         the streams it predicts that have a model now, with the model's
-        inputs. Central makes of the neurons' reports the hints it hands
-        out with its stream list."""
+        inputs. `more`: what else there is to say of a stream, {stream:
+        {'error': its check with the inputs over its check without them,
+        'profile': what goes with the stream by the engine's correlation
+        profile}}; it goes with whatever is said of the stream, and a
+        stream with a profile is told though its model takes no input.
+        Central makes of the neurons' reports the hints it hands out with
+        its stream list, each with a score."""
         from satorineuron import explore
 
         try:
@@ -1703,12 +1774,17 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         except ValueError:
             reported = {}
         uses = explore.inUse(known, predicted, reported)
-        report = explore.toReport(uses, reported, now)
+        more = more or {}
+        report = explore.toReport(uses, reported, now, [stream for stream in more if more[stream].get('profile')])
         tell = getattr(self.server, 'reportInputs', None)       # a satorilib from before the call: nothing is told
         if report is None or tell is None:
             return
-        taken = tell(report) is not None
-        explore.reportNoted(reported, uses, taken, now)
+        more = {stream: more[stream] for stream in report if stream in more}
+        try:
+            taken = (tell(report, more) if more else tell(report)) is not None
+        except TypeError:       # a satorilib that takes the inputs alone
+            more, taken = {}, tell(report) is not None
+        explore.reportNoted(reported, uses, taken, now, [stream for stream in more if more[stream].get('profile')])
         self.networkDB.set_meta(self.REPORTED_META_KEY, json.dumps(reported))
         said = ', '.join(f"{stream}: {' '.join(inputs) or 'none'}" for stream, inputs in sorted(report.items()))
         logging.info(
@@ -2064,7 +2140,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         Numeric streams run through the unified engine (StreamModel + adapters /
         training) via predictForRelay; non-numeric streams echo the last value
         (the engine cannot store non-numeric values). The forecast is saved to
-        the predictions table and published on the {stream}_pred publication.
+        the predictions table and published on the {stream}_pred publication,
+        with its 80% range where it is of one of central's streams.
         """
         import json
 
@@ -2091,13 +2168,23 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             method = 'echo'
 
         try:
+            # One of central's streams: the prediction names the game it was
+            # made by, so central counts it in that game's contests.
+            centrals = self._networkIsCentrals(provider_pubkey)
+            game = self._networkGame(stream_name)[0] if centrals else None
+            # Its range goes with it: central stores it beside the number.
+            ranged = {}
+            if method == 'engine' and centrals:
+                range_ = self._relayRange(stream_name, provider_pubkey)
+                ranged = {'range_': range_} if range_ is not None else {}
             pred_id = await asyncio.to_thread(
                 self.networkDB.save_prediction,
                 stream_name,
                 provider_pubkey,
                 value=value_str,
                 observation_seq=observation.seq_num,
-                observed_at=observation.timestamp)
+                observed_at=observation.timestamp,
+                **ranged)
             logging.info(
                 f'Network: prediction #{pred_id} for {stream_name} '
                 f'({method})', color='cyan')
@@ -2107,11 +2194,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                     self.networkDB.is_private_publication, pred_stream):
                 return
             # Publish prediction to all connected relays
-            # One of central's streams: the prediction names the game it was
-            # made by, so central counts it in that game's contests.
-            game = (self._networkGame(stream_name)[0]
-                    if self._networkIsCentrals(provider_pubkey) else None)
-            await self._networkPublishObservation(pred_stream, value_str, game=game)
+            await self._networkPublishObservation(pred_stream, value_str, game=game, **ranged)
             await asyncio.to_thread(
                 self.networkDB.mark_prediction_published, pred_id)
         except Exception as e:
@@ -2332,6 +2415,14 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             model.ingestForRelay(frame)
             return None
         return model.predictForRelay(frame)
+
+    def _relayRange(self, stream_name: str, provider_pubkey: str) -> Union[tuple, None]:
+        """(low, high), the 80% range around the forecast the stream's model
+        just gave (StreamModel.relayRange), or None."""
+        from satorineuron.relay_ids import relay_stream_ids
+        engine = self.ensureEngine()
+        model = engine.streamModels.get(relay_stream_ids(stream_name, provider_pubkey)[0].uuid)
+        return getattr(model, 'relayRange', None)
 
     def _createRelayModel(self, engine, stream_name: str, provider_pubkey: str,
                           sub_id, pub_id):
@@ -2644,11 +2735,13 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
 
     async def _networkPublishObservation(self, stream_name: str, value,
                                          game: Union[str, None] = None, *,
+                                         range_: Union[tuple, None] = None,
                                          timestamp: Optional[int] = None,
                                          round_num: Optional[int] = None,
                                          predict: bool = True) -> int:
         """Publish an observation to all connected relays. `game` is the
-        game a prediction of one of central's streams is for (_networkGame).
+        game a prediction of one of central's streams is for (_networkGame),
+        `range_` the (low, high) sent with it when its model gave one.
         A derived stream's value (satorineuron.derived) is dated `timestamp`
         (the end of its window, not now), saved under `round_num` (the
         window's identity), and forecast only if `predict`; a caller that
@@ -2695,7 +2788,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             timestamp=ts,
             value=value,
             seq_num=seq_num,
-            **({'game': game} if game else {}))
+            **({'game': game} if game else {}),
+            **({'range': list(range_)} if range_ else {}))
         source = {}
         if pub.get('source_stream_name'):
             source['source_stream_name'] = pub['source_stream_name']
@@ -3332,6 +3426,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         needs the connection alive between publishes to keep its listeners
         running and to stay discoverable.
 
+        A relay being taken for the plan (_networkTaking) is needed too.
+
         With central's relay plan: the relays held from it, the relay of
         each subscription that is not to one of central's streams (those
         arrive on the held relays), and, with active publications, the
@@ -3340,14 +3436,14 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         subs = self.networkDB.get_active()
         if self._networkPlanRelays():
             publisher = self._networkPlan.get('publisher')
-            needed = set(self._networkHeld)
+            needed = set(self._networkHeld) | self._networkTaking
             needed |= {s['relay_url'] for s in subs
                        if s.get('relay_url') and s['provider_pubkey'] != publisher}
             if self.networkDB.get_active_publications():
                 needed |= {r['relay_url']
                            for r in self.networkDB.get_user_added_relays()}
             return needed
-        needed = {s['relay_url'] for s in subs}
+        needed = {s['relay_url'] for s in subs} | self._networkTaking
         if self.networkDB.get_active_publications():
             for r in self.networkDB.get_relays():
                 needed.add(r['relay_url'])
@@ -3534,12 +3630,14 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         followed = {(s['stream_name'], s['provider_pubkey']) for s in desired}
 
         async def carries_another(relay_url: str) -> bool:
-            """Whether the relay is held, or carries a subscription that is
-            not being hunted. Such a relay is kept though it has none of the
-            hunted streams: leaving it would silence a healthy stream."""
-            if relay_url in self._networkHeld:
-                return True
+            """Whether the relay is held or being taken, or carries a
+            subscription that is not being hunted. Such a relay is kept though
+            it has none of the hunted streams: leaving it would silence a
+            healthy stream."""
             subs = await asyncio.to_thread(self.networkDB.get_active)
+            # looked at after the read: a take may have begun during it
+            if relay_url in self._networkHeld or relay_url in self._networkTaking:
+                return True
             return any(
                 s.get('relay_url') == relay_url
                 and (s['stream_name'], s['provider_pubkey']) in followed

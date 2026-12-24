@@ -16,6 +16,8 @@ from satoriengine.veda.data import StreamForecast
 from satoriengine.veda.adapters import (
     ModelAdapter, StarterAdapter, XgbAdapter, XgbTreesAdapter, XgbChronosAdapter, ETSAdapter,
     TimesFmAdapter, NeighboursAdapter, beatsLastValue)
+from satoriengine.veda.adapters.ranges import changeRange, rangeAround
+from satoriengine.veda.priority import predicting
 from satoriengine.veda.storage import EngineStorageManager
 
 
@@ -69,29 +71,20 @@ MIN_HORIZONS_FOR_TRAINED_MODEL = 3
 # (Engine.holdInput): what a model reads of a stream (interface.CHECK_HISTORY).
 INPUT_VALUES = 5000
 
-# Only expose adapters whose dependency loaded successfully.
-VALID_ADAPTER_CHOICES = ['auto'] + [
-    k for k, v in ADAPTER_REGISTRY.items() if v is not None
-]
-
 
 def _getPreferredAdapterSetting() -> str:
-    """Read engine.preferred_adapter from neuron config; 'auto' if absent."""
-    try:
-        from satorineuron import config as _neuronConfig
-        cfg = _neuronConfig.get() or {}
-        engineCfg = cfg.get('engine') or {}
-        return engineCfg.get('preferred_adapter', 'auto') or 'auto'
-    except Exception:
-        return 'auto'
+    """'auto', whatever was once chosen on the page (engine.preferred_adapter in
+    the config, no longer read). For development alone, SATORI_ADAPTER in the
+    environment names one of ADAPTER_REGISTRY."""
+    return os.environ.get('SATORI_ADAPTER') or 'auto'
 
 
 def buildPreferredAdapters() -> list:
     """
-    Resolve the preferredAdapters list from neuron config.
+    Resolve the preferredAdapters list (_getPreferredAdapterSetting).
 
     - 'auto'  → ETS → XGBoost → Starter (skipping any None entries)
-    - explicit key → user's pick first, Starter appended as a safety net
+    - explicit key → that one first, Starter appended as a safety net
     """
     choice = _getPreferredAdapterSetting()
     auto = [a for a in AUTO_ADAPTERS if a is not None]
@@ -227,6 +220,16 @@ class StreamModel:
     # Kept over a restart by its model file and its _passedPath file.
     extra: Union[ModelAdapter, None] = None
     _extraHorizon: Union[int, None] = None
+    # The range of the chosen adapter's misses in its check (_checkStable), for
+    # one that does not check itself: each training makes it a new model.
+    _checkedRange: Union[tuple, None] = None
+    # (low, high): the 80% range around the forecast predictForRelay last gave,
+    # None where it has none (_rangeAround).
+    relayRange: Union[tuple, None] = None
+    # The correlation profile of this stream and the other streams the neuron
+    # holds, made anew at each training turn (_profileInputs): what the neuron
+    # tells central of the streams that go with this one. It forecasts nothing.
+    inputsProfile: tuple = ()
     # What the last training turn that finished trained on: how many values,
     # the newest one's time, the horizon and the pilot
     # (_single_training_iteration).
@@ -262,8 +265,7 @@ class StreamModel:
         streamModel._modelLock = threading.RLock()
         streamModel.sink = sink
         streamModel.cpu = getProcessorCount()
-        # Config-driven: reads engine.preferred_adapter from neuron config
-        # ('auto' = [ETS, XGB, Starter]; explicit key forces that adapter).
+        # Automatic, unless SATORI_ADAPTER names another (_getPreferredAdapterSetting).
         streamModel.preferredAdapters = buildPreferredAdapters()
         streamModel.defaultAdapters = buildPreferredAdapters()
         streamModel.failedAdapters = []
@@ -382,7 +384,8 @@ class StreamModel:
             data: DataFrame with columns [date_time (datetime64 UTC), value, id]
         """
         try:
-            with self._modelLock:
+            # Prediction first: a search steps aside from here to the forecast (priority.py).
+            with predicting(), self._modelLock:
                 insertedRows = self._ingestData(data)
 
                 # Trigger prediction when new observation arrives
@@ -408,18 +411,46 @@ class StreamModel:
 
         Returns:
             The forecast value as a string, or None if no forecast could be made.
+            Its 80% range is left in relayRange.
         """
         try:
-            with self._modelLock:
+            # Prediction first: a search steps aside from here to the forecast (priority.py).
+            with predicting(), self._modelLock:
+                self.relayRange = None
                 self._ingestData(data)
                 forecast = self._runForecast(self.stable)
                 if isinstance(forecast, pd.DataFrame):
                     value = str(StreamForecast.firstPredictionOf(forecast))
                     self._keepPrediction(value, str(datetimeToUnixTimestamp(now())))
+                    self.relayRange = self._rangeAround(float(value))
                     return value
                 return None
         except Exception as e:
             error(f"Relay prediction failed for stream {self.streamUuid}: {e}")
+            return None
+
+    def _rangeAround(self, forecast: float) -> Union[tuple, None]:
+        """The 80% range around the forecast the stable model just gave
+        (ranges.py): from its own misses at this horizon, else (the last value,
+        or a model loaded with none) from the stream's changes over the
+        horizon. Callers hold self._modelLock. A range that cannot be made
+        never costs the forecast."""
+        try:
+            misses = None
+            if self.forecastsWith() is not None:
+                model = self._forecaster(self.stable)
+                misses = model.missRange if model.checksItself or model is self.extra else self._checkedRange
+                if getattr(model, 'horizonSeconds', self.horizonSeconds) != self.horizonSeconds:
+                    misses = None       # it gives the last value there
+            low, high = rangeAround(forecast, misses or changeRange(self.data, self.horizonSeconds)) or (None, None)
+            if low is None:
+                return None
+            # A count or a price is not expected under zero: a stream that never was has no range there.
+            if low < 0 <= forecast and not (pd.to_numeric(self.data['value'], errors='coerce') < 0).any():
+                low = 0.0
+            return low, high
+        except Exception as e:
+            warning(f"No range for stream {self.streamUuid}: {e}")
             return None
 
     def ingestForRelay(self, data: pd.DataFrame) -> None:
@@ -630,7 +661,9 @@ class StreamModel:
                 if getattr(adapter, 'checksItself', False):
                     passed = model.model is not None and not model.belowFloor
                 else:
-                    passed = beatsLastValue(copy.deepcopy(model), data, horizon)
+                    checked = copy.deepcopy(model)
+                    passed = beatsLastValue(checked, data, horizon)
+                    model.missRange = checked.missRange
             except Exception as e:
                 warning(f"{adapter.__name__} could not be tried for {self.streamUuid[:8]}: {e}")
                 continue
@@ -735,8 +768,26 @@ class StreamModel:
                 return
         finished = self._train()
         checked = self._checkStable()
+        self._profileInputs()
         if finished and checked is not False:
             self._turnDone = turn
+
+    def _profileInputs(self) -> None:
+        """For a stream on Automatic: the correlation profile of the stream
+        and the other streams this neuron holds (NeighboursAdapter.profileOf),
+        kept in inputsProfile. Outside the lock, as the check is, and it
+        steps aside for predictions. It changes no model and no forecast, and
+        a profile that cannot be made leaves the last one."""
+        if NeighboursAdapter is None or NeighboursAdapter.others is None:
+            return
+        with self._modelLock:
+            if not self._automatic():
+                return
+            data, horizon = self.data, self.horizonSeconds
+        try:
+            self.inputsProfile = tuple(NeighboursAdapter(uid=self.streamUuid).profileOf(data, horizon))
+        except Exception as e:
+            warning(f"No profile of other streams for {self.streamUuid[:8]}: {e}")
 
     def _checkStable(self):
         """Whether the stable model's forecasts beat the last value on this
@@ -783,6 +834,7 @@ class StreamModel:
             fallback = None
         with self._modelLock:
             self._passedCheck = type(model) if passed else None
+            self._checkedRange = model.missRange if passed else None
             self.fallback = fallback or self.fallback
         try:
             path = self._passedPath(type(model))

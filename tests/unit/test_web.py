@@ -289,7 +289,12 @@ def keys_client(app, tmp_path):
         sess['session_id'] = 'sid'
     manager = MagicMock()
     manager.wallet.isDecrypted = True
+    # an import takes keys out of config.yaml: a temporary one, never this checkout's
+    from functools import partial
+    from satorineuron.config import config as files
+    (tmp_path / 'config').mkdir()
     with patch.dict(routes._session_wallets, {'sid': manager}), \
+            patch('satorineuron.config.remove', partial(files.remove, path=str(tmp_path / 'config' / 'config.yaml'))), \
             patch('satorineuron.config.keysPath',
                   side_effect=lambda filename=None: str(tmp_path / filename) if filename else str(tmp_path)), \
             patch('satorineuron.config.get', return_value={}), \
@@ -521,10 +526,9 @@ class TestKeyFilesImport:
     @pytest.mark.unit
     def test_import_clears_the_old_aliases_last_prediction_time(self, keys_client):
         client, keys = keys_client
-        import web.routes as routes  # noqa: F401
-        cfg = {'base predict last submit ts': 123, 'reward address': '0xabc', 'ui port': 1}
-        with patch('satorineuron.config.get', side_effect=lambda *a, **k: dict(cfg)), \
-                patch('satorineuron.config.put', side_effect=lambda *a, data=None, **k: (cfg.clear(), cfg.update(data))):
-            response = self._upload(client, {'alias.yaml': _key('a'), 'wallet.yaml': _key('w')})
+        import yaml
+        cfg = keys / 'config' / 'config.yaml'
+        cfg.write_text(yaml.dump({'base predict last submit ts': 123, 'reward address': '0xabc', 'ui port': 1}))
+        response = self._upload(client, {'alias.yaml': _key('a'), 'wallet.yaml': _key('w')})
         assert response.status_code == 200, response.get_json()
-        assert cfg == {'ui port': 1}
+        assert yaml.safe_load(cfg.read_text()) == {'ui port': 1}

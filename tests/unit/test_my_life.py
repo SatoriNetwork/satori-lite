@@ -936,50 +936,12 @@ def test_the_daily_pattern_and_related_streams_start_at_the_number_the_page_give
     assert xgb._MIN_ROWS == neighbours._MIN_FIT == interface.CHECK_MIN_ROWS
 
 
-def test_the_timesfm_card_says_how_many_values_it_needs_from_the_engines_constant_and_not_a_second_number(
-        browser, monkeypatch):
-    """The card said 'about 400 values with known outcomes' when TimesFM is eligible from TIMESFM_MIN_POINTS (350) and
-    its check is made from there (the short check under 400 answered values): the number is the engine's, in
-    interface beside SHORT_MIN_VALUES, handed to the template by the route as that one is. The page holds no second
-    number for it."""
-    from satoriengine.veda.adapters import interface
-
-    def page():
-        r = browser.get('/local-predictions')
-        assert r.status_code == 200
-        return ' '.join(r.get_data(as_text=True).split())
-
-    assert interface.TIMESFM_MIN_POINTS == 350
-    assert 'and at least 350 values per stream. Streams below that' in page()
-    assert 'about 400 values' not in page()
-    monkeypatch.setattr(interface, 'TIMESFM_MIN_POINTS', 500)
-    assert 'and at least 500 values per stream. Streams below that' in page()
-
-
-def test_the_engine_line_says_how_many_values_timesfm_needs_from_the_engines_constant_and_not_a_second_number(
-        browser, monkeypatch):
-    """updateStreamMeta said '(until 350 points and 4 GB of free memory)' of a stream TimesFM is chosen for and not running
-    on: the 350 typed in the script, and 'points' where the page says values. It is the template's {{ timesfmMinValues }}."""
-    from satoriengine.veda.adapters import interface
-
-    def page():
-        r = browser.get('/local-predictions')
-        assert r.status_code == 200
-        return ' '.join(r.get_data(as_text=True).split())
-
-    assert interface.TIMESFM_MIN_POINTS == 350
-    assert '(until 350 values and 4 GB of free memory)' in page() and 'until 350 points' not in page()
-    monkeypatch.setattr(interface, 'TIMESFM_MIN_POINTS', 500)
-    assert '(until 500 values and 4 GB of free memory)' in page()
-    assert '350' not in page()
-
-
 def a_card(card_id):
-    """One card of Local predictions' adapter choice, as the template has it, in plain text (its tags taken out)."""
+    """The card that says what the prediction engine does, as the template has it, in plain text (its tags taken out)."""
     page = (TEMPLATES / 'local_predictions.html').read_text()
     start = page.index(f'id="{card_id}"')
-    ends = [page.find(after, start) for after in ('class="mode-card"', 'class="adapter-actions"')]      # the next card, or the last's end
-    return ' '.join(re.sub(r'<[^>]+>', ' ', page[start:min(e for e in ends if e != -1)]).split())
+    end = page.index('data-widget-id=', start)      # the next card of the page
+    return ' '.join(re.sub(r'<[^>]+>', ' ', page[start:end]).split())
 
 
 def class_labels():
@@ -1010,67 +972,6 @@ def test_the_automatic_card_says_beaten_the_last_value_once_and_then_that_it_use
     assert 'uses it only where it has beaten the last value on that stream\'s own history' in card
 
 
-def a_choice_in_settings(name):
-    """The adapter class Settings' choice `name` gives (engine.ADAPTER_REGISTRY): where TimesFM cannot be imported (no torch
-    in this environment) a stand-in that declines every stream, as the real one does below TIMESFM_MIN_POINTS values."""
-    from satoriengine.veda.engine import ADAPTER_REGISTRY
-    return ADAPTER_REGISTRY[name] or type('TimesFmAdapter', (), {'condition': staticmethod(lambda **kwargs: 0.0)})
-
-
-def a_stream_model_under(chosen, values=100):
-    """A StreamModel of `values` daily values whose Settings choice is `chosen` (an adapter class), the auto chain behind it
-    as engine.buildPreferredAdapters puts it."""
-    import pandas as pd
-    from satoriengine.veda.adapters import StarterAdapter, XgbAdapter
-    from satoriengine.veda.engine import StreamModel
-    model = StreamModel()
-    model.preferredAdapters = [chosen, XgbAdapter, StarterAdapter]
-    model.defaultAdapters = [XgbAdapter, StarterAdapter]
-    model.failedAdapters, model.cpu, model.horizonSeconds = [], 4, None
-    model.data = pd.DataFrame({'date_time': pd.date_range('2026-01-01', periods=values, freq='D', tz='UTC'),
-                               'value': range(values), 'id': [str(i) for i in range(values)]})
-    return model
-
-
-def an_extra_forecasts_in_place_of_the_default_model(model):
-    """StreamModel._usesExtra for a default model that gives the last value, with an extra that passed at the stream's horizon."""
-    from satoriengine.veda.adapters import XgbAdapter
-    model.extra, model._extraHorizon = object(), model.horizonSeconds
-    return model._usesExtra(XgbAdapter(uid='x'))
-
-
-def test_the_ets_card_says_what_a_stream_does_where_ets_has_not_won_and_that_the_other_extras_are_not_tried():
-    """The card said 'Everywhere else the stream runs as Automatic'. It does not: with ETS chosen in Settings the stream is
-    not on Automatic (StreamModel._automatic), so where ETS has not won it forecasts with the daily pattern, or the last
-    value where that has not won either (_forecaster), and the other extras (Related streams, TimesFM) are not tried:
-    _tryExtras and _usesExtra need _automatic()."""
-    from satoriengine.veda.adapters import ETSAdapter, XgbAdapter
-    from satoriengine.veda.engine import AUTO_EXTRAS
-    model = a_stream_model_under(ETSAdapter)                                      # ETS chosen in Settings
-    assert not model._automatic() and not an_extra_forecasts_in_place_of_the_default_model(model)
-    assert an_extra_forecasts_in_place_of_the_default_model(a_stream_model_under(XgbAdapter))    # on Automatic one does
-    labels = class_labels()
-    others = {a.__name__ for a in AUTO_EXTRAS} - {'ETSAdapter'}
-    assert others <= {'NeighboursAdapter', 'TimesFmAdapter'}                   # the two the card names are all there are
-    card = a_card('adapterCardEts')
-    assert 'runs as Automatic' not in card and 'Everywhere else' not in card
-    assert ('Where it has not, the stream uses the daily pattern where that has beaten the last value, and the last value '
-            'where it has not') in card
-    assert f"({labels['NeighboursAdapter']} and {labels['TimesFmAdapter']} are tried only on Automatic)" in card
-
-
-def test_the_ets_card_gives_what_ets_was_tested_on_and_not_every_stream():
-    """'In tests on prices and hourly temperature it almost never beat the last value a day ahead' is of the network's price
-    and temperature streams, which are predicted CENTRAL_HORIZON_SECONDS ahead: a private stream has no horizon (its next
-    value is predicted), and was not what was tested."""
-    from satoriengine.veda.engine import CENTRAL_HORIZON_SECONDS
-    assert CENTRAL_HORIZON_SECONDS == 24 * 3600
-    card = a_card('adapterCardEts')
-    assert ("In tests on the network's price and temperature streams, which are predicted a day ahead, it almost never beat "
-            "the last value, so expect it to be used on few of them") in card
-    assert 'expect nearly every stream' not in card and 'on prices and hourly temperature' not in card
-
-
 @pytest.mark.parametrize('path', ['/my-life', '/local-predictions'])
 def test_a_page_names_its_icon_and_the_icon_is_served(browser, path):
     """A browser asked the server for /favicon.ico on every page load, and got a 404 (base.html named no icon): the head
@@ -1082,31 +983,6 @@ def test_a_page_names_its_icon_and_the_icon_is_served(browser, path):
     served = browser.get(icon.group(1))
     assert served.status_code == 200 and served.mimetype == 'image/svg+xml'
     assert b'<svg' in served.get_data()
-
-
-def test_the_timesfm_card_says_what_a_stream_does_where_timesfm_has_not_won_or_cannot_be_used():
-    """The card said 'Everywhere else the stream runs as Automatic' and 'use Automatic until they qualify'. With TimesFM
-    chosen in Settings the stream is not on Automatic (StreamModel._automatic), so a stream TimesFM declines (under
-    TIMESFM_MIN_POINTS values, or on a machine that cannot hold it: chooseAdapter goes on down the chain) or has not beaten
-    the last value on is forecast with the daily pattern, or the last value where that has not won either, and the other
-    extras (ETS, Related streams) are not tried: _tryExtras and _usesExtra need _automatic()."""
-    from satoriengine.veda.adapters import XgbAdapter
-    from satoriengine.veda.engine import AUTO_EXTRAS
-    chosen = a_choice_in_settings('timesfm')
-    model = a_stream_model_under(chosen)                                          # 100 values: under TIMESFM_MIN_POINTS
-    assert chosen.condition(data=model.data) == 0
-    assert model.chooseAdapter() is XgbAdapter                                    # the daily pattern, as the card says
-    assert not model._automatic() and not an_extra_forecasts_in_place_of_the_default_model(model)
-    labels = class_labels()
-    others = {a.__name__ for a in AUTO_EXTRAS} - {'TimesFmAdapter'}
-    assert others <= {'ETSAdapter', 'NeighboursAdapter'}                          # the two the card names are all there are
-    card = a_card('adapterCardTimesfm')
-    assert 'runs as Automatic' not in card and 'Everywhere else' not in card and 'use Automatic' not in card
-    assert ("Where it has not, the stream uses the daily pattern where that has beaten the last value, and the last value "
-            "where it has not") in card
-    assert f"({labels['ETSAdapter']} and {labels['NeighboursAdapter']} are tried only on Automatic)" in card
-    assert ('are not forecast with it until they qualify: they use the daily pattern or the last value, so you can select '
-            'it safely now') in card
 
 
 def test_the_automatic_card_names_what_it_tries_in_the_engines_order_and_my_lifes_words(browser):
@@ -1266,3 +1142,13 @@ def test_when_a_visit_is(start, end, here, says):
                            + f'; console.log(whenText({visit}, "Asia/Tokyo", {json.dumps(here)}))'],
                           capture_output=True, text=True, timeout=60)
     assert done.stdout.strip().startswith(says), done.stderr
+
+
+def test_no_page_and_no_call_lets_a_user_pick_the_model(browser):
+    """Every stream is on Automatic: the choice is gone from Local predictions, with the call that kept it."""
+    r = browser.get('/local-predictions')
+    page = r.get_data(as_text=True)
+    assert r.status_code == 200 and 'id="adapterCardAuto"' in page
+    assert 'adapterChoice' not in page and '/api/settings/adapter' not in page and 'applyAdapter' not in page
+    assert browser.get('/api/settings/adapter').status_code == 404
+    assert browser.post('/api/settings/adapter', json={'adapter': 'ets'}).status_code == 404

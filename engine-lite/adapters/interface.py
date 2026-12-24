@@ -4,6 +4,7 @@ from typing import Union, Optional, Any
 import joblib
 import os
 from satorilib.logging import error, debug, info
+from satoriengine.veda.adapters.ranges import answersOf, missRange
 
 
 def stepsAhead(data: pd.DataFrame, horizonSeconds: Optional[int]) -> int:
@@ -80,14 +81,11 @@ def beatsLastValue(model: "ModelAdapter", data: pd.DataFrame, horizonSeconds: Op
     The answer is what a forecast is judged against: the next value or, with a
     horizon, the first value at or after the top of the clock hour plus the
     horizon. A forecast that is not a number fails it.
+    The model given is left with the range of these forecasts' misses
+    (missRange).
     """
-    times = pd.to_datetime(data['date_time'])
     values = pd.to_numeric(data['value'], errors='coerce').to_numpy(dtype=float)
-    if horizonSeconds is None:
-        answer = np.arange(1, len(data) + 1)
-    else:
-        answer = np.asarray(times.searchsorted(
-            times.dt.floor('H') + pd.Timedelta(seconds=horizonSeconds)))
+    answer = answersOf(pd.to_datetime(data['date_time']), horizonSeconds)
     answered = np.flatnonzero(answer < len(data))
     if len(answered) >= CHECK_MIN_ROWS:
         short = False
@@ -110,15 +108,17 @@ def beatsLastValue(model: "ModelAdapter", data: pd.DataFrame, horizonSeconds: Op
     forecasts = iter(
         _eachFitAnew(model, frames, horizonSeconds) if short and model.fitsAnew
         else model.predictMany(frames, horizonSeconds))
-    error, lastValueError, wins = 0.0, 0.0, 0
+    error, lastValueError, wins, misses = 0.0, 0.0, 0, []
     for period in periods:
         periodError, periodLast = 0.0, 0.0
         for row in period:
-            periodError += abs(values[answer[row]] - next(forecasts))
+            misses.append(values[answer[row]] - next(forecasts))
+            periodError += abs(misses[-1])
             periodLast += abs(values[answer[row]] - values[row])
         error += periodError
         lastValueError += periodLast
         wins += periodError < periodLast
+    model.missRange = missRange(misses)
     return bool(error <= CHECK_MAX_ERROR * lastValueError and wins >= winsNeeded)
 
 
@@ -139,6 +139,10 @@ class ModelAdapter:
     # (zero-shot): its forecasts are the same asked in one call, which the
     # check of a short stream then does (beatsLastValue).
     fitsAnew: bool = True
+    # How far its forecasts missed in its check, as the 10% and 90% point
+    # (ranges.py). None before a check. Saved with the model: a stream with a
+    # value a day is forecast after a restart before it is checked again.
+    missRange: Union[tuple, None] = None
 
     def __init__(self, *args, **kwargs):
         self.model = None

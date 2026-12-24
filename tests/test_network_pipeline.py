@@ -53,6 +53,8 @@ def harness(monkeypatch):
         h._networkListeners = {}
         h._networkRecentSeqs = {}
         h._networkProcessLocks = {}
+        h._networkRelayLocks = {}
+        h._networkTaking = set()
         h._networkPlan = {}
         h._networkInputs = set()
         h._networkHeld = []
@@ -1981,6 +1983,31 @@ class TestOncePerDay:
         assert [(o.stream_name, o.game) for o in sent] == [('bitcoin_pred', None), ('bitcoin_pred', 'game')]
         assert 'game' not in sent[0].to_dict() and sent[1].to_dict()['game'] == 'game'
 
+    def _ranged(self, h, monkeypatch, range_, forecast='61000.0', publisher='central-pub'):
+        """What is sent and what is kept of one prediction whose model gave `range_`."""
+        self._setup(h, publisher=publisher)
+        self._central_tells(h, self.DAILY)
+        h._networkClients['wss://relay1'] = relay = mock.AsyncMock()
+        h._relayPredict = lambda *a, **k: forecast
+        h._relayRange = lambda *a: range_
+        assert self._at(h, monkeypatch, 1, 5, 1, publisher=publisher) == 1
+        kept = h.networkDB.get_predictions('bitcoin', publisher)[0]
+        return relay.publish_observation.call_args[0][0].to_dict(), (kept['low'], kept['high'])
+
+    def test_a_range_is_sent_and_kept_with_a_prediction_of_centrals_stream(self, harness, monkeypatch):
+        sent, kept = self._ranged(harness, monkeypatch, (60000.5, 62000.0))
+        assert sent['value'] == '61000.0' and sent['game'] == 'game'
+        assert sent['range'] == [60000.5, 62000.0] and kept == (60000.5, 62000.0)
+
+    @pytest.mark.parametrize('range_, forecast, publisher', [
+        (None, '1.5', 'central-pub'),               # the model has none
+        ((1.0, 2.0), None, 'central-pub'),          # no forecast: the value echoed
+        ((1.0, 2.0), '1.5', 'someone-else')])       # not central's stream
+    def test_else_the_prediction_is_the_event_it_always_was(
+            self, harness, monkeypatch, range_, forecast, publisher):
+        sent, kept = self._ranged(harness, monkeypatch, range_, forecast, publisher)
+        assert 'range' not in sent and kept == (None, None)
+
     def test_a_prediction_of_another_providers_stream_names_no_game(self, harness, monkeypatch):
         self._setup(harness, publisher='someone-else')
         self._central_tells(harness, self.DAILY)                # central has a stream of the same name
@@ -2423,3 +2450,244 @@ class TestPrivateStreamAndCentral:
         quiet.collectAndSubmitPredictions()
         assert queued == [] and flushed == []
         _nothing_left(quiet)
+
+
+class _Slow:
+    """A relay client that takes a moment to start and to stop."""
+
+    made: list = []
+
+    def __init__(self, config):
+        self.url = config['relay_urls'][0]
+        self.running = False
+        _Slow.made.append(self)
+
+    async def start(self):
+        self.began = sum(not c.running for c in _Slow.made)
+        await asyncio.sleep(0.05)
+        self.running = True
+
+    async def stop(self):
+        await asyncio.sleep(0.02)
+        self.running = False
+
+    async def is_connected(self):
+        return self.running
+
+    async def set_followed_streams(self, followed):
+        pass
+
+
+class TestOneClientPerRelay:
+
+    @pytest.fixture
+    def relays(self, harness, monkeypatch):
+        import satorilib.satori_nostr
+        monkeypatch.setattr(satorilib.satori_nostr, 'SatoriNostr', _Slow)
+        _Slow.made = []
+
+        async def listen(relay_url):
+            pass
+
+        harness._networkSecretHex = 'b' * 64
+        harness._direct = None
+        harness._networkListen = listen
+        harness._networkEnsureMarketListener = lambda relay_url: None
+        harness._accessRequestListeners, harness._marketListeners = {}, {}
+        return harness
+
+    def test_two_connects_at_once_make_one_client(self, relays):
+        async def run():
+            return await asyncio.gather(
+                relays._networkConnect('ws://r', dict),
+                relays._networkConnect('ws://r', dict))
+        first, second = asyncio.run(run())
+        assert _Slow.made == [first]
+        assert second is first and relays._networkClients == {'ws://r': first}
+
+    def test_a_disconnect_waits_for_a_connect_under_way(self, relays):
+        async def run():
+            connect = asyncio.create_task(relays._networkConnect('ws://r', dict))
+            await asyncio.sleep(0.01)
+            await relays._networkDisconnect('ws://r')
+            await connect
+        asyncio.run(run())
+        assert [c.running for c in _Slow.made] == [False]
+        assert relays._networkClients == {}
+
+    def test_two_disconnects_at_once_raise_nothing(self, relays):
+        async def run():
+            await relays._networkConnect('ws://r', dict)
+            await asyncio.gather(relays._networkDisconnect('ws://r'),
+                                 relays._networkDisconnect('ws://r'))
+        asyncio.run(run())
+        assert relays._networkClients == {}
+
+    def test_two_threads_with_a_loop_each_do_not_wait_for_one_another(self, relays):
+        """With no network loop each sync call runs a loop of its own, and a
+        lock shared by two loops would hang one of them for good."""
+        failed = []
+
+        def call():
+            async def both():
+                await relays._networkConnect('ws://r', dict)
+                await relays._networkDisconnect('ws://r')
+            try:
+                asyncio.run(asyncio.wait_for(both(), 5))
+            except BaseException as e:
+                failed.append(repr(e))
+
+        threads = [threading.Thread(target=call, daemon=True) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(8)
+        assert failed == [] and not any(t.is_alive() for t in threads)
+
+        async def later():
+            relays._networkRelayLock('ws://r')
+        asyncio.run(later())
+        assert len(relays._networkRelayLocks) == 1  # the closed loops' are gone
+
+    def test_relays_still_connect_side_by_side(self, relays):
+        async def run():
+            await asyncio.gather(relays._networkConnect('ws://a', dict),
+                                 relays._networkConnect('ws://b', dict))
+        asyncio.run(run())
+        # both had started before either was up
+        assert [c.began for c in _Slow.made] == [1, 2]
+
+    def test_a_relay_taken_while_it_is_let_go_is_announced_to_afresh(self, relays):
+        announced = []
+
+        async def announce(relay_url):
+            announced.append(relay_url)
+
+        relays._networkAnnouncePublications = announce
+
+        async def run():
+            await relays._networkConnect('ws://r', dict)
+            leaving = asyncio.create_task(relays._networkDisconnect('ws://r'))
+            await asyncio.sleep(0.01)
+            answered = await relays._networkTake('ws://r', dict)
+            await leaving
+            return answered
+        assert asyncio.run(run())
+        assert announced == ['ws://r']
+        assert relays._networkClients['ws://r'].running
+
+
+class TestARelayBeingTaken:
+    """A discovery that ends while the plan takes a relay leaves it alone."""
+
+    @staticmethod
+    def _discovery_ends_meanwhile(h, relay_url, while_taking):
+        """A discovery of `relay_url` ends while `while_taking` is announced to."""
+        announce = h._networkAnnouncePublications
+
+        async def discovers(url):
+            await announce(url)
+            if url == while_taking:
+                await h._networkDiscoverRelay(relay_url, None)
+
+        h._networkAnnouncePublications = discovers
+
+    @pytest.mark.parametrize('meanwhile', ['ws://relay-a', 'ws://relay-b'])
+    def test_neither_it_nor_one_taken_before_it_is_disconnected(self, planned, meanwhile):
+        # 'a' taken while 'a' is (the relay itself), and 'a' while 'b' is (one
+        # taken before, not yet among the held)
+        self._discovery_ends_meanwhile(planned, 'ws://relay-a', meanwhile)
+        _refresh_and_hold(planned)
+        assert planned.dropped == []
+        assert planned._networkHeld == ['ws://relay-a', 'ws://relay-b']
+        assert set(planned._networkClients) == set(planned._networkHeld)
+        assert planned._networkTaking == set()
+
+    def test_one_that_does_not_answer_is_let_go_as_before(self, planned):
+        planned.unreachable = {'ws://relay-a'}
+        _refresh_and_hold(planned)
+        assert planned._networkHeld == ['ws://relay-b', 'ws://relay-c']
+        assert planned._networkTaking == set()
+        asyncio.run(planned._networkPrune())
+        assert planned.dropped == ['ws://relay-a']
+
+    def test_a_pass_that_fails_leaves_none_needed(self, planned):
+        async def fails(url):
+            if url == 'ws://relay-b':
+                raise RuntimeError('boom')
+
+        planned._networkAnnouncePublications = fails
+        with pytest.raises(RuntimeError):
+            _refresh_and_hold(planned)
+        assert planned._networkTaking == set()
+
+
+# ── A bought stream is a subscription ────────────────────────────────
+
+class TestKeepSubscribed:
+    """What the market asks for each open buy (_MarketRelays.keep_subscribed):
+    a Buy whose receipt was lost saved no subscription of its own."""
+
+    @pytest.fixture
+    def relays(self, harness):
+        harness.networkStreams = []
+        harness.refreshed = 0
+
+        async def refresh():
+            harness.refreshed += 1
+
+        harness._networkRefreshFollowed = refresh
+        return harness
+
+    def keep(self, h, price=1000, **bought):
+        asyncio.run(start._MarketRelays(h).keep_subscribed('p' * 64, 'walk', {'name': 'Walk', **bought}, price))
+        return h.networkDB.get_active()
+
+    def test_it_is_saved_as_discovery_lists_it(self, relays):
+        relays.networkStreams = [{
+            'stream_name': 'walk', 'nostr_pubkey': 'p' * 64, 'name': 'A walk', 'description': 'steps',
+            'cadence_seconds': 60, 'price_per_obs': 5, 'encrypted': True, 'tags': ['a', 'b'],
+            'relay_url': 'ws://r', 'metadata': None}]
+        [row] = self.keep(relays)
+        assert (row['name'], row['cadence_seconds'], row['price_per_obs'], row['tags'], row['relay_url'],
+                row['privacy']) == ('A walk', 60, 1000, 'a,b', 'ws://r', 'public')
+        assert relays.networkDB.is_subscribed('walk', 'p' * 64) and relays.refreshed == 1
+
+    def test_one_not_listed_is_saved_with_what_the_buy_knows(self, relays):
+        [row] = self.keep(relays)
+        assert (row['name'], row['price_per_obs']) == ('Walk', 1000)
+
+    def test_before_any_discovery_it_is_saved_as_it_was_listed_when_bought(self, relays):
+        """After a restart nothing is discovered yet. With no cadence a row is
+        never seen as stale again once a value came, so nothing would look for
+        the stream on another relay."""
+        alias = '02' + 'a' * 64
+        [row] = self.keep(relays, description='steps', cadence_seconds=60, encrypted=True, tags=['a', 'b'],
+                          relay_url='ws://r', metadata={'alias_pubkey': alias})
+        assert (row['name'], row['description'], row['cadence_seconds'], row['encrypted'], row['tags'],
+                row['relay_url'], row['provider_alias_pubkey'], row['price_per_obs']) == (
+                    'Walk', 'steps', 60, 1, 'a,b', 'ws://r', alias, 1000)
+        db = relays.networkDB
+        db.save_observation('walk', 'p' * 64, json.dumps({'value': '1'}), 'e1', seq_num=1)
+        assert not db.is_locally_stale('walk', 'p' * 64, row['cadence_seconds'])
+        later = time.time() + 3600
+        with mock.patch('satorineuron.network_db.time.time', return_value=later):
+            assert db.is_locally_stale('walk', 'p' * 64, row['cadence_seconds'])
+
+    def test_what_is_listed_now_comes_before_what_was_listed_when_bought(self, relays):
+        relays.networkStreams = [{'stream_name': 'walk', 'nostr_pubkey': 'p' * 64, 'cadence_seconds': 30,
+                                  'relay_url': 'ws://new'}]
+        [row] = self.keep(relays, cadence_seconds=60, relay_url='ws://r', description='steps')
+        assert (row['cadence_seconds'], row['relay_url'], row['description']) == (30, 'ws://new', 'steps')
+
+    def test_an_earlier_subscription_gives_what_neither_lists(self, relays):
+        relays.networkDB.subscribe({'stream_name': 'walk', 'nostr_pubkey': 'p' * 64, 'name': 'Old',
+                                    'cadence_seconds': 30, 'tags': ['x']}, 'ws://old')
+        relays.networkDB.unsubscribe('walk', 'p' * 64)
+        [row] = self.keep(relays)
+        assert (row['name'], row['cadence_seconds'], row['tags'], row['relay_url']) == ('Walk', 30, 'x', 'ws://old')
+
+    def test_one_already_subscribed_is_left_as_it_is(self, relays):
+        relays.networkDB.subscribe({'stream_name': 'walk', 'nostr_pubkey': 'p' * 64, 'name': 'Mine'}, 'ws://r')
+        before = relays.networkDB.get_active()
+        assert self.keep(relays) == before and relays.refreshed == 0

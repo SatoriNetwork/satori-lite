@@ -41,7 +41,7 @@ LOG_WAIT = 120            # seconds a log waits for the save: the engine may be 
 LOG_AHEAD = 60            # a value may be dated this many seconds ahead of the clock, no more (the clocks differ)
 
 CONFIDENCE_NOTE = (
-    "There is no confidence number: the engine keeps one point forecast per value and nothing of its spread. How sure "
+    "There is no confidence number: the engine gives no probability with a forecast. How sure "
     "is read from track_record (skill is 1 - mean_abs_error / last_value_mean_abs_error over every scored pair stored "
     "for the stream: above 0 the forecasts beat repeating the last value, 0 or below they do not, null when under "
     f"{SKILL_MIN_SCORED} pairs are scored or the last value was never off) and from forecasts_with ('last value' means "

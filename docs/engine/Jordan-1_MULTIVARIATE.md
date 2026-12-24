@@ -168,7 +168,7 @@ reached through `TimesFmAdapter._ensureModel()` and
 
 ```yaml
 engine:
-  preferred_adapter: multivariate
+  # the opt-in is SATORI_ADAPTER=multivariate in the environment (preferred_adapter is not read since 2026-12-20)
   multivariate:
     head: xgboost
     top_k: 5
