@@ -1,7 +1,9 @@
 """What a neuron holds of its person's phones, given to them as one file (Download) or deleted (Wipe): every point and
 event Ingest signed, what was made from them (km a day, each forecast, the models that read them), the names of their
-places, and Ingest's events on the neuron's own relay. The pairing, the stream names and the time zone stay."""
+places, and Ingest's events on the neuron's own relay. A Wipe then has Ingest replace each phone's newest point on the
+relay it publishes to. The pairing, the stream names and the time zone stay."""
 import json
+import logging
 import math
 import sqlite3
 import time
@@ -12,6 +14,8 @@ from ..network_db import stored_value
 from ..relay_ids import relay_stream_ids
 from .life import NAMES, _names
 
+
+logger = logging.getLogger(__name__)
 
 PAGE = 5000        # how many points a Download reads and sends at once
 
@@ -78,9 +82,11 @@ def export(db, me):
     yield ("\n   ]\n  }\n ]" if last else "]") + "," + rest[1:]
 
 
-def wipe(startup):
-    """Delete all of it. Every step can run again and finds its work without what an earlier one deleted, so a Wipe cut
-    off is finished by the next. NotWiped, with words for the person, whatever did not finish."""
+def wipe(startup) -> bool:
+    """Delete all of it here, then have Ingest replace the relay's copy (ingest.wipe_relay). Every step can run again
+    and finds its work without what an earlier one deleted, so a Wipe cut off is finished by the next, and one with
+    nothing left here still asks Ingest. NotWiped, with words for the person, for whatever did not finish here; else
+    True when the relay's copy is replaced too, False when it is still there."""
     try:
         db, me = startup.networkDB, startup.nostrPubkey
         keys, made = ingest.ingest_pubkeys(db), wiped_streams(db, me)
@@ -111,3 +117,9 @@ def wipe(startup):
         raise NotWiped(str(e)) from e
     except Exception as e:
         raise NotWiped(str(e) or type(e).__name__) from e
+    try:
+        ingest.wipe_relay(db, startup._networkSecretHex, startup.ingestUrl)
+    except Exception as e:
+        logger.warning("The relay's copy of the phone location was not replaced: %s", e)
+        return False
+    return True

@@ -1,6 +1,7 @@
-"""The neuron's side of Ingest, our server for private streams (central ingest/SPEC.md parts 1, 3, 5, 6): the label
-Ingest tags a stream's points with, the identity code and its counter (made, or shown again), what OwnTracks is given
-to use it, the signed request that asks which streams are ours, and the answer applied to subscription rows.
+"""The neuron's side of Ingest, our server for private streams (central ingest/SPEC.md parts 1, 3, 5, 6, 7): the
+label Ingest tags a stream's points with, the identity code and its counter (made, or shown again), what OwnTracks is
+given to use it, the signed request that asks which streams are ours, the answer applied to subscription rows, and the
+signed request that takes our last points off the relay.
 
 Everything here is computed from the neuron's secret key and what Ingest says, the same bytes as Ingest's own
 `crypto.py`, `identity.py` and `neuron.py` (tests/test_ingest.py checks it against that code).
@@ -112,14 +113,18 @@ def owntracks_link(config: dict) -> str:
     return "owntracks:///config?inline=" + urllib.parse.quote(inline, safe="")
 
 
-# ── The directory request ────────────────────────────────────────────
+# ── The signed requests ──────────────────────────────────────────────
 
 def directory_request(secret_hex: str, base_url: str, n: int, now: int | None = None) -> tuple[str, bytes, str]:
     """(url, body, Authorization header) of the signed request that asks Ingest for this neuron's streams and
     carries the counter `n`: NIP-98, kind 27235 with tags u (the url), method POST and payload (the body's sha256),
     its header `Nostr <base64 of the event JSON>`."""
-    url = base_url.rstrip("/") + "/directory"
-    body = json.dumps({"counter": n}, separators=(",", ":")).encode()
+    return _signed_post(secret_hex, base_url.rstrip("/") + "/directory", {"counter": n}, now)
+
+
+def _signed_post(secret_hex: str, url: str, data: dict, now: int | None) -> tuple[str, bytes, str]:
+    """(url, body, Authorization header) of a POST of `data` as JSON to `url`, signed with the neuron's key."""
+    body = json.dumps(data, separators=(",", ":")).encode()
     tags = [Tag.parse(["u", url]), Tag.parse(["method", "POST"]),
             Tag.parse(["payload", hashlib.sha256(body).hexdigest()])]
     builder = EventBuilder(Kind(NIP98_KIND), "").tags(tags)
@@ -147,6 +152,24 @@ def ask_directory(db, secret_hex: str, base_url: str, post=None, now: int | None
     except ValueError:
         raise IngestError("the directory's answer is not JSON") from None
     return apply_answer(db, answer)
+
+
+def wipe_relay(db, secret_hex: str, base_url: str, post=None, now: int | None = None, timeout: float = 30) -> None:
+    """Have Ingest put an event with no point in the place of each stream's last one on the relay (SPEC part 7): the
+    neuron cannot, those events being signed by Ingest's key. Returns when Ingest says it did so for every stream
+    this neuron has of its key; else raises IngestError, or what `post` raises when Ingest is not reached."""
+    url, body, header = _signed_post(secret_hex, base_url.rstrip("/") + "/wipe", {}, now)
+    response = (post or requests.post)(
+        url, data=body, headers={"Authorization": header, "Content-Type": "application/json"}, timeout=timeout)
+    if response.status_code != 200:
+        raise IngestError(f"the wipe answered {response.status_code}")
+    try:
+        replaced = set(response.json()["streams"])
+    except (ValueError, KeyError, TypeError):
+        raise IngestError("the wipe's answer names no streams") from None
+    key = ingest_pubkey(db)
+    if {r["stream_name"] for r in db.get_all() if r["provider_pubkey"] == key} - replaced:
+        raise IngestError("Ingest did not replace every stream this neuron has from it")
 
 
 # ── The answer ───────────────────────────────────────────────────────

@@ -1,7 +1,7 @@
 """Your phone's location on My life: how to stop it, Download it, Wipe it (satorineuron/places/holding.py).
 
-Through the real routes on a real NetworkDB. The engine and the neuron's own relay are recorded stand-ins here; what
-they do is in tests/engine/test_forget_stream.py and tests/test_relay_manager.py.
+Through the real routes on a real NetworkDB. The engine, the neuron's own relay and Ingest are recorded stand-ins here;
+what they do is in tests/engine/test_forget_stream.py, tests/test_relay_manager.py and central ingest/tests/test_wipe.py.
 """
 import json
 import os
@@ -14,6 +14,8 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
+import requests
+from nostr_sdk import Keys
 
 from satorineuron import derived, ingest, network_db
 from satorineuron.derived.windows import next_boundary
@@ -58,6 +60,31 @@ def parts(neuron):
     neuron.aiengine, neuron.localRelay, neuron._engineLock = seen, seen, nullcontext()
     neuron.ensureEngine = lambda: seen
     return seen
+
+
+class Ingest:
+    """Ingest's /wipe as the neuron posts to it: `status` and `streams` are its answer, `raises` not reaching it;
+    `asked` keeps each URL and `seen` what was still held here when it came."""
+
+    def __init__(self, neuron):
+        self.neuron, self.asked, self.seen = neuron, [], []
+        self.status, self.streams, self.raises, self.relay = 200, [OLD_LOC, LOC], None, None
+
+    def post(self, url, data=None, headers=None, timeout=None):
+        self.asked.append(url)
+        self.seen.append((held(self.neuron.networkDB), list(self.relay.relay if self.relay else [])))
+        if self.raises:
+            raise self.raises
+        return SimpleNamespace(status_code=self.status, json=lambda: {'streams': self.streams})
+
+
+@pytest.fixture(autouse=True)
+def server(neuron, monkeypatch):
+    """No test here reaches the real Ingest."""
+    fake = Ingest(neuron)
+    neuron._networkSecretHex, neuron.ingestUrl = Keys.generate().secret_key().to_hex(), 'https://ingest.test'
+    monkeypatch.setattr(ingest.requests, 'post', fake.post)
+    return fake
 
 
 def point(db, stream, provider, at, value=None):
@@ -153,11 +180,12 @@ def test_the_block_says_the_studys_three_sentences_and_the_confirm(browser):
             'New code cuts off every phone set up before.',
             'Every point held here from your phones, as sent, with your place names and daily kilometres.',
             'Deletes them from this neuron. A relay keeps each phone\'s newest point, encrypted so only this neuron and '
-            'our server can read it, until a newer one replaces it.'):
+            'our server can read it: Wipe puts an empty one in its place. Stop first: a phone still sending puts its '
+            'next point here and on the relay again.'):
         assert sentence in re.sub(r' ([,.])', r'\1', said).replace('&gt;', '>')
     page = browser.get('/my-life').get_data(as_text=True)
-    assert ('Wipe all phone location from this neuron? This cannot be undone. A phone still sending goes on adding '
-            'points.') in page
+    assert ('Wipe all phone location, here and on the relay? This cannot be undone. A phone still sending adds '
+            'points again.') in page
     assert re.search(r'id="phoneBlock"[^>]*display: none', page)
     assert re.search(r'<a[^>]*href="/p2p"[^>]*>New code</a>', page)
 
@@ -188,7 +216,10 @@ def test_the_wipes_answer_is_said_at_its_button_and_nowhere_else(browser):
     page = browser.get('/my-life').get_data(as_text=True)
     assert re.search(r'id="wipeBtn"(?:(?!</button>).)*</button>\s*<div id="wipeSaid"', page, re.S)
     for answer, said in (
-            ('({json: async () => ({success: true})})', 'Wiped.'),
+            ('({json: async () => ({success: true, relay_replaced: true})})',
+             'Wiped here, and the relay&#39;s copy is replaced with an empty one.'),
+            ('({json: async () => ({success: true, relay_replaced: false})})',
+             'Wiped here. The relay&#39;s copy is still there: press Wipe again.'),
             ('({json: async () => ({error: "Not wiped: the disk is short. Press Wipe again."})})',
              'Not wiped: the disk is short. Press Wipe again.'),
             ('Promise.reject("gone")', 'The Wipe may not have finished: press Wipe again. (gone)')):
@@ -324,7 +355,7 @@ def test_wipe_deletes_the_five(neuron, parts, browser):
     db.set_meta('place_names', json.dumps([{'lat': LAT, 'lon': -0.1, 'name': 'Renamed since'}]))
     assert PLACE.encode() in files(db) and str(LAT).encode() in files(db)      # there to be deleted
     r = wipe(browser)
-    assert r.status_code == 200 and r.get_json() == {'success': True}
+    assert r.status_code == 200 and r.get_json() == {'success': True, 'relay_replaced': True}
     assert held(db) == NOTHING
     assert db.get_meta('place_names') is None
     assert db.get_derived(KM)['cursor'] == next_boundary(NOW, 'UTC')          # the next whole day
@@ -477,7 +508,7 @@ def test_a_wipe_cut_off_is_finished_by_the_next(neuron, parts, browser, monkeypa
     if at == 'rows':
         assert held(again)['observations']
     neuron.networkDB, parts.forgotten, parts.relay = again, [], []
-    assert wipe(browser).get_json() == {'success': True}
+    assert wipe(browser).get_json() == {'success': True, 'relay_replaced': True}
     assert held(again) == NOTHING and parts.forgotten and parts.relay
     assert str(LAT).encode() not in files(again) and PLACE.encode() not in files(again)
 
@@ -539,3 +570,52 @@ def test_a_database_held_open_by_another_is_not_wiped(neuron, parts, browser, mo
     reader.close()
     assert wipe(browser).status_code == 200
     assert str(LAT).encode() not in files(db)
+
+
+# ── 5. The relay's copy ─────────────────────────────────────────────
+
+def test_ingest_is_asked_after_everything_here_is_deleted(neuron, parts, server, browser):
+    server.relay = parts
+    world(neuron.networkDB)
+    assert wipe(browser).get_json() == {'success': True, 'relay_replaced': True}
+    assert server.asked == ['https://ingest.test/wipe']
+    assert server.seen == [(NOTHING, [sorted(PHONE_KEYS)])]     # deleted here, the own relay's events too, then asked
+
+
+def test_a_wipe_with_nothing_left_here_still_asks(neuron, parts, server, browser):
+    world(neuron.networkDB)
+    server.raises = requests.ConnectionError('down')
+    assert wipe(browser).get_json() == {'success': True, 'relay_replaced': False}
+    assert held(neuron.networkDB) == NOTHING
+    server.raises = None
+    assert wipe(browser).get_json() == {'success': True, 'relay_replaced': True}
+    assert len(server.asked) == 2 and browser.get('/api/my-life').get_json()['phone'] is True   # the button is there
+
+
+@pytest.mark.parametrize('answer', [
+    {'raises': requests.ConnectionError('down')},       # not reached
+    {'raises': requests.Timeout('slow')},
+    {'status': 404},                                    # an Ingest with no such route yet
+    {'status': 503},                                    # the relay did not take it
+    {'streams': []},                                    # it does not know the stream this neuron has from it
+    {'streams': None},
+], ids=['not-reached', 'timeout', 'no-route', 'relay-no', 'not-its-stream', 'not-an-answer'])
+def test_the_relays_copy_is_said_to_be_still_there(neuron, parts, server, browser, answer):
+    world(neuron.networkDB)
+    for name, value in answer.items():
+        setattr(server, name, value)
+    r = wipe(browser)
+    assert r.status_code == 200 and r.get_json() == {'success': True, 'relay_replaced': False}
+    assert held(neuron.networkDB) == NOTHING                    # wiped here all the same
+
+
+def test_a_neuron_whose_network_never_started_says_the_relays_copy_is_still_there(neuron, parts, server, browser):
+    world(neuron.networkDB)
+    del neuron._networkSecretHex
+    assert wipe(browser).get_json() == {'success': True, 'relay_replaced': False} and server.asked == []
+
+
+def test_nothing_is_asked_of_ingest_when_the_wipe_here_did_not_finish(neuron, parts, server, browser):
+    world(neuron.networkDB)
+    neuron.aiengine, neuron.ensureEngine = None, lambda: None
+    assert wipe(browser).status_code == 500 and server.asked == []

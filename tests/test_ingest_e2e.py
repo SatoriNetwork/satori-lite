@@ -23,7 +23,7 @@ from nostr_sdk import Keys
 from websockets.asyncio.client import connect
 
 import satorilib
-from satorilib.satori_nostr import SatoriNostrConfig
+from satorilib.satori_nostr import SatoriNostr, SatoriNostrConfig
 from satorilib.satori_nostr.models import DatastreamObservation, InboundObservation
 from satorineuron import ingest
 from tests.neuron_start import start
@@ -738,3 +738,69 @@ class TestEndToEnd:
                 task.cancel()
             for client in list(neuron._networkClients.values()):
                 await client.stop()
+
+    @pytest.mark.asyncio
+    async def test_the_empty_event_a_wipe_leaves_makes_nothing_live_or_at_a_start(
+            self, neuron, relay, theirs, ingest_keys, monkeypatch, capsys):  # noqa: F811
+        """A Wipe has Ingest put an event with no content in the point's place (central ingest/SPEC.md part 7). The
+        relay hands it to the neuron that is subscribed, and again to one that subscribes later."""
+        server = FakeIngest(theirs, ingest_keys, relay=relay.url, now=int(time.time()))
+        monkeypatch.setattr(ingest.requests, 'post', server.post)
+        neuron._networkRunEngine = mock.AsyncMock()
+        log = mock.MagicMock()
+        monkeypatch.setattr(start, 'logging', log)
+        handed, handle = [], SatoriNostr._handle_observation_event
+
+        async def spy(client, event):
+            handed.append(event.content())
+            await handle(client, event)
+        monkeypatch.setattr(SatoriNostr, '_handle_observation_event', spy)
+        db, ingest_pub = neuron.networkDB, ingest_keys.public_key().to_hex()
+
+        async def stop():
+            for task in list(neuron._networkListeners.values()) + list(neuron._marketListeners.values()):
+                task.cancel()
+            for client in list(neuron._networkClients.values()):
+                await client.stop()
+
+        def nothing_said():
+            assert log.warning.call_args_list == [] and log.error.call_args_list == []
+            out = capsys.readouterr()
+            assert 'Error' not in out.out + out.err and 'Failed' not in out.out + out.err
+
+        try:
+            code(neuron)
+            stream_of(server, neuron)
+            assert await neuron._networkIngestAsk(SatoriNostrConfig) is True
+            await asyncio.sleep(0.3)
+            signer = theirs.event.Signer(ingest_keys, lambda: POINT['tst'] + 5)
+            await post_event(relay, signer.observation(neuron.nostrPubkey, NAME, POINT))
+            assert await until(lambda: db.get_observations(NAME, ingest_pub))
+            rows, saved = db.get_all(), db.get_observations(NAME, ingest_pub)
+            capsys.readouterr()
+
+            await post_event(relay, signer.empty(neuron.nostrPubkey, NAME))     # live
+            assert await until(lambda: '' in handed)
+            await asyncio.sleep(0.3)
+            assert [e['content'] for e in relay.events] == ['']               # the point is off the relay
+            assert db.get_observations(NAME, ingest_pub) == saved and db.get_all() == rows
+            nothing_said()
+
+            # a start after the Wipe: nothing held, and the relay hands a new subscriber what it holds
+            await stop()
+            db._get_conn().execute('DELETE FROM observations')
+            db._get_conn().commit()
+            neuron._networkClients, neuron._networkListeners = {}, {}
+            neuron._networkSubscribed, neuron._networkRecentSeqs = {}, {}
+            handed.clear()
+            capsys.readouterr()
+            log.reset_mock()
+            await neuron._networkIngestAsk(SatoriNostrConfig)
+            assert await until(lambda: handed)
+            await asyncio.sleep(0.3)
+            assert handed == ['']
+            assert db.get_observations(NAME, ingest_pub) == [] and db.get_all() == rows
+            neuron._networkRunEngine.assert_not_called()
+            nothing_said()
+        finally:
+            await stop()

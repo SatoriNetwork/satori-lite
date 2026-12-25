@@ -159,7 +159,8 @@
           </button>
           <div id="wipeSaid" aria-live="polite"></div>
           <div class="small">Deletes them from this neuron. A relay keeps each phone's newest point, encrypted so only this
-            neuron and our server can read it, until a newer one replaces it.</div>
+            neuron and our server can read it: Wipe puts an empty one in its place. Stop first: a phone still sending puts
+            its next point here and on the relay again.</div>
         </div>
       </div>
     </div>
@@ -272,7 +273,7 @@ function renamePlace(button) {
 }
 
 async function wipeLocation(button) {
-  if (!confirm('Wipe all phone location from this neuron? This cannot be undone. A phone still sending goes on adding points.')) return;
+  if (!confirm('Wipe all phone location, here and on the relay? This cannot be undone. A phone still sending adds points again.')) return;
   button.disabled = true;
   showAlert('Wiping… this can take a minute. Leave the page open.', 'info', 'wipeSaid');
   let said, type = 'danger';
@@ -280,7 +281,9 @@ async function wipeLocation(button) {
     const resp = await fetch('/api/my-life/location/wipe', {method: 'POST',
       headers: {'Content-Type': 'application/json'}, body: '{}'});
     const data = await resp.json();
-    if (data.success) { said = 'Wiped.'; type = 'success'; } else said = data.error;
+    if (!data.success) said = data.error;
+    else if (data.relay_replaced) { said = "Wiped here, and the relay's copy is replaced with an empty one."; type = 'success'; }
+    else { said = "Wiped here. The relay's copy is still there: press Wipe again."; type = 'warning'; }
   } catch (err) {
     said = 'The Wipe may not have finished: press Wipe again. (' + err + ')';
   }

@@ -314,15 +314,16 @@ def location_file():
 @my_life.route('/api/my-life/location/wipe', methods=['POST'])
 @routes.login_required
 def location_wipe():
-    """Delete it all. A JSON body, which a form on another site cannot send."""
+    """Delete it all, here and on the relay; `relay_replaced` False says the relay's copy is still there. A JSON body,
+    which a form on another site cannot send."""
     if not isinstance(request.get_json(silent=True), dict):
         return jsonify({'error': 'A JSON body is needed'}), 400
     startup = routes.get_startup()
     if startup is None:
         return jsonify({'error': 'The neuron has not started yet; try again in a minute.'}), 503
     try:
-        holding.wipe(startup)
+        replaced = holding.wipe(startup)
     except holding.NotWiped as e:
         logger.exception('The phone location was not wiped')
         return jsonify({'error': f'Not wiped: {e}. Press Wipe again.'}), 500
-    return jsonify({'success': True})
+    return jsonify({'success': True, 'relay_replaced': replaced})

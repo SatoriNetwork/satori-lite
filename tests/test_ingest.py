@@ -80,7 +80,7 @@ class Answer:
 
 
 class FakeIngest:
-    """Ingest's /directory route (app.py), without FastAPI: the same NIP-98 check and the same Directory. `post` is
+    """Ingest's /directory and /wipe routes (app.py), without FastAPI: the same NIP-98 check and the same Directory. `post` is
     what the neuron calls in place of `requests.post`; `sent` keeps what it was called with."""
 
     def __init__(self, theirs, ingest_keys, relay=RELAY, now=NOW):
@@ -94,6 +94,12 @@ class FakeIngest:
         self.sent.append((url, data, headers))
         if self.override is not None:
             return Answer(*self.override)
+        if url.endswith("/wipe"):
+            wipe = self.theirs_url().replace("/directory", "/wipe")
+            pubkey = self.theirs.identity.verify_nip98(headers.get("Authorization"), wipe, "POST", data, self.now)
+            if url != wipe or pubkey is None:
+                return Answer(401, {"detail": "bad event"})
+            return Answer(200, {"streams": self.directory.streams(pubkey)})
         pubkey = self.theirs.identity.verify_nip98(headers.get("Authorization"), self.theirs_url(), "POST", data, self.now)
         if url != self.theirs_url() or pubkey is None:
             return Answer(401, {"detail": "bad event"})
@@ -499,3 +505,36 @@ def test_the_keys_of_ingests_from_before_are_kept(db):
     assert ingest.ingest_pubkeys(db) == {old}
     ingest.apply_answer(db, {'ingest': new, 'relay': 'wss://r', 'streams': []})
     assert ingest.ingest_pubkeys(db) == {old, new} and ingest.ingest_pubkey(db) == new
+
+
+# ── The Wipe's ask (SPEC part 7) ─────────────────────────────────────
+
+class TestWipeRelay:
+
+    def wipe(self, db, keys, server, **kw):
+        return ingest.wipe_relay(db, keys.secret_key().to_hex(), BASE, post=server.post, now=NOW, **kw)
+
+    def test_the_ask_is_signed_by_the_neurons_key_for_the_wipes_own_address(self, db, keys, server):
+        self.wipe(db, keys, server)         # Ingest's own NIP-98 check took it
+        (url, body, _), = server.sent
+        assert url == BASE + "/wipe" and json.loads(body) == {}
+
+    def test_done_when_ingest_names_every_stream_this_neuron_has_from_it(self, db, keys, server):
+        assert server.directory.add_stream(keys.public_key().to_hex(), "owntracks-ab-location")
+        ingest.make_code(db, keys.secret_key().to_hex(), now=NOW)
+        ask(db, keys.secret_key().to_hex(), server)
+        assert self.wipe(db, keys, server) is None
+
+    def test_an_ingest_that_names_no_stream_of_it_is_not_done(self, db, keys, server):
+        assert server.directory.add_stream(keys.public_key().to_hex(), "owntracks-ab-location")
+        ingest.make_code(db, keys.secret_key().to_hex(), now=NOW)
+        ask(db, keys.secret_key().to_hex(), server)
+        server.override = (200, {"streams": []})
+        with pytest.raises(ingest.IngestError):
+            self.wipe(db, keys, server)
+
+    @pytest.mark.parametrize("override", [(404, {"detail": "Not Found"}), (503, {}), (200, ["a"]), (200, {})])
+    def test_any_other_answer_is_not_done(self, db, keys, server, override):
+        server.override = override
+        with pytest.raises(ingest.IngestError):
+            self.wipe(db, keys, server)
