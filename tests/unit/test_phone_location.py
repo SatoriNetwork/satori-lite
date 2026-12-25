@@ -187,7 +187,6 @@ def test_the_block_says_the_studys_three_sentences_and_the_confirm(browser):
     assert ('Wipe all phone location, here and on the relay? This cannot be undone. A phone still sending adds '
             'points again.') in page
     assert re.search(r'id="phoneBlock"[^>]*display: none', page)
-    assert re.search(r'<a[^>]*href="/p2p"[^>]*>New code</a>', page)
 
 
 @pytest.mark.skipif(shutil.which('node') is None, reason="no node here to run the page's function")
@@ -645,8 +644,17 @@ def test_a_new_code_says_whether_the_older_ones_are_cut_off(neuron, server, brow
         assert asked[-1] == ('https://ingest.test/directory', {'counter': ingest.counter(neuron.networkDB)})
 
 
+def test_a_lost_phone_is_cut_off_from_my_life_itself(browser):
+    page = browser.get('/my-life').get_data(as_text=True)
+    block = page[page.index('id="phoneBlock"'):page.index('id="wipeBtn"')]
+    press = re.escape("satoriNewCode(this, document.getElementById('newCodeSaid'))")
+    assert re.search(r'<button[^>]*onclick="' + press + r'"[^>]*>(?:(?!</button>).)*New code\s*</button>\s*'
+                     r'<div id="newCodeSaid"', block, re.S)
+    assert 'href="/p2p"' not in block                          # nothing to hunt for on another page
+
+
 @pytest.mark.skipif(shutil.which('node') is None, reason="no node here to run the page's function")
-@pytest.mark.parametrize('path', ['/p2p'])
+@pytest.mark.parametrize('path', ['/p2p', '/my-life'])
 def test_new_code_asks_first_and_answers_under_its_button(browser, path):
     page = browser.get(path).get_data(as_text=True)
     assert page.count("'/api/ingest/code/new'") == 1                  # one place makes one, asked first

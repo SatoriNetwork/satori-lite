@@ -143,7 +143,12 @@
         <div class="col-md-4">
           <div class="ml-way-title mb-1">Stop</div>
           <div class="small">On the phone, turn off Settings &gt; Phone data in the Satori app, or uninstall OwnTracks.
-            Without the phone, <a href="{{ url_for('p2p_page') }}">New code</a> cuts off every phone set up before.</div>
+            Without the phone, New code cuts off every phone set up before.</div>
+          <button class="bnt-btn ml-further mt-2" onclick="satoriNewCode(this, document.getElementById('newCodeSaid'))">
+            <i class="material-icons align-middle">phonelink_erase</i>
+            New code
+          </button>
+          <div id="newCodeSaid" aria-live="polite"></div>
         </div>
         <div class="col-md-4">
           <a class="bnt-btn mb-2" href="{{ url_for('my_life.location_file') }}">
