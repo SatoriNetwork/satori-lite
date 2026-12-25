@@ -819,6 +819,7 @@
         border-radius: 10px;
     }
     /* Show my code: the QR beside the code's fields, one under the other at phone width */
+    #ingestPanel { scroll-margin-top: 6.5rem; }  /* clear of the top bar, which stays put */
     .ingest-set { display: flex; flex-wrap: wrap; gap: 1rem 1.5rem; align-items: flex-start; }
     #ingestQrBox { background: #fff; padding: 8px; border-radius: 10px; line-height: 0; }
     #ingestQr { width: 260px; max-width: 100%; height: auto; image-rendering: pixelated; }
@@ -4040,6 +4041,13 @@
         document.getElementById('ingestNewSaid').replaceChildren();
     }
 
+    // My life's "Set up your phone" lands here: the Pub/Sub page with Show my code open
+    function openShowMyCode() {
+        if (location.hash !== '#show-my-code') return;
+        toggleIngestPanel(true);
+        document.getElementById('ingestPanel').scrollIntoView();
+    }
+
     function fillIngestCode(data) {
         document.getElementById('ingestQr').src = data.qr_code;
         document.getElementById('ingestOpenLink').href = data.link;
@@ -5819,6 +5827,7 @@
             initP2pDragDrop();
             loadNetworkSubscriptions();
             loadPublications();
+            openShowMyCode();
         } else {
             applySavedDashboardLayout();
             initDashboardDragDrop();

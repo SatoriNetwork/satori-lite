@@ -144,7 +144,7 @@
           <div class="ml-way-title mb-1">Stop</div>
           <div class="small">On the phone, turn off Settings &gt; Phone data in the Satori app, or uninstall OwnTracks.
             Without the phone, New code cuts off every phone set up before.</div>
-          <button class="bnt-btn ml-further mt-2" onclick="satoriNewCode(this, document.getElementById('newCodeSaid'))">
+          <button class="bnt-btn ml-further mt-2" onclick="satoriNewCode(this, document.getElementById('newCodeSaid'), '{{ url_for('p2p_page') }}#show-my-code')">
             <i class="material-icons align-middle">phonelink_erase</i>
             New code
           </button>
@@ -163,7 +163,7 @@
             Wipe
           </button>
           <div id="wipeSaid" aria-live="polite"></div>
-          <div class="small">Deletes them from this neuron. A relay keeps each phone's newest point, encrypted so only this
+          <div class="small">Deletes from this neuron your phones' points, your place names and your daily kilometres. A relay keeps each phone's newest point, encrypted so only this
             neuron and our server can read it: Wipe puts an empty one in its place. Stop first: a phone still sending puts
             its next point here and on the relay again.</div>
         </div>

@@ -180,7 +180,7 @@ def test_the_block_says_the_studys_three_sentences_and_the_confirm(browser):
             'On the phone, turn off Settings > Phone data in the Satori app, or uninstall OwnTracks. Without the phone, '
             'New code cuts off every phone set up before.',
             'Every point held here from your phones, as sent, with your place names and daily kilometres.',
-            'Deletes them from this neuron. A relay keeps each phone\'s newest point, encrypted so only this neuron and '
+            'Deletes from this neuron your phones\' points, your place names and your daily kilometres. A relay keeps each phone\'s newest point, encrypted so only this neuron and '
             'our server can read it: Wipe puts an empty one in its place. Stop first: a phone still sending puts its '
             'next point here and on the relay again.'):
         assert sentence in re.sub(r' ([,.])', r'\1', said).replace('&gt;', '>')
@@ -648,7 +648,7 @@ def test_a_new_code_says_whether_the_older_ones_are_cut_off(neuron, server, brow
 def test_a_lost_phone_is_cut_off_from_my_life_itself(browser):
     page = browser.get('/my-life').get_data(as_text=True)
     block = page[page.index('id="phoneBlock"'):page.index('id="wipeBtn"')]
-    press = re.escape("satoriNewCode(this, document.getElementById('newCodeSaid'))")
+    press = re.escape("satoriNewCode(this, document.getElementById('newCodeSaid'), '/p2p#show-my-code')")
     assert re.search(r'<button[^>]*onclick="' + press + r'"[^>]*>(?:(?!</button>).)*New code\s*</button>\s*'
                      r'<div id="newCodeSaid"', block, re.S)
     assert 'href="/p2p"' not in block                          # nothing to hunt for on another page
@@ -689,6 +689,42 @@ def test_new_code_asks_first_and_answers_under_its_button(browser, path):
             continue
         assert posted == [['/api/ingest/code/new', 'POST']] and during == [True] and disabled is False
         assert (text, got) == (said, username) and f'alert-{kind}' in classes
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason="no node here to run the page's function")
+def test_my_lifes_new_code_leads_to_where_a_phone_is_set_up(browser):
+    """The code is under Pub/Sub, 'Show my code', which a walker would not have guessed."""
+    page = browser.get('/my-life').get_data(as_text=True)
+    [press] = re.findall(r'onclick="(satoriNewCode\([^"]*)"', page)
+    for answer, leads in (('({ok: true, json: async () => ({cut_off: true})})', True),
+                          ('({ok: true, json: async () => ({cut_off: false})})', True),
+                          ('({ok: false, json: async () => ({error: "no"})})', False),
+                          ('Promise.reject("gone")', False)):
+        script = f'''const confirm = () => true;
+            const area = {{line: null, replaceChildren(line) {{ this.line = line; }}, scrollIntoView() {{}}}};
+            const document = {{getElementById: () => area,
+                createElement: () => ({{kids: [], append(...more) {{ this.kids.push(...more); }}}})}};
+            const fetch = async () => {answer};
+            {function_source(page, 'satoriNewCode')}
+            (function () {{ return {press}; }}).call({{}}).then(() =>
+                console.log(JSON.stringify(area.line.kids.map((a) => [a.textContent, a.href]))));'''
+        done = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        assert json.loads(done.stdout) == ([['Set up your phone', '/p2p#show-my-code']] if leads else []), answer
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason="no node here to run the page's function")
+def test_that_link_lands_on_pub_sub_with_show_my_code_open(browser):
+    page = browser.get('/p2p').get_data(as_text=True)
+    assert re.search(r"if \(pageMode === 'p2p'\) \{[^}]*openShowMyCode\(\);", page)          # asked as the page loads
+    for came_by, opened in (('#show-my-code', [True, 'ingestPanel']), ('', [])):
+        script = f'''const did = [], location = {{hash: '{came_by}'}};
+            const toggleIngestPanel = (show) => did.push(show);
+            const document = {{getElementById: (id) => ({{scrollIntoView: () => did.push(id)}})}};
+            {function_source(page, 'openShowMyCode')}
+            openShowMyCode(); console.log(JSON.stringify(did));'''
+        done = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=60)
+        assert json.loads(done.stdout) == opened, done.stderr
 
 
 @pytest.mark.skipif(shutil.which('node') is None, reason="no node here to run the page's function")

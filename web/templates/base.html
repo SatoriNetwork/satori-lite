@@ -2040,11 +2040,14 @@
 
         // A new code, for a lost phone, cuts off every phone set up before. Every page that offers New code makes it
         // here: asked first, answered in `area`, under its button. Resolves to the new code's answer, else null.
-        async function satoriNewCode(button, area) {
+        // `setUp`, from a page that does not show the code, is where a phone is set up with it: the answer links there.
+        async function satoriNewCode(button, area, setUp) {
             if (!confirm('Make a new code? It cuts off every phone set up before, and each has to be set up again.')) return null;
-            const say = (text, kind) => {
-                area.replaceChildren(Object.assign(document.createElement('div'),
-                    {className: 'alert alert-' + kind + ' small py-2 px-3 mt-2 mb-2', textContent: text}));
+            const say = (text, kind, link) => {
+                const line = Object.assign(document.createElement('div'),
+                    {className: 'alert alert-' + kind + ' small py-2 px-3 mt-2 mb-2', textContent: text});
+                if (link) line.append(link);
+                area.replaceChildren(line);
                 area.scrollIntoView({block: 'nearest'});
             };
             button.disabled = true;
@@ -2053,8 +2056,10 @@
                 const resp = await fetch('/api/ingest/code/new', {method: 'POST'});
                 const data = await resp.json();
                 if (!resp.ok) { say(data.error || 'No code could be made.', 'danger'); return null; }
-                if (data.cut_off) say('Phones set up before are cut off', 'success');
-                else say('The new code is made, but our server did not take it yet, so phones set up before are not cut off. This neuron keeps telling it.', 'warning');
+                const link = setUp && Object.assign(document.createElement('a'), {href: setUp, textContent: 'Set up your phone',
+                    className: 'd-block mt-1 fw-semibold text-reset text-decoration-underline'});
+                if (data.cut_off) say('Phones set up before are cut off', 'success', link);
+                else say('The new code is made, but our server did not take it yet, so phones set up before are not cut off. This neuron keeps telling it.', 'warning', link);
                 return data;
             } catch (err) {
                 say('No answer from the neuron: the new code may not have been made. Press New code again.', 'danger');
