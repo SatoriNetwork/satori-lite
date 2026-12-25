@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import threading
 from contextlib import nullcontext
+from html import escape
 from types import SimpleNamespace
 
 import pytest
@@ -717,3 +718,35 @@ def test_an_answer_under_a_button_can_be_read_on_a_light_page(kind):
               for c in (int(found[1][i:i + 2], 16) / 255 for i in (0, 2, 4)))
     luminance = sum(w * c for w, c in zip((0.2126, 0.7152, 0.0722), linear))
     assert 1.05 / (luminance + 0.05) >= 4.5                    # WCAG's ratio for small text, against white
+
+
+CHROME = shutil.which('google-chrome') or shutil.which('chromium')
+# What Bootstrap and the icon font give the bar, stood in for: the test loads nothing from outside.
+STAND_INS = ('<style>*{box-sizing:border-box} body{margin:0} .d-none,.dropdown-menu{display:none}'
+             ' .material-icons{display:inline-block;width:1em;overflow:hidden;white-space:nowrap}</style>')
+MEASURE = """<script>onload = () => {
+    const page = document.querySelector('iframe').contentDocument;
+    const box = (s) => page.querySelector(s).getBoundingClientRect();
+    const nav = box('.satori-navbar'), pill = page.querySelector('.satori-nav-pill'), row = box('.satori-nav-pill');
+    const items = [...pill.querySelectorAll('.snp-item')].map((a) => a.getBoundingClientRect());
+    document.body.dataset.found = [items.length,
+        items.filter((r) => r.left >= row.left && r.right <= row.right + 0.5 && r.right <= nav.right).length,
+        pill.scrollWidth - pill.clientWidth, row.bottom <= nav.bottom].join(' ');
+};</script>"""
+
+
+@pytest.mark.skipif(CHROME is None, reason='no Chrome here to lay the page out')
+@pytest.mark.parametrize('glass', ['', 'glass-nav'])
+@pytest.mark.parametrize('width', [360, 411])
+def test_on_a_phone_every_pages_icon_in_the_top_bar_is_whole_with_no_swipe(browser, tmp_path, width, glass):
+    """A walker did not find My life: its icon was a sliver at the edge of a row that had to be guessed to swipe."""
+    html = browser.get('/my-life').get_data(as_text=True)
+    bar = (f'<!DOCTYPE html><html class="{glass}">{STAND_INS}' + ''.join(re.findall(r'<style>.*?</style>', html, re.S))
+           + re.search(r'<nav class="satori-navbar">.*?</nav>', html, re.S)[0])
+    at = tmp_path / 'bar.html'
+    at.write_text(f'<body><iframe style="width:{width}px;border:0" srcdoc="{escape(bar)}"></iframe>{MEASURE}')
+    done = subprocess.run([CHROME, '--headless', '--no-sandbox', '--disable-gpu', f'--user-data-dir={tmp_path}/chrome',
+                           '--dump-dom', at.as_uri()], capture_output=True, text=True, timeout=60)
+    found = re.search(r'data-found="([^"]*)"', done.stdout)
+    assert found, done.stderr
+    assert found[1] == '8 8 0 true'        # the pages, those whole, the pixels left to swipe, the row inside the bar

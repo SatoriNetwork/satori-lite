@@ -1335,34 +1335,18 @@
         @media (max-width: 640px) {
             .util-label { display: none; }
             .util-btn .util-chevron { display: none; }
-            /* Show just the dot on mobile — no pill chrome, positioned after nav pill */
+            /* Show just the dot on mobile, no pill chrome */
             .satori-status-chip {
                 display: flex;
                 background: transparent;
                 border-color: transparent;
                 padding: 0;
                 gap: 0;
-                order: 2;
             }
-            /* Pull nav pill back into the single row, between brand and utils */
-            .satori-navbar { flex-wrap: nowrap; }
-            .snp-scroll-wrap {
-                order: 0;
-                width: auto;
-                max-width: none;
-                flex: 1;
-                min-width: 0;
-            }
-            .satori-nav-pill { scroll-snap-type: x proximity; }
+            /* The page icons have a row of their own under the brand, all of them in it: nothing to swipe for */
+            .snp-scroll-wrap { flex: 1 0 100%; }
             .snp-scroll-zone { display: none; }
-            .satori-util-group { margin-left: 0; order: 3; }
-            /* Icon-only nav items on mobile — exactly 3 fit; rest scroll smoothly */
-            .snp-item span { display: none; }
-            .snp-item {
-                padding: 0.3rem 0.5rem;
-                flex: 0 0 calc((100% - 6px) / 3);
-                scroll-snap-align: start;
-            }
+            html .satori-nav-pill .snp-item { padding-inline: 0; }
             /* Swap desktop util buttons for single overflow menu */
             .util-desktop-only { display: none !important; }
             .util-mobile-menu { display: flex; }
@@ -1415,7 +1399,7 @@
             html.glass-nav .satori-navbar {
                 margin: 8px 8px 0;
                 padding: 0.55rem 0.7rem;
-                flex-wrap: nowrap;
+                height: auto;
             }
         }
 
