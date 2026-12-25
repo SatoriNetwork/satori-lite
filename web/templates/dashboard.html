@@ -2131,6 +2131,7 @@
                                 <button id="ingestNewBtn" class="btn btn-sm btn-outline-danger" onclick="newIngestCode(this)">New code</button>
                                 <small class="text-muted">For a lost phone. It cuts off every phone set up before: set each one up again.</small>
                             </div>
+                            <div id="ingestNewSaid" aria-live="polite"></div>
                             <span id="ingestError" class="ds-error"></span>
                         </div>
                     </div><!-- /ingestPanel -->
@@ -4028,7 +4029,7 @@
         const panel = document.getElementById('ingestPanel');
         const show = forceShow === undefined ? panel.style.display === 'none' : forceShow;
         panel.style.display = show ? 'block' : 'none';
-        if (show) { showIngestCode('/api/ingest/code'); startIngestWatch(); return; }
+        if (show) { showIngestCode(); startIngestWatch(); return; }
         // closed: the code leaves the page, and the checks for a phone's first point stop
         stopIngestWatch();
         document.getElementById('ingestUrl').value = '';
@@ -4036,27 +4037,30 @@
         ['ingestUsername', 'ingestPassword'].forEach(id => document.getElementById(id).value = '');
         document.getElementById('ingestOpenLink').href = '#';
         document.getElementById('ingestError').textContent = '';
+        document.getElementById('ingestNewSaid').replaceChildren();
     }
 
-    // '/api/ingest/code' shows the code made already; '/api/ingest/code/new' makes a new one.
-    async function showIngestCode(url, btn) {
+    function fillIngestCode(data) {
+        document.getElementById('ingestQr').src = data.qr_code;
+        document.getElementById('ingestOpenLink').href = data.link;
+        document.getElementById('ingestUsername').value = data.username;
+        document.getElementById('ingestPassword').value = data.password;
+        document.getElementById('ingestUrl').value = data.config.url;
+        fitIngestFields();
+    }
+
+    // Shows the code made already; New code (newIngestCode) makes another.
+    async function showIngestCode() {
         const error = document.getElementById('ingestError');
         error.textContent = '';
-        if (btn) { btn.disabled = true; }
         try {
-            // the code shown carries the person's zone (their browser's), which their derived streams cut days in;
-            // a new code takes none
-            const zone = url === '/api/ingest/code' ? browserZone() : undefined;
-            const resp = await fetch(url, zone === undefined ? {method: 'POST'} : {
+            // the code shown carries the person's zone (their browser's), which their derived streams cut days in
+            const zone = browserZone();
+            const resp = await fetch('/api/ingest/code', zone === undefined ? {method: 'POST'} : {
                 method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({tz: zone})});
             const data = await resp.json();
             if (!resp.ok) { error.textContent = data.error || 'No code could be made.'; return; }
-            document.getElementById('ingestQr').src = data.qr_code;
-            document.getElementById('ingestOpenLink').href = data.link;
-            document.getElementById('ingestUsername').value = data.username;
-            document.getElementById('ingestPassword').value = data.password;
-            document.getElementById('ingestUrl').value = data.config.url;
-            fitIngestFields();
+            fillIngestCode(data);
             if (data.tz_taken === true) {
                 loadPublications();   // a derived stream that was on UTC is on the person's zone now: its line says so
             } else if (data.tz_taken === false) {
@@ -4064,8 +4068,6 @@
             }
         } catch (err) {
             error.textContent = 'No code could be made.';
-        } finally {
-            if (btn) { btn.disabled = false; }
         }
     }
 
@@ -4122,7 +4124,10 @@
         document.getElementById('ingestWaiting').style.display = 'none';
     }
 
-    function newIngestCode(btn) { return showIngestCode('/api/ingest/code/new', btn); }
+    async function newIngestCode(btn) {
+        const data = await satoriNewCode(btn, document.getElementById('ingestNewSaid'));
+        if (data) fillIngestCode(data);
+    }
 
     // ── Connect my agent ──────────────────────────────────────
     // The token is in the answer that makes it and nowhere else (the neuron keeps its hash): this page holds it

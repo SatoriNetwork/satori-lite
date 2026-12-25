@@ -168,7 +168,7 @@ def test_with_no_answer_from_ingest_yet_no_subscription_is_ingests(client, neuro
 
 def test_the_pub_sub_page_has_the_screen_by_the_data_sources(client):
     page = client.get('/p2p').get_data(as_text=True)
-    assert 'id="ingestPanel"' in page and "showIngestCode('/api/ingest/code')" in page   # opened, it shows
+    assert 'id="ingestPanel"' in page and "showIngestCode()" in page   # opened, it shows
     assert page.index('id="ingestPanel"') < page.index('id="dataSourceForm"')   # in the Publications card, by the form
     for part in ('ingestQr', 'ingestOpenLink', 'ingestUsername', 'ingestPassword'):
         assert f'id="{part}"' in page
@@ -236,7 +236,7 @@ def test_the_panel_says_the_points_show_in_about_a_minute_and_then_in_my_life(pa
 
 def test_a_new_code_is_a_separate_button_that_says_it_cuts_off_every_phone_set_up_before(client):
     page = client.get('/p2p').get_data(as_text=True)
-    assert 'New code' in page and "showIngestCode('/api/ingest/code/new', btn)" in page
+    assert 'New code' in page and "satoriNewCode(btn, document.getElementById('ingestNewSaid'))" in page
     assert 'cuts off every phone set up before' in page
     assert page.index('onclick="toggleIngestPanel()"') != page.index('onclick="newIngestCode(this)"')   # not the Show button
 

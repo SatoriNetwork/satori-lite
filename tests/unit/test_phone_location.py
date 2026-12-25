@@ -619,3 +619,81 @@ def test_nothing_is_asked_of_ingest_when_the_wipe_here_did_not_finish(neuron, pa
     world(neuron.networkDB)
     neuron.aiengine, neuron.ensureEngine = None, lambda: None
     assert wipe(browser).status_code == 500 and server.asked == []
+
+
+# ── 6. New code, for a lost phone ───────────────────────────────────
+
+NEW_CODE_SAID = 'Phones set up before are cut off'
+
+
+def test_a_new_code_says_whether_the_older_ones_are_cut_off(neuron, server, browser, monkeypatch):
+    """Ingest retires the older codes only once it has heard of the new one: the route tells it at once and says."""
+    neuron.ingestMakeCode = lambda: ingest.make_code(neuron.networkDB, neuron._networkSecretHex)
+    asked, status = [], [200]
+
+    def directory(url, data=None, headers=None, timeout=None):
+        asked.append((url, json.loads(data)))
+        if status[0] is None:
+            raise requests.ConnectionError('down')
+        return SimpleNamespace(status_code=status[0], json=lambda: {'ingest': 'a' * 64, 'relay': RELAY, 'streams': []})
+
+    monkeypatch.setattr(ingest.requests, 'post', directory)
+    for answer, cut_off in ((200, True), (503, False), (None, False)):
+        status[0] = answer
+        r = browser.post('/api/ingest/code/new')
+        assert r.status_code == 200 and r.get_json()['cut_off'] is cut_off, answer
+        assert asked[-1] == ('https://ingest.test/directory', {'counter': ingest.counter(neuron.networkDB)})
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason="no node here to run the page's function")
+@pytest.mark.parametrize('path', ['/p2p'])
+def test_new_code_asks_first_and_answers_under_its_button(browser, path):
+    page = browser.get(path).get_data(as_text=True)
+    assert page.count("'/api/ingest/code/new'") == 1                  # one place makes one, asked first
+    made = '({ok: true, json: async () => ({username: "u", cut_off: true})})'
+    for yes, answer, said, kind, username in (
+            ('false', made, None, None, None),
+            ('true', made, NEW_CODE_SAID, 'success', 'u'),
+            ('true', '({ok: true, json: async () => ({username: "u", cut_off: false})})',
+             'The new code is made, but our server did not take it yet, so phones set up before are not cut off. '
+             'This neuron keeps telling it.', 'warning', 'u'),
+            ('true', '({ok: false, json: async () => ({error: "The network is not running yet."})})',
+             'The network is not running yet.', 'danger', None),
+            ('true', 'Promise.reject("gone")',
+             'No answer from the neuron: the new code may not have been made. Press New code again.', 'danger', None)):
+        script = f'''const asked = [], posted = [], during = [];
+            const confirm = (question) => (asked.push(question), {yes});
+            const area = {{line: null, replaceChildren(line) {{ this.line = line; }}, scrollIntoView() {{}}}};
+            const document = {{createElement: () => ({{}})}};
+            const button = {{}};
+            const fetch = async (url, o) => {{ posted.push([url, o.method]); during.push(button.disabled); return {answer}; }};
+            {function_source(page, 'satoriNewCode')}
+            satoriNewCode(button, area).then((data) => console.log(JSON.stringify([asked, posted, during,
+                area.line && area.line.textContent, area.line && area.line.className, data && data.username,
+                button.disabled])));'''
+        done = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        asked, posted, during, text, classes, got, disabled = json.loads(done.stdout)
+        assert asked == ['Make a new code? It cuts off every phone set up before, and each has to be set up again.']
+        if yes == 'false':
+            assert (posted, text, got) == ([], None, None)
+            continue
+        assert posted == [['/api/ingest/code/new', 'POST']] and during == [True] and disabled is False
+        assert (text, got) == (said, username) and f'alert-{kind}' in classes
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason="no node here to run the page's function")
+def test_the_dashboards_new_code_answers_under_its_button_and_shows_the_code_made(browser):
+    page = browser.get('/p2p').get_data(as_text=True)
+    assert re.search(r'id="ingestNewBtn"[^>]*>New code</button>(?:(?!</div>).)*</div>\s*<div id="ingestNewSaid"',
+                     page, re.S)
+    for answer, filled in (('{username: "u"}', ['u']), ('null', [])):
+        script = f'''const filled = [], asked = [];
+            const document = {{getElementById: (id) => id}};
+            const satoriNewCode = async (button, area) => (asked.push([button, area]), {answer});
+            const fillIngestCode = (data) => filled.push(data.username);
+            {function_source(page, 'newIngestCode')}
+            newIngestCode('the button').then(() => console.log(JSON.stringify([asked, filled])));'''
+        done = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        assert json.loads(done.stdout) == [[['the button', 'ingestNewSaid']], filled]

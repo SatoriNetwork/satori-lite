@@ -163,10 +163,10 @@ def test_a_derived_row_has_no_add_class_link(page):
 
 def test_show_my_code_sends_the_browsers_zone_and_a_new_code_sends_none(page):
     shown = function_source(page, 'showIngestCode')
-    assert "const zone = url === '/api/ingest/code' ? browserZone() : undefined" in shown
+    assert 'const zone = browserZone();' in shown
     assert "headers: {'Content-Type': 'application/json'}, body: JSON.stringify({tz: zone})" in shown
     assert 'Intl.DateTimeFormat().resolvedOptions().timeZone' in function_source(page, 'browserZone')
-    assert "showIngestCode('/api/ingest/code/new', btn)" in page
+    assert "fetch('/api/ingest/code/new', {method: 'POST'})" in function_source(page, 'satoriNewCode')
 
 
 def test_show_my_code_reads_whether_the_zone_was_taken(page):

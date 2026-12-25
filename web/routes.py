@@ -2964,6 +2964,13 @@ def register_routes(app):
             username, password = getattr(startup, method)()
         except RuntimeError as e:
             return jsonify({'error': str(e)}), 503
+        if method == 'ingestMakeCode':   # Ingest retires the older codes only once it has heard of the new one
+            try:
+                ingest.ask_directory(startup.networkDB, startup._networkSecretHex, startup.ingestUrl)
+                more = {'cut_off': True}
+            except Exception as e:
+                logger.warning(f'New code: Ingest has not taken it, so older codes still work there: {e}')
+                more = {'cut_off': False}
         config = ingest.owntracks_config(startup.ingestUrl, username, password)
         link = ingest.owntracks_link(config)
         return jsonify({'username': username, 'password': password, 'config': config,
@@ -3001,7 +3008,8 @@ def register_routes(app):
     @app.route('/api/ingest/code/new', methods=['POST'])
     @login_required
     def api_ingest_code_new():
-        """A new code, for a lost phone: it retires every older one, so every phone set up before is cut off."""
+        """A new code, for a lost phone: it retires every older one, so every phone set up before is cut off. Ingest is
+        told at once; `cut_off` False says it has not taken it yet (the asks after a new code go on telling it)."""
         return _ingest_code_answer('ingestMakeCode')
 
     @app.route('/api/ingest/phones', methods=['GET'])
