@@ -314,7 +314,7 @@ function renderStream(s) {
   const tone = a.state === 'closer' ? 'ml-closer' : a.state === 'further' ? 'ml-further' : '';
   const accuracy = column('Past accuracy', a.headline, a.detail, !scored, tone);
   return `<div class="card mb-3">
-    <div class="card-header"><span class="ml-name">${esc(s.stream)}</span></div>
+    <div class="card-header"><span class="ml-name">${esc(s.heading)}</span></div>
     <div class="card-body"><div class="row g-3">${latest}${next}${accuracy}</div>${s.places ? placesList(s) : ''}</div>
   </div>`;
 }

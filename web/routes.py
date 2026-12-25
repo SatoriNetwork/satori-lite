@@ -3018,6 +3018,7 @@ def register_routes(app):
         """The neuron's phone streams (subscriptions of Ingest's key): each one's name, a short phone name (the
         <phone> of owntracks-<phone>-<type>, else the whole name), how many points it holds and the time of the
         newest (None with no point). The Show my code panel polls it for a sign that a phone's first point came."""
+        from satorineuron import ingest
         startup = get_startup()
         if not startup:
             return jsonify({'error': 'Startup not initialized'}), 503
@@ -3026,8 +3027,8 @@ def register_routes(app):
             if not _is_ingest_stream(startup, sub['provider_pubkey']):
                 continue
             name, key = sub['stream_name'], sub['provider_pubkey']
-            found = re.fullmatch(r'owntracks-(.+)-[^-]+', name)
-            phones.append({'stream_name': name, 'phone': found.group(1) if found else name,
+            found = ingest.phone_of(name)
+            phones.append({'stream_name': name, 'phone': found[0] if found else name,
                            'points': startup.networkDB.observation_count(name, key),
                            'newest': startup.networkDB.last_observation_time(name, key)})
         return jsonify({'phones': phones})

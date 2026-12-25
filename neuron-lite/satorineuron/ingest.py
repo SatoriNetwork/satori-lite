@@ -35,11 +35,18 @@ OWNTRACKS_HTTP = 3               # OwnTracks' `mode` for HTTP (booklet tech/json
 _KEY = re.compile(r"[0-9a-f]{64}")
 _NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,127}")
 _RELAY = re.compile(r"wss?://[^\s/?#@]+(/\S*)?")
+_PHONE_STREAM = re.compile(r"owntracks-(.+)-([^-]+)")  # what Ingest calls a phone's stream: the phone, the point's _type
 _codeLock = threading.Lock()
 
 
 class IngestError(Exception):
     """Ingest's answer to the directory request was not a valid one; nothing of it was applied."""
+
+
+def phone_of(name: str) -> tuple[str, str] | None:
+    """(phone, kind of point) of a stream named as Ingest names a phone's, `owntracks-<phone>-<kind>`; else None."""
+    found = _PHONE_STREAM.fullmatch(name)
+    return (found[1], found[2]) if found else None
 
 
 # ── The label ────────────────────────────────────────────────────────

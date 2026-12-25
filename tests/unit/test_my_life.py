@@ -23,7 +23,7 @@ from satorineuron.derived import Transform
 from satorineuron.relay_ids import relay_uuid
 from tests.unit.test_derived_page import function_source
 from tests.unit.test_own_routes import (  # noqa: F401  (the fixtures, and the builders of the world the reads are made on)
-    INGEST, KM, LOC, ME, RELAY, agent, app, browser, folder, get, neuron, token, _obs, _predict, _predictions, _series,
+    INGEST, KM, LOC, ME, OTHER, RELAY, agent, app, browser, folder, get, neuron, token, _obs, _predict, _predictions, _series,
     _world)
 from tests.unit.test_words import NEVER, TEMPLATES, visible_text
 
@@ -95,6 +95,73 @@ def test_it_lists_each_private_stream_and_nothing_else(neuron, browser):
 def test_no_private_stream_is_an_empty_list(neuron, browser):
     neuron.networkDB.add_publication('rain', privacy='public')
     assert browser.get('/api/my-life').get_json() == {'streams': [], 'phone': False}
+
+
+# ── What a card is headed with ──────────────────────────────────────
+
+def phone_stream(db, name):
+    """A stream of a phone's, as Ingest names it and the neuron subscribes it."""
+    db.set_meta(ingest.META_PUBKEY, INGEST)
+    db.subscribe({'stream_name': name, 'nostr_pubkey': INGEST, 'privacy': 'private'}, RELAY)
+
+
+def km_of(db, source, name):
+    db.add_derived(name, 'km_moved', [{'stream_name': source, 'provider_pubkey': INGEST}], {}, 'default', ME)
+
+
+def headed(browser):
+    return {name: s['heading'] for name, s in streams(browser).items()}
+
+
+@pytest.mark.parametrize('km', ['km-a-day', 'owntracks-phone-location-km-moved', 'owntracks-phone-km-per-day'])
+def test_a_stream_the_neuron_names_itself_is_headed_in_plain_words(neuron, browser, km):
+    db = neuron.networkDB
+    phone_stream(db, 'owntracks-phone-location')
+    phone_stream(db, 'owntracks-phone-transition')
+    km_of(db, 'owntracks-phone-location', km)
+    assert headed(browser) == {'owntracks-phone-location': 'Where you are',
+                               'owntracks-phone-transition': 'Places entered and left', km: 'Kilometres a day'}
+
+
+def test_each_phones_is_told_apart_when_there_are_two(neuron, browser):
+    db = neuron.networkDB
+    for phone in ('iphone', 'pixel-8'):
+        phone_stream(db, f'owntracks-{phone}-location')
+        km_of(db, f'owntracks-{phone}-location', f'owntracks-{phone}-location-km-moved')
+    assert headed(browser) == {
+        'owntracks-iphone-location': 'Where you are (iphone)',
+        'owntracks-pixel-8-location': 'Where you are (pixel-8)',
+        'owntracks-iphone-location-km-moved': 'Kilometres a day (iphone)',
+        'owntracks-pixel-8-location-km-moved': 'Kilometres a day (pixel-8)'}
+
+
+def test_a_stream_the_person_or_their_agent_named_keeps_its_name(neuron, browser):
+    db = neuron.networkDB
+    phone_stream(db, 'owntracks-ab-location')
+    km_of(db, 'owntracks-ab-location', 'commute')                       # a km stream they named
+    km_of(db, 'owntracks-ab-location', 'owntracks-ab-school-km-per-day')
+    db.add_publication('km-moved', privacy='private')                   # one they log to, whatever they called it
+    db.subscribe({'stream_name': 'owntracks-bo-location', 'nostr_pubkey': OTHER, 'privacy': 'private'}, RELAY)
+    named = headed(browser)
+    del named['owntracks-ab-location']
+    assert named == {name: name for name in
+                     ('commute', 'owntracks-ab-school-km-per-day', 'km-moved', 'owntracks-bo-location')}
+
+
+def test_two_cards_are_never_headed_alike(neuron, browser):
+    db = neuron.networkDB
+    phone_stream(db, 'owntracks-ab-location')
+    km_of(db, 'owntracks-ab-location', 'km-a-day')
+    km_of(db, 'owntracks-ab-location', 'owntracks-ab-location-km-moved')
+    assert headed(browser) == {'owntracks-ab-location': 'Where you are', 'km-a-day': 'km-a-day',
+                               'owntracks-ab-location-km-moved': 'owntracks-ab-location-km-moved'}
+
+
+@needs_node
+def test_the_card_is_headed_with_the_heading_and_not_the_streams_name():
+    page = (TEMPLATES / 'my_life.html').read_text()
+    html = render(page, an_answer(stream='km-a-day', heading='Kilometres a day'))
+    assert '<span class="ml-name">Kilometres a day</span>' in html and 'km-a-day' not in html
 
 
 # ── The latest value, as a person reads it ──────────────────────────
@@ -769,7 +836,7 @@ def render(page, stream, now=1_000_000):
 
 
 def an_answer(**over):
-    base = {'stream': 'lunch', 'provider': 'p', 'predicted': True,
+    base = {'stream': 'lunch', 'heading': 'lunch', 'provider': 'p', 'predicted': True,
             'latest': {'text': 'a burrito', 'at': 100},
             'next': {'text': '12', 'made_at': 101},
             'made_with': None,
@@ -782,7 +849,7 @@ def an_answer(**over):
 def test_the_page_puts_a_streams_words_in_as_text_never_as_markup():
     page = (TEMPLATES / 'my_life.html').read_text()
     name = '<img src=x onerror=alert(1)>'
-    html = render(page, an_answer(stream=name, latest={'text': '<b>x</b>', 'at': 100}))
+    html = render(page, an_answer(stream=name, heading=name, latest={'text': '<b>x</b>', 'at': 100}))
     assert '<img' not in html and '<b>' not in html
     assert '&lt;img src=x onerror=alert(1)&gt;' in html and '&lt;b&gt;x&lt;/b&gt;' in html
 

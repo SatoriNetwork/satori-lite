@@ -10,6 +10,7 @@ where the person is, where they will be today and tomorrow, and how those foreca
 import logging
 import math
 import time
+from collections import Counter
 
 from flask import Blueprint, Response, jsonify, render_template, request
 
@@ -215,6 +216,45 @@ def waiting_words(rules):
     return f"The first number is for the first whole {unit}. It comes {_span(rules['grace'])} after that {unit} ends."
 
 
+# ── What a card is headed with ──────────────────────────────────────
+
+PHONE_HEADINGS = {'location': 'Where you are', 'transition': 'Places entered and left'}     # by Ingest's kinds of point
+KM_HEADING = 'Kilometres a day'
+# The ways a km_moved stream's name says no more than its heading: `<input>-km-moved` is what the neuron calls one
+# made with no name (/api/network/derived), and the others are km a day in other words.
+KM_NAMES = ('km-moved', 'km-a-day', 'km-per-day')
+
+
+def _plain_heading(stream):
+    """(heading, phone or None) in plain words for a stream (own.stream_entries') the neuron named itself; else None:
+    the person or their agent named it, and it is headed with that."""
+    name = stream['stream']
+    if stream['kind'] == 'raw':                                     # Ingest's: a phone's
+        found = ingest.phone_of(name)
+        return (PHONE_HEADINGS[found[1]], found[0]) if found and found[1] in PHONE_HEADINGS else None
+    derived_from = stream.get('derived_from')
+    if not derived_from or derived_from['transform'] != 'km_moved':
+        return None
+    source = derived_from['inputs'][0]['stream']
+    found = ingest.phone_of(source)
+    before = ('', f'{source}-') + ((f'owntracks-{found[0]}-',) if found else ())
+    if name not in {start + words for start in before for words in KM_NAMES}:
+        return None
+    return KM_HEADING, found[0] if found else None
+
+
+def headings(streams):
+    """What the card of each of `streams` is headed with, in their order: plain words for one the neuron named, with
+    the phone's name when there are two phones', else its own name. No two cards are headed alike: two that would be
+    keep their names."""
+    plain = [_plain_heading(s) for s in streams]
+    phones = {found[1] for found in plain if found and found[1]}
+    words = [s['stream'] if not found else f'{found[0]} ({found[1]})' if found[1] and len(phones) > 1 else found[0]
+             for s, found in zip(streams, plain)]
+    times = Counter(words)
+    return [w if times[w] == 1 else s['stream'] for s, w in zip(streams, words)]
+
+
 # ── The streams ─────────────────────────────────────────────────────
 
 def _entry(startup, stream):
@@ -253,8 +293,9 @@ def _entry(startup, stream):
 def private_streams(startup):
     """Each private stream of the person's, by name: not a stream's own predictions, nor a public stream, nor the Satori
     Network's."""
-    mine = [s for s in own.stream_entries(startup) if s['private'] and s['kind'] != 'prediction']
-    return [_entry(startup, s) for s in sorted(mine, key=lambda s: s['stream'].lower())]
+    mine = sorted((s for s in own.stream_entries(startup) if s['private'] and s['kind'] != 'prediction'),
+                  key=lambda s: s['stream'].lower())
+    return [{**_entry(startup, s), 'heading': heading} for s, heading in zip(mine, headings(mine))]
 
 
 @my_life.route('/my-life')
