@@ -731,15 +731,17 @@ MEASURE = """<script>onload = () => {
     const items = [...pill.querySelectorAll('.snp-item')].map((a) => a.getBoundingClientRect());
     document.body.dataset.found = [items.length,
         items.filter((r) => r.left >= row.left && r.right <= row.right + 0.5 && r.right <= nav.right).length,
-        pill.scrollWidth - pill.clientWidth, row.bottom <= nav.bottom].join(' ');
+        pill.scrollWidth - pill.clientWidth, row.bottom <= nav.bottom,
+        Math.abs((row.left - nav.left) - (nav.right - row.right)) < 1].join(' ');
 };</script>"""
 
 
 @pytest.mark.skipif(CHROME is None, reason='no Chrome here to lay the page out')
 @pytest.mark.parametrize('glass', ['', 'glass-nav'])
-@pytest.mark.parametrize('width', [360, 411])
+@pytest.mark.parametrize('width', [360, 411, 641, 768, 991])
 def test_on_a_phone_every_pages_icon_in_the_top_bar_is_whole_with_no_swipe(browser, tmp_path, width, glass):
-    """A walker did not find My life: its icon was a sliver at the edge of a row that had to be guessed to swipe."""
+    """A walker did not find My life: its icon was a sliver at the edge of a row that had to be guessed to swipe.
+    A phone held sideways and a small tablet are under 992 too."""
     html = browser.get('/my-life').get_data(as_text=True)
     bar = (f'<!DOCTYPE html><html class="{glass}">{STAND_INS}' + ''.join(re.findall(r'<style>.*?</style>', html, re.S))
            + re.search(r'<nav class="satori-navbar">.*?</nav>', html, re.S)[0])
@@ -749,4 +751,5 @@ def test_on_a_phone_every_pages_icon_in_the_top_bar_is_whole_with_no_swipe(brows
                            '--dump-dom', at.as_uri()], capture_output=True, text=True, timeout=60)
     found = re.search(r'data-found="([^"]*)"', done.stdout)
     assert found, done.stderr
-    assert found[1] == '8 8 0 true'        # the pages, those whole, the pixels left to swipe, the row inside the bar
+    # the pages, those whole, the pixels left to swipe, the row inside the bar, and as far from one side as the other
+    assert found[1] == '8 8 0 true true'
