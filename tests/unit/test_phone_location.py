@@ -705,3 +705,15 @@ def test_the_dashboards_new_code_answers_under_its_button_and_shows_the_code_mad
         done = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=60)
         assert done.returncode == 0, done.stderr
         assert json.loads(done.stdout) == [[['the button', 'ingestNewSaid']], filled]
+
+
+@pytest.mark.parametrize('kind', ['success', 'warning', 'danger'])
+def test_an_answer_under_a_button_can_be_read_on_a_light_page(kind):
+    """The alerts' own colours are the dark page's: on the light one they are pale on pale."""
+    found = re.search(r'\[data-theme="light"\] \.alert-' + kind + r'\b[^{]*\{\s*color: #([0-9a-f]{6});',
+                      (TEMPLATES / 'base.html').read_text())
+    assert found
+    linear = (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+              for c in (int(found[1][i:i + 2], 16) / 255 for i in (0, 2, 4)))
+    luminance = sum(w * c for w, c in zip((0.2126, 0.7152, 0.0722), linear))
+    assert 1.05 / (luminance + 0.05) >= 4.5                    # WCAG's ratio for small text, against white
