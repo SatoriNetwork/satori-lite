@@ -383,6 +383,62 @@ def test_central_is_polled_as_before_otherwise(monkeypatch):
     assert fake.latestObservationTime == 123.0
 
 
+def _poll_horizons(monkeypatch, plan):
+    """One poll of a stream with a model and of one without: (the horizon the new
+    model was made with, what each model aimed at when its values came)."""
+    from satoriengine.veda.engine import StreamModel
+    made, aimed = [], {}
+
+    def model(uuid, horizon=None):
+        kept = types.SimpleNamespace(horizonSeconds=horizon, chooseAdapter=lambda **k: None,
+                                     run_forever=lambda: None)
+        kept.onDataReceived = lambda frame: aimed.__setitem__(uuid, kept.horizonSeconds)
+        return kept
+
+    def create(**kw):
+        made.append(kw.get('horizonSeconds'))
+        return model(kw['streamUuid'], kw.get('horizonSeconds'))
+
+    def sleep(seconds):
+        if seconds == 11 * 3600:
+            raise SystemExit
+
+    monkeypatch.setattr(start.time, 'sleep', sleep)
+    monkeypatch.setattr(StreamModel, 'createFromServer', create)
+    batch = [{'stream_uuid': u, 'stream': {'name': n}, 'value': '1', 'observed_at': str(BASE), 'id': 1}
+             for u, n in (('old', 'btc'), ('new', 'eth'))]
+    fake = types.SimpleNamespace(
+        server=types.SimpleNamespace(getObservationsBatch=lambda storage=None: batch),
+        aiengine=types.SimpleNamespace(storage=None, streamModels={'old': model('old', 24 * 3600)}),
+        latestObservationTime=0,
+        _networkPlan=plan,
+        _networkCentralsOverRelays=lambda: False,
+        collectAndSubmitPredictions=lambda: None,
+        logTrainingQueueStatus=lambda: None)
+    fake._networkListed = lambda n: StartupDag._networkListed(fake, n)
+    fake._networkGame = lambda n: StartupDag._networkGame(fake, n)
+    fake._networkGameRules = lambda n: StartupDag._networkGameRules(fake, n)
+    StartupDag.pollObservationsForever(fake)
+    fake.pollObservationsThread.join(10)
+    assert not fake.pollObservationsThread.is_alive()
+    return made, aimed
+
+
+def test_a_polled_stream_aims_as_far_ahead_as_its_game_says(monkeypatch):
+    pulse = {'prediction_window_seconds': 3600, 'target_delay_seconds': 48 * 3600, 'period_seconds': 24 * 3600}
+    plan = {'game_types': {'pulse': pulse}, 'default_game': 'pulse'}
+    made, aimed = _poll_horizons(monkeypatch, plan)
+    assert made == [48 * 3600]
+    assert aimed == {'old': 48 * 3600, 'new': 48 * 3600}
+
+
+@pytest.mark.parametrize('plan', [None, {}])
+def test_a_polled_stream_aims_a_day_ahead_when_central_tells_no_games(monkeypatch, plan):
+    made, aimed = _poll_horizons(monkeypatch, plan)
+    assert made == [24 * 3600]
+    assert aimed == {'old': 24 * 3600, 'new': 24 * 3600}
+
+
 def _run_checkin(monkeypatch, latest):
     """checkinCheck through one of its 6 hour looks: whether it restarted, and whether central was asked."""
     sleeps, restarts, asked = [], [], []

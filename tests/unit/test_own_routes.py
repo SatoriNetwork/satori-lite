@@ -483,9 +483,11 @@ def _series(db, stream, values, provider=ME, start=1000, step=100):
     return times
 
 
-def _predict(db, stream, after, value, provider=ME):
-    """A forecast made just after the observation at `after`."""
-    pid = db.save_prediction(stream, provider, str(value), observation_seq=after, observed_at=after)
+def _predict(db, stream, after, value, provider=ME, horizon=None):
+    """A forecast made just after the observation at `after`, aiming `horizon` seconds ahead (None: a row from before
+    that was kept)."""
+    pid = db.save_prediction(stream, provider, str(value), observation_seq=after, observed_at=after,
+                             **({} if horizon is None else {'horizon_seconds': horizon}))
     conn = db._get_conn()
     conn.execute('UPDATE predictions SET created_at = ? WHERE id = ?', (after + 1, pid))
     conn.commit()
@@ -508,6 +510,62 @@ def test_each_prediction_is_paired_with_the_next_observation_and_the_open_one_ha
         {'made_after': t[2], 'value': 9, 'actual': None, 'error': None},
         {'made_after': t[1], 'value': 12, 'actual': 11, 'error': 1},
         {'made_after': t[0], 'value': 13, 'actual': 12, 'error': 1}]
+
+
+DAY = 86400
+
+
+def _timed(db, stream, times):
+    """A stream whose values are their places in `times`."""
+    db.add_publication(stream, privacy='private')
+    for i, at in enumerate(times):
+        _obs(db, stream, ME, at, i)
+    return times
+
+
+def _paired(agent, token, stream='lunch'):
+    body = _predictions(agent, token, stream=stream)[1]
+    return {p['made_after']: p['actual'] for p in body['predictions']}, body['track_record']
+
+
+@pytest.mark.parametrize('step, horizon', [(3600, DAY), (3600, 2 * DAY), (DAY, DAY), (DAY, 2 * DAY)])
+def test_a_prediction_with_a_horizon_is_graded_by_the_first_value_from_the_hour_plus_it(
+        neuron, agent, token, step, horizon):
+    ahead = horizon // step
+    # values land a few seconds apart: the answer is earlier in its hour than the value followed was in its own
+    t = _timed(neuron.networkDB, 'lunch', [10 * DAY + i * step + (40 if i == 0 else 35) for i in range(ahead + 2)])
+    _predict(neuron.networkDB, 'lunch', t[0], 100, horizon=horizon)
+    _predict(neuron.networkDB, 'lunch', t[2], 100, horizon=horizon)        # its answer is not in yet
+    actuals, record = _paired(agent, token)
+    assert actuals == {t[0]: ahead, t[2]: None}
+    assert (record['scored'], record['mean_abs_error'], record['last_value_mean_abs_error']) == (1, 100 - ahead, ahead)
+
+
+@pytest.mark.parametrize('late, actual', [(DAY - 1, 2), (DAY, None), (9 * DAY, None)])
+def test_across_a_gap_the_answer_is_the_first_value_after_it_unless_a_day_late(neuron, agent, token, late, actual):
+    """The neuron was off when the answer came: a value of days later is not what the forecast aimed at."""
+    t = _timed(neuron.networkDB, 'lunch', [3600, 7200, 3600 + DAY + late])
+    _predict(neuron.networkDB, 'lunch', t[0], 5, horizon=DAY)
+    actuals, record = _paired(agent, token)
+    assert actuals == {t[0]: actual}
+    assert record['scored'] == (actual is not None)
+
+
+def test_a_horizon_of_nothing_is_the_next_value_whatever_the_stream_aims_at_today(neuron, agent, token):
+    neuron._networkHorizon = lambda stream, provider: DAY
+    t = _timed(neuron.networkDB, 'lunch', [3600, 7200, 3600 + DAY])
+    _predict(neuron.networkDB, 'lunch', t[0], 5, horizon=0)
+    assert _paired(agent, token)[0] == {t[0]: 1}
+
+
+@pytest.mark.parametrize('today, actual', [(DAY, 2), (None, 1)])
+def test_a_row_from_before_is_graded_by_the_streams_horizon_today(neuron, agent, token, today, actual):
+    asked = []
+    neuron._networkHorizon = lambda stream, provider: asked.append((stream, provider)) or today
+    t = _timed(neuron.networkDB, 'lunch', [3600, 7200, 3600 + DAY])
+    _predict(neuron.networkDB, 'lunch', t[0], 5)
+    assert _paired(agent, token)[0] == {t[0]: actual}
+    assert asked == [('lunch', ME)]
 
 
 def test_the_value_at_the_same_time_is_not_the_one_a_prediction_is_paired_with(neuron, agent, token):

@@ -14,6 +14,7 @@ import os
 import time
 import logging
 import base64
+from bisect import bisect_right
 import os
 import platform
 import socket
@@ -2221,7 +2222,8 @@ def register_routes(app):
                 for _, row in pred_df.iterrows()
             ]
 
-            # Calculate accuracy: match each prediction to the next observation
+            # Calculate accuracy: match each prediction to its answer, by the
+            # model's horizon (own.answer_index): the next observation without one
             accuracy_data = []
             skill_pairs = []
             if obs_df is None or obs_df.empty:
@@ -2233,54 +2235,46 @@ def register_routes(app):
                     'stats': {}
                 })
 
-            for idx, pred_row in pred_df.iterrows():
-                pred_ts = pred_row['ts']
-                pred_value = float(pred_row['value'])
+            from web.own import answer_index, _track_record     # own.py imports this module
 
-                # Find next observation after this prediction
-                # Ensure timestamp comparison works by converting pred_ts to same type
-                try:
-                    # Convert pred_ts to match obs_df['ts'] dtype
-                    if pd.api.types.is_datetime64_any_dtype(obs_df['ts']):
-                        # Observations are datetime - convert pred_ts to datetime
-                        pred_ts_compare = pd.to_datetime(pred_ts, utc=True)
-                    elif pd.api.types.is_numeric_dtype(obs_df['ts']):
-                        # Observations are numeric (Unix timestamps)
-                        # Try to convert pred_ts to numeric
-                        try:
-                            # First try direct conversion (if pred_ts is already numeric)
-                            pred_ts_compare = float(pred_ts)
-                        except (ValueError, TypeError):
-                            # If that fails, pred_ts might be a datetime string
-                            # Convert to datetime then to Unix timestamp
-                            pred_ts_dt = pd.to_datetime(pred_ts)
-                            pred_ts_compare = pred_ts_dt.timestamp()
-                    else:
-                        # Observations are object/string - keep as-is
-                        pred_ts_compare = pred_ts
-                    next_obs = obs_df[obs_df['ts'] > pred_ts_compare]
-                    before = obs_df[obs_df['ts'] <= pred_ts_compare]
-                except (ValueError, TypeError) as e:
-                    # If conversion fails, skip this prediction
-                    logger.warning(f"Timestamp comparison failed for prediction {idx}: {e}")
+            def epochs(frame: pd.DataFrame) -> list:
+                since = normalize_ts_column(frame) - pd.Timestamp(0, tz='UTC')
+                return (since / pd.Timedelta(seconds=1)).tolist()
+
+            horizon = getattr(selected_model, 'horizonSeconds', None)
+            # A horizon's answer and the value followed are looked for in all
+            # that is stored, not only in the window shown.
+            series = obs_df_raw.reset_index() if horizon else obs_df
+            points = sorted(
+                (at, float(value)) for at, value in zip(epochs(series), series['value'])
+                if at == at)                                    # a time that cannot be read is left out
+            times = [at for at, _ in points]
+
+            for made, pred_row in zip(epochs(pred_df), pred_df.to_dict('records')):
+                if made != made:
                     continue
-                except Exception as e:
-                    logger.error(f"Unexpected error in accuracy calculation at {idx}: {e}")
-                    continue
-                if not next_obs.empty:
-                    obs_value = float(next_obs.iloc[0]['value'])
+                pred_value = float(pred_row['value'])
+                after = bisect_right(times, made)
+                followed = points[after - 1] if after else None
+                if horizon:
+                    if followed is None:
+                        continue
+                    answer = answer_index(times, followed[0], horizon)
+                else:
+                    answer = after
+                if answer < len(points):
+                    obs_value = points[answer][1]
                     error = pred_value - obs_value
-                    abs_error = abs(error)
 
                     accuracy_data.append({
-                        'ts': str(pred_ts),
+                        'ts': str(pred_row['ts']),
                         'error': error,
-                        'abs_error': abs_error,
+                        'abs_error': abs(error),
                         'predicted': pred_value,
                         'actual': obs_value
                     })
-                    if not before.empty:      # the value it followed, what repeating the last value would have said
-                        skill_pairs.append((pred_value, obs_value, float(before.iloc[-1]['value'])))
+                    if followed:      # what repeating the last value would have said
+                        skill_pairs.append((pred_value, obs_value, followed[1]))
 
             # Calculate statistics
             stats = {}
@@ -2291,8 +2285,7 @@ def register_routes(app):
                 avg_error = sum(errors) / len(errors)
                 avg_abs_error = sum(abs_errors) / len(abs_errors)
 
-                from web.own import _track_record     # the neuron's one measure; own.py imports this module
-                record = _track_record(skill_pairs)
+                record = _track_record(skill_pairs)     # the neuron's one measure
                 stats = {
                     'avg_error': round(avg_error, 4),
                     'avg_abs_error': round(avg_abs_error, 4),

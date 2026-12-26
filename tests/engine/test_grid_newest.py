@@ -56,3 +56,45 @@ def test_a_value_on_the_grid_is_read_as_before():
     assert list(data.dataset.index) == list(times)
     assert list(data.dataset['value']) == list(np.arange(100.0))
     assert list(data.observed) == list(times)
+
+
+@pytest.mark.parametrize('cadence', ['1D', '2h', '12h'])
+def test_a_long_gap_a_little_short_of_the_hour_keeps_its_cadence(cadence):
+    step = pd.Timedelta(cadence)
+    for seed in range(30):
+        off = np.random.default_rng(seed).integers(-20, 21, 100)
+        times = (pd.date_range('2026-05-02', periods=100, freq=step, tz='UTC')
+                 + pd.to_timedelta(off, unit='s'))
+        data = xgbDataPreprocess(_frame(times))
+        assert pd.Timedelta(data.sampling_frequency) == step, seed
+        assert list(data.dataset['value']) == list(np.arange(100.0)), seed
+
+
+def _jittered(n=100):
+    # enough distinct gaps that times are rounded into steps
+    off = np.random.default_rng(1).integers(-20, 21, n)
+    return _hours(n) + pd.to_timedelta(off, unit='s')
+
+
+@pytest.mark.parametrize('row', [50, 99])
+def test_a_step_with_two_values_keeps_the_newer_one(row):
+    times = _jittered()
+    frame = _frame(times)
+    later = pd.DataFrame(
+        {'date_time': [times[row] + pd.Timedelta(minutes=10)], 'value': [500.0], 'id': 'x'})
+    frame = pd.concat([frame, later]).sort_values('date_time').reset_index(drop=True)
+    data = xgbDataPreprocess(frame)
+    assert len(data.dataset) == 100
+    assert data.dataset['value'].iloc[row] == 500
+    assert data.observed.iloc[row] == times[row] + pd.Timedelta(minutes=10)
+
+
+@pytest.mark.parametrize('row', [50, 99])
+def test_of_two_values_at_one_time_the_later_row_is_kept(row):
+    times = _hours()
+    frame = pd.concat([_frame(times), pd.DataFrame(
+        {'date_time': [times[row]], 'value': [500.0], 'id': 'x'})])
+    frame = frame.sort_values('date_time', kind='stable').reset_index(drop=True)
+    data = xgbDataPreprocess(frame)
+    assert len(data.dataset) == 100
+    assert data.dataset['value'].iloc[row] == 500

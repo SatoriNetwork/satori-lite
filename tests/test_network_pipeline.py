@@ -2041,6 +2041,22 @@ class TestOncePerDay:
         assert [self._at(harness, monkeypatch, 3, hour, 10 + hour) for hour in (0, 3, 6, 9, 12, 15)] == [
             2, 2, 2, 2, 3, 3]
 
+    @pytest.mark.parametrize('forecast, value', [('61000.0', '100'), (None, 'calm')])
+    @pytest.mark.parametrize('publisher, games, horizon', [
+        ('central-pub', True, 48 * 3600),       # the stream's game
+        ('central-pub', False, 24 * 3600),      # an older central tells none
+        ('someone-else', True, 0)])             # the next value
+    def test_a_prediction_keeps_how_far_ahead_it_aimed(
+            self, harness, forecast, value, publisher, games, horizon):
+        self._setup(harness, publisher=publisher)
+        if games:
+            self._central_tells(harness, dict(self.DAILY, target_delay_seconds=48 * 3600))
+        harness._relayPredict = lambda *a, **k: forecast
+        harness._relayRange = lambda *a: None
+        asyncio.run(harness._networkRunEngine('bitcoin', publisher, DatastreamObservation(
+            stream_name='bitcoin', timestamp=int(time.time()), value=value, seq_num=1)))
+        assert harness.networkDB.get_predictions('bitcoin', publisher)[0]['horizon_seconds'] == horizon
+
     def test_the_games_come_from_central_and_stay_when_it_is_down(self, harness):
         quick = {'prediction_window_seconds': 1800, 'target_delay_seconds': 3600, 'period_seconds': 3600}
         config = {'max_streams': 60, 'stream_publisher_pubkey': 'central-pub', 'keep': 2,

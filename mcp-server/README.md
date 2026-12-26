@@ -10,7 +10,7 @@ The neuron's side of it (the token, the four routes) is `docs/agent-mcp.md`.
 |---|---|
 | `list_streams` | the streams the neuron holds: kind, private or not, how many values, when the newest was, whether the neuron predicts it. The Satori Network's own streams are left out unless `kind` is `network` |
 | `stream_history` | what a stream holds, newest first, a page at a time |
-| `stream_predictions` | what the neuron predicted of a stream, the value that followed each, and a track record against repeating the last value. There is no confidence number: `confidence` is `null` and says where "how sure" is read instead |
+| `stream_predictions` | what the neuron predicted of a stream, the value each aimed at (the next one, or the one its horizon reached), and a track record against repeating the last value. There is no confidence number: `confidence` is `null` and says where "how sure" is read instead |
 | `log_value` | one value (a number or text) into a private stream of yours, now or `at` a time; the first log to a new name makes the stream. Nothing leaves your neuron |
 | `change_neuron_code` | tells the agent it may change the neuron's own code, and how: the container, where each part of the code lives (baked into the image, or mounted), how to read, edit and restart it, and what lasts an update |
 

@@ -642,6 +642,23 @@ class TestRoundDedupe:
         assert [(r['value'], r['low'], r['high']) for r in db.get_predictions('a', 'k')] == [
             ('2', 1.5, 2.5), ('1', None, None)]
 
+    def test_migration_adds_the_horizon_of_a_prediction_to_an_existing_db(self, tmp_path):
+        path = str(tmp_path / 'old.db')
+        old = sqlite3.connect(path)
+        old.execute("""CREATE TABLE predictions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, stream_name TEXT NOT NULL, provider_pubkey TEXT NOT NULL,
+            observation_seq INTEGER, value TEXT NOT NULL, observed_at INTEGER, created_at INTEGER NOT NULL,
+            published INTEGER NOT NULL DEFAULT 0, low REAL, high REAL)""")
+        old.execute("INSERT INTO predictions (stream_name, provider_pubkey, value, created_at) VALUES ('a', 'k', '1', 1)")
+        old.commit()
+        old.close()
+        for _ in range(2):      # a second start changes nothing
+            db = NetworkDB(path)
+        db.save_prediction('a', 'k', '2', horizon_seconds=0)
+        db.save_prediction('a', 'k', '3', horizon_seconds=86400)
+        assert sorted((r['value'], r['horizon_seconds']) for r in db.get_predictions('a', 'k')) == [
+            ('1', None), ('2', 0), ('3', 86400)]
+
     def test_migration_adds_round_to_an_existing_db(self, tmp_path):
         """An existing database (no round column) must migrate on open, keep
         its rows, and dedupe from then on."""

@@ -71,7 +71,7 @@ The adapter is re-evaluated at the start of each training iteration, so as data 
    - Parses timestamps (Unix or ISO format)
    - Detects sampling frequency from median time diff
    - Rounds noisy timestamps if >5% variance in intervals
-   - Aggregates duplicate timestamps (mean of values)
+   - Keeps the newest value where a step of the grid holds several
    - Resamples to regular frequency grid
 
 2. **Feature Engineering**:

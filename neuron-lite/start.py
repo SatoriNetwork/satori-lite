@@ -2160,6 +2160,9 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         # streams carry an object rather than a scalar; the helper unwraps it.
         numeric_value = self._numericObservationValue(observation.value)
 
+        # How far ahead the forecast aims (0: the next value), kept with it.
+        horizon = self._networkHorizon(stream_name, provider_pubkey) or 0
+
         value_str = None
         method = 'echo'
         if numeric_value is not None:
@@ -2194,6 +2197,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 value=value_str,
                 observation_seq=observation.seq_num,
                 observed_at=observation.timestamp,
+                horizon_seconds=horizon,
                 **ranged)
             logging.info(
                 f'Network: prediction #{pred_id} for {stream_name} '
@@ -4033,6 +4037,9 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                                 (o.get('stream') for o in observations
                                  if o.get('stream_uuid') == stream_uuid), {})
                             stream_name = (stream or {}).get('name', 'unknown')
+                            # As far ahead as its game says: central's list may
+                            # come after the model.
+                            horizon = self._networkGameRules(stream_name)['target_delay_seconds']
 
                             # Create StreamModel if it doesn't exist
                             if stream_uuid not in self.aiengine.streamModels:
@@ -4054,7 +4061,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                                         predictionStreamUuid=pub_id.uuid,
                                         server=self.server,
                                         subscriptionStream=subscriptionStream,
-                                        storage=self.aiengine.storage)
+                                        storage=self.aiengine.storage,
+                                        horizonSeconds=horizon)
                                     self.aiengine.streamModels[stream_uuid].chooseAdapter(inplace=True)
                                     try:
                                         self.aiengine.streamModels[stream_uuid].run_forever()
@@ -4074,6 +4082,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                                     'id': frame['id'].values,
                                 })
                                 try:
+                                    self.aiengine.streamModels[stream_uuid].horizonSeconds = horizon
                                     self.aiengine.streamModels[stream_uuid].onDataReceived(engine_frame)
                                     observations_processed += 1
                                 except Exception as e:

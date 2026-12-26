@@ -1,7 +1,7 @@
 """The My life page: each private stream of the person's, its latest value and when, the next prediction, and how its
 past predictions have scored. Behind the usual login (the agent's token is no login for it).
 
-The numbers are not computed here. The pairing of a prediction with the value after the one it followed, and the track
+The numbers are not computed here. The pairing of a prediction with its answer (the next value, or the one its horizon aimed at), and the track
 record over the pairs (skill against repeating the last value), are web/own.py's: `own.prediction_record`, the code
 /api/own/predictions answers from. This file only puts them in words (`accuracy_words`) and a value in the way a person
 reads it (`readable`); the template places them.
@@ -210,7 +210,7 @@ def _entry(startup, stream):
     rules = derived.rules(db, name)                       # a derived stream's value is stamped at its window's end
     if latest and rules:
         latest['day'] = derived.day_of(latest['at'], rules['tz'])
-    pairs, record = own.prediction_record(db, name, provider) if predicted else ([], None)
+    pairs, record = own.prediction_record(startup, name, provider) if predicted else ([], None)
     open_one = pairs[0] if pairs and pairs[0]['actual'] is None else None
     return {'stream': name, 'provider': provider, 'predicted': predicted, 'latest': latest,
             'waiting': waiting_words(rules) if rules and not latest else None,

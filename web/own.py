@@ -7,7 +7,8 @@ Two parts, kept apart:
     scored, and a value logged to a private stream of the person's. Every one is behind `agent_token_required` and
     answers to nothing else: the browser's session is no token, and a token is no session (no other route takes it).
 
-The routes touch only startup.networkDB, startup.nostrPubkey, startup._networkPlan, startup.aiengine, the network loop
+The routes touch only startup.networkDB, startup.nostrPubkey, startup._networkPlan and _networkHorizon (which reads it),
+startup.aiengine, the network loop
 (startup._networkLoop) and the token file in the config folder: not the wallet, so they answer on a neuron no browser
 has unlocked. A route added here later is held to the token by the test that walks the url_map
 (tests/unit/test_own_routes.py).
@@ -21,7 +22,7 @@ import os
 import re
 import threading
 import time
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 
 from flask import Blueprint, jsonify, request
 
@@ -292,11 +293,31 @@ def _track_record(scored):
     return {'scored': n, 'mean_abs_error': mae, 'last_value_mean_abs_error': last_mae, 'skill': skill}
 
 
-def prediction_record(db, stream, provider):
-    """Each prediction stored for the stream, newest made first, paired with the first value after the one it followed
-    (None for the open one), and the track record over every scored pair. The one pairing: the predictions route and the
-    My life page both give what it gives. A pair is made_after (the observed_at it followed), value, actual, error, and
-    made_at (when the neuron made it)."""
+ANSWER_LATE = 86400       # an answer this late is no answer: central's streams have a value a day at least, so ours was missed
+
+
+def answer_index(times, at, horizon):
+    """Which of `times` (seconds since 1970, oldest first) is the value a forecast is graded against, `at` being when the
+    value it followed was observed: with no horizon (None or 0) the next one, else the first at or after the top of
+    `at`'s clock hour plus the horizon (central's rule). len(times) when it has not come, or this neuron missed it (it
+    was off): the next one it holds is ANSWER_LATE past the time aimed at."""
+    after = bisect_right(times, at)
+    if not horizon:
+        return after
+    aimed = at - at % 3600 + horizon
+    answer = max(after, bisect_left(times, aimed))
+    return answer if answer < len(times) and times[answer] < aimed + ANSWER_LATE else len(times)
+
+
+def prediction_record(startup, stream, provider):
+    """Each prediction stored for the stream, newest made first, paired with its answer (answer_index, by the horizon it
+    was kept with; a row from before that takes the stream's horizon today; None while the answer has not come, or was missed), and the
+    track record over every scored pair. The one pairing: the predictions route and the My life page both give what it
+    gives. A pair is made_after (the observed_at it followed), value, actual, error, and made_at (when the neuron made
+    it)."""
+    db = startup.networkDB
+    horizon_of = getattr(startup, '_networkHorizon', None)
+    today = horizon_of(stream, provider) if horizon_of else None
     stored = db.get_predictions(stream, provider, limit=-1)           # newest created_at first; -1 is no limit
     made = [r['observed_at'] for r in stored if r['observed_at'] is not None]
     points = db.observed_range(stream, provider, lo=min(made)) if made else []
@@ -308,7 +329,9 @@ def prediction_record(db, stream, provider):
         actual, last = None, None
         if at is not None:
             after = bisect_right(times, at)           # the first point strictly later: one at `at` is the value followed
-            actual = values[after] if after < len(times) else None
+            horizon = row.get('horizon_seconds')
+            answer = answer_index(times, at, today if horizon is None else horizon)
+            actual = values[answer] if answer < len(times) else None
             last = values[after - 1] if after and times[after - 1] == at else None
         error = value - actual if is_number(value) and is_number(actual) else None
         if error is not None and is_number(last):
@@ -321,13 +344,13 @@ def prediction_record(db, stream, provider):
 @own.route('/api/own/predictions', methods=['GET'])
 @agent_token_required
 def own_predictions(startup):
-    """The newest `limit` predictions (50, at most 1000), each with the next observation after the one it followed
-    (null for the open one), and the track record: over every scored pair stored for the stream, whatever the limit, so
+    """The newest `limit` predictions (50, at most 1000), each with its answer (the first observation at or after the top
+    of the followed one's clock hour plus its horizon, else the next one; null while that has not come), and the track record: over every scored pair stored for the stream, whatever the limit, so
     "how sure" does not change with how many were asked to see."""
     limit = _whole('limit', PREDICTIONS_DEFAULT, PREDICTIONS_MAX)
     stream = request.args.get('stream')
     provider = _provider(startup, stream, request.args.get('provider'))
-    pairs, track_record = prediction_record(startup.networkDB, stream, provider)
+    pairs, track_record = prediction_record(startup, stream, provider)
     shown = sorted(({k: p[k] for k in ('made_after', 'value', 'actual', 'error')} for p in pairs[:limit]),
                    key=lambda p: (p['made_after'] is not None, p['made_after'] or 0), reverse=True)
     return jsonify({'stream': stream, 'provider': provider, 'confidence': None, 'confidence_note': CONFIDENCE_NOTE,

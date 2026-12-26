@@ -266,7 +266,8 @@ class NetworkDB:
                 created_at INTEGER NOT NULL,
                 published INTEGER NOT NULL DEFAULT 0,
                 low REAL,
-                high REAL
+                high REAL,
+                horizon_seconds INTEGER
             )
         """)
         # Migration: the range sent with a prediction (existing DBs)
@@ -275,6 +276,11 @@ class NetworkDB:
         except sqlite3.OperationalError:
             conn.execute("ALTER TABLE predictions ADD COLUMN low REAL")
             conn.execute("ALTER TABLE predictions ADD COLUMN high REAL")
+        # Migration: how far ahead a prediction aimed (existing DBs)
+        try:
+            conn.execute("SELECT horizon_seconds FROM predictions LIMIT 1")
+        except sqlite3.OperationalError:
+            conn.execute("ALTER TABLE predictions ADD COLUMN horizon_seconds INTEGER")
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_pred_stream
             ON predictions(stream_name, provider_pubkey, created_at DESC)
@@ -1037,19 +1043,21 @@ class NetworkDB:
     def save_prediction(self, stream_name: str, provider_pubkey: str,
                         value: str, observation_seq: int = None,
                         observed_at: int = None,
-                        range_: tuple = None) -> int:
+                        range_: tuple = None,
+                        horizon_seconds: int = None) -> int:
         """Save a prediction, with the range (low, high) sent beside it if
-        any. Returns row id."""
+        any, and how far ahead it aimed: 0 is the next value, None is not
+        known (as on a row from before it was kept). Returns row id."""
         low, high = range_ or (None, None)
         conn = self._get_conn()
         conn.execute("""
             INSERT INTO predictions
                 (stream_name, provider_pubkey, observation_seq,
-                 value, observed_at, created_at, low, high)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 value, observed_at, created_at, low, high, horizon_seconds)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             stream_name, provider_pubkey, observation_seq,
-            value, observed_at, int(time.time()), low, high,
+            value, observed_at, int(time.time()), low, high, horizon_seconds,
         ))
         conn.commit()
         return conn.execute("SELECT last_insert_rowid()").fetchone()[0]

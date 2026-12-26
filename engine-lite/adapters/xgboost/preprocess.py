@@ -134,9 +134,9 @@ def xgbDataPreprocess(data: pd.DataFrame) -> XgbProcessedData:
                 round_to_hour = 0
                 round_to_minute = _roundToMinute(median)
         else:
-            round_to_hour = median.total_seconds() // 3600
-            round_to_minute = _roundToMinute(
-                median - timedelta(hours=round_to_hour, minutes=0, seconds=0))
+            # to the minute before the split, so 23:59:58 is 24 hours
+            round_to_hour, round_to_minute = divmod(
+                int((median.total_seconds() + 30) // 60), 60)
         dataset = _processNoisyDataset(
             raw_dataset,
             round_to_hours=round_to_hour,
@@ -158,23 +158,24 @@ def xgbDataPreprocess(data: pd.DataFrame) -> XgbProcessedData:
         sampling_frequency = sf.map(fmt)
     else:
         raise ValueError
-    dataset_averaged = dataset.groupby(level=0).agg({
-        "value": "mean",
+    # a step with several values keeps its newest one, as `observed` does
+    dataset_stepped = dataset.sort_values("observed", kind="stable").groupby(level=0).agg({
+        "value": "last",
         "id": "first",
         "observed": "last"})
     # The grid starts at the oldest row and ends at the step nearest the
     # newest one. The last row holds the newest row itself, so a value a
     # little early, or after a shift, is not missed.
     step = pd.Timedelta(sampling_frequency)
-    start = dataset_averaged.index[0]
+    start = dataset_stepped.index[0]
     grid = pd.date_range(
         start,
-        periods=round((dataset_averaged.index[-1] - start) / step) + 1,
+        periods=round((dataset_stepped.index[-1] - start) / step) + 1,
         freq=step,
-        name=dataset_averaged.index.name)
-    dataset = dataset_averaged.reindex(grid, method="nearest")
+        name=dataset_stepped.index.name)
+    dataset = dataset_stepped.reindex(grid, method="nearest")
     for column, name in enumerate(dataset.columns):
-        dataset.iat[-1, column] = dataset_averaged[name].iat[-1]
+        dataset.iat[-1, column] = dataset_stepped[name].iat[-1]
     observed = dataset.pop("observed")
     return XgbProcessedData(dataset, sampling_frequency, observed, raw)
 

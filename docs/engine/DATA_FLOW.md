@@ -269,7 +269,7 @@ stream's cadence. The one game today, daily, has a target delay of 24 hours.
 
 | Model | `horizonSeconds` |
 |---|---|
-| HTTP path (`createFromServer`'s default) | `CENTRAL_HORIZON_SECONDS`, 24 h |
+| HTTP path | the game's `target_delay_seconds`, set at every poll (24 h when central tells no game) |
 | Relay path, central's publisher | the game's `target_delay_seconds` (daily: 24 h) |
 | Relay path, another provider | `None`, the next value |
 

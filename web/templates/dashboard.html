@@ -3666,7 +3666,7 @@
     // derived stream's days, in one pass), so they are put in time order here.
     function chartPoints(rows, receivedKey) {
         return rows
-            .map(r => ({x: (r.observed_at || r[receivedKey]) * 1000, y: tryParseFloat(r.value)}))
+            .map(r => ({x: (r.observed_at || r[receivedKey]) * 1000, y: tryParseFloat(r.value), horizon: r.horizon_seconds}))
             .filter(p => p.y !== null)
             .sort((a, b) => a.x - b.x);
     }
@@ -3678,7 +3678,8 @@
         // Build observation points (oldest first)
         const obsPoints = chartPoints(obsDrawerData.observations, 'received_at');
         // Predictions are shifted forward: prediction made at T1 is for
-        // the next observation, so align with the next obs timestamp.
+        // the next observation, so align with the next obs timestamp. One
+        // with a horizon is for the top of T1's hour plus it (own.py answer_index).
         // The last prediction has no next obs yet — extrapolate using cadence.
         const obsTimes = obsPoints.map(p => p.x);
         const rawPreds = chartPoints(obsDrawerData.predictions, 'created_at');
@@ -3690,6 +3691,11 @@
             cadenceMs = diffs.reduce((a, b) => a + b, 0) / diffs.length;
         }
         const predPoints = rawPreds.map((p, i) => {
+            if (p.horizon) {
+                const aimed = Math.floor(p.x / 3600000) * 3600000 + p.horizon * 1000;
+                const answer = obsTimes.find(t => t >= aimed && t > p.x);
+                return {x: answer < aimed + 86400000 ? answer : aimed, y: p.y};
+            }
             const obsIdx = obsTimes.findIndex(t => t >= p.x);
             const nextIdx = obsIdx >= 0 ? obsIdx + 1 : -1;
             if (nextIdx >= 0 && nextIdx < obsTimes.length) {

@@ -385,8 +385,9 @@ async def stream_predictions(
                                               "(default 50).")] = None
 ) -> dict[str, Any]:
     """Read what the neuron predicted of a stream and how those predictions scored: each forecast with the value
-    that followed it, and a track record against simply repeating the last value (skill above 0 is better). There
-    is no confidence number: confidence is null and confidence_note says where how sure is read instead. Do not
+    it aimed at (the next one, or for a stream judged further ahead, the first from the hour it followed plus that
+    horizon; null while it has not come, or when the neuron missed it), and a track record against simply repeating the last value (skill above 0
+    is better). There is no confidence number: confidence is null and confidence_note says where how sure is read instead. Do not
     make one up."""
     return await asyncio.to_thread(_ask, "GET", "/api/own/predictions",
                                    params={"stream": stream, "provider": provider, "limit": limit})

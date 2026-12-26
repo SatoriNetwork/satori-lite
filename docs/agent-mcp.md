@@ -124,8 +124,11 @@ it is subscribed to by that name. None: 404. More than one: 400 that lists them.
 
 `predictions` is the newest `limit` (default 50, at most 1000, a whole number of 1 or more else 400), newest
 `made_after` first: `{made_after, value, actual, error}`. `made_after` is the observed_at of the observation the forecast
-followed. `actual` is the next observation strictly after it (a second value at the same second is not it), `null` for
-the open one. `error` is `value - actual` when both are numbers, else `null` (a word stream has words and no error).
+followed. `actual` is the value the forecast aimed at: the first observation at or after the top of `made_after`'s clock
+hour plus the horizon the forecast was made with, for a forecast with no horizon the next observation strictly after
+`made_after` (a second value at the same second is not it), and `null` while it has not come or when the neuron
+missed it (no value within a day of the time aimed at). A row from before the
+horizon was kept is graded by the stream's horizon today. `error` is `value - actual` when both are numbers, else `null` (a word stream has words and no error).
 
 **There is no confidence number.** The engine gives no probability with a forecast, so
 `confidence` is `null` and `confidence_note` says where "how sure" is read instead:
