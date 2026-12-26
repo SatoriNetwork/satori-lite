@@ -80,7 +80,10 @@ class Box:
                 'set "PATH=%s;%%PATH%%"' % win(self.root / 'bin'),
                 'set "FAKE_DOCKER=%s"' % win(self.root / 'state'),
                 'set "APPDATA=%s"' % win(self.root / 'appdata'),
-                'cd /d "%s"' % win(cwd)]
+                # the path is UTF-8 here; satori.bat starts in the usual page
+                'chcp 65001 >nul 2>&1',
+                'cd /d "%s"' % win(cwd),
+                'chcp 437 >nul 2>&1']
         wrapper.write_bytes('\r\n'.join(head + lines + ['']).encode())
         cmd = ['wine', 'cmd', '/c'] if WINE else ['cmd', '/c']
         done = subprocess.run(cmd + [win(wrapper)], cwd=self.root,
@@ -92,9 +95,9 @@ class Box:
     def run(self, *args, cwd=None, script=None, env=()):
         """satori.bat through `call`, so the code is what a caller sees."""
         cwd = cwd or self.home
-        script = script or cwd / 'satori.bat'
+        script = '"%s"' % win(script) if script else 'satori.bat'
         lines = ['set "%s"' % pair for pair in env]
-        lines += ['call "%s" %s' % (win(script), ' '.join(args)),
+        lines += ['call %s %s' % (script, ' '.join(args)),
                   'exit /b %errorlevel%']
         return self._cmd(lines, cwd)
 
