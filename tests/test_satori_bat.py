@@ -305,3 +305,39 @@ def test_the_commands_name_the_instance(box):
     assert 'docker stop satori-2' in commands(out)
     assert commands(out)[-1] == '.\\satori.bat 2 restart'
     box.assert_untouched()
+
+
+# ---- start and bare: a wallet folder that is gone ----
+
+def stopped(box, wallet):
+    box.container(wallet)
+    box.state('running')
+
+
+@pytest.mark.parametrize('args', [['start'], []])
+@pytest.mark.parametrize('there', ['gone', 'Q:\\satori\\1\\wallet',
+                                   '\\\\nas\\share\\1\\wallet'])
+def test_nothing_starts_on_a_wallet_folder_that_is_gone(box, args, there):
+    if there == 'gone':
+        there = win(box.root / 'was here' / '1' / 'wallet')
+    stopped(box, there)
+    code, out = box.run(*args)
+    assert code == 1, out
+    assert there in out and 'nothing was started' in out
+    assert commands(out) == [
+        'cmd /c call "%s" restart' % win(box.home / 'satori.bat')]
+    box.assert_untouched()
+    assert not any(c.startswith(('start ', 'exec ')) for c in box.calls())
+
+
+@pytest.mark.parametrize('args', [['start'], []])
+@pytest.mark.parametrize('there', ['here', '/mnt/c/satori/1/wallet',
+                                   'walletvolume', None])
+def test_a_wallet_that_is_there_or_not_a_windows_folder_starts(box, args, there):
+    if there == 'here':
+        there = box.home / '1' / 'wallet'
+        box.keys(there)
+    stopped(box, there)
+    code, out = box.run(*args)
+    assert code == 0, out
+    assert 'start satori-1' in box.calls()

@@ -268,6 +268,22 @@ exit /b 0
 echo   .\satori.bat !AGAIN!
 exit /b 0
 
+rem Before docker start: Docker makes a missing wallet folder again, empty, and
+rem the neuron would start on a new wallet there
+:check_start
+call :wallet_of 2>nul
+if errorlevel 1 exit /b 0
+if not defined WINPATH exit /b 0
+if exist "!THERE!" exit /b 0
+set "AGAIN=restart"
+if not "!INSTANCE!"=="1" set "AGAIN=!INSTANCE! restart"
+if "!LOCAL_MODE!"=="true" set "AGAIN=local !AGAIN!"
+echo Error: container !CONTAINER_NAME! keeps its wallet in !THERE!, and that folder cannot be found, so nothing was started.
+echo If it is on a drive or share that is not connected, connect it and run this again.
+echo If you moved it, run this from the folder that holds !INSTANCE!\ now:
+echo   cmd /c call "!SELF!" !AGAIN!
+exit /b 1
+
 rem Before restart stops anything: go on only when the new container will have
 rem the wallet of the old one. Otherwise say what to do, with nothing changed.
 :check_wallet
@@ -407,6 +423,8 @@ echo Data persists in: .\^<instance^>\config, wallet, models, data
 exit /b 0
 
 :start
+call :check_start
+if errorlevel 1 exit /b 1
 docker start %CONTAINER_NAME%
 echo Satori neuron %INSTANCE% started (port %PORT%)
 exit /b 0
@@ -448,6 +466,8 @@ exit /b 0
 docker ps --format "{{.Names}}" | findstr /r "^%CONTAINER_NAME%$" >nul 2>&1
 if %errorlevel% equ 0 goto :run_cli
 
+call :check_start
+if errorlevel 1 exit /b 1
 echo Satori neuron %INSTANCE% is not running. Starting on port %PORT%...
 
 docker start %CONTAINER_NAME% >nul 2>&1
