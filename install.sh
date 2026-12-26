@@ -147,18 +147,20 @@ container_has_wallet() {
     printf '%s\n' "$list" | grep -qE '(^|/)(wallet|vault|alias)\.yaml$'
 }
 
-# 0 when every key file in the container's wallet folder is byte for byte the
-# one in $DATA/wallet, 1 when one is not, 2 when there is none to compare.
-# Nothing is written or printed.
+# 0 when every file in the container's wallet folder, spare copies and backups
+# too, is byte for byte in $DATA/wallet, 1 when one is not, 2 when there is no
+# wallet to compare. Nothing is written or printed from the files.
 same_wallet() {
     local list name compared=2
     list="$(docker cp "$1:/Satori/Neuron/wallet" - 2> /dev/null | tar -t 2> /dev/null; exit "${PIPESTATUS[0]}")" || return 2
-    for name in wallet vault alias nostr onchain-alias; do
-        printf '%s\n' "$list" | grep -qE "(^|/)${name}\.yaml$" || continue
-        docker cp "$1:/Satori/Neuron/wallet/${name}.yaml" - 2> /dev/null | tar -xOf - 2> /dev/null \
-            | cmp -s - "$DATA/wallet/${name}.yaml" || return 1
-        compared=0
-    done
+    while IFS= read -r name; do
+        # The names start with the folder's own, and folders end in a slash
+        case "$name" in */ | "") continue ;; esac
+        name="${name#wallet/}"
+        docker cp "$1:/Satori/Neuron/wallet/$name" - 2> /dev/null < /dev/null | tar -xOf - 2> /dev/null \
+            | cmp -s - "$DATA/wallet/$name" || return 1
+        case "$name" in wallet.yaml | vault.yaml | alias.yaml) compared=0 ;; esac
+    done <<< "$list"
     return "$compared"
 }
 
@@ -285,7 +287,7 @@ if docker ps -a --format '{{.Names}}' | grep -qx "$LEGACY"; then
         0)
             echo "  Its wallet is the same as the one in $DATA/wallet."
             echo "  Once your neuron is running with your wallet, you can remove it: docker rm $OLD_NAME" ;;
-        1) KEEP="The old container '$OLD_NAME' holds a DIFFERENT wallet than $DATA/wallet. Keep it: do not remove it." ;;
+        1) KEEP="The wallet folder in the old container '$OLD_NAME' has files that are missing from $DATA/wallet or differ there. Keep it: do not remove it." ;;
         *) KEEP="No wallet in '$OLD_NAME' could be compared with $DATA/wallet. Keep it: do not remove it." ;;
     esac
     [ -z "$KEEP" ] || echo "  $KEEP"

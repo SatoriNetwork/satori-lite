@@ -223,8 +223,11 @@ case "$1" in
         [ -d "$from" ] || { echo "Error response from daemon: Could not find the file" >&2; exit 1; }
         case "$2" in
             */.) [ "$3" = - ] || cp -R "$from/." "$3";;
-            */wallet) [ "$3" = - ] && tar -C "$from" -cf - .;;
-            *) [ "$3" = - ] && tar -C "$from" -cf - "${2##*/}";;
+            */wallet) [ "$3" = - ] || exit 0
+                t="$(mktemp -d)"; cp -R "$from" "$t/wallet"; tar -C "$t" -cf - wallet; rm -rf "$t";;
+            *) file="$from/${2#*:/Satori/Neuron/wallet/}"
+                [ -f "$file" ] || exit 1
+                [ "$3" = - ] && tar -C "${file%/*}" -cf - "${file##*/}";;
         esac;;
 esac
 exit 0
@@ -588,10 +591,17 @@ def test_install_looks_elsewhere_when_the_old_container_has_no_wallet(tmp_path):
 @pytest.mark.parametrize('here, there, says', [
     ({'wallet.yaml': 'a\n', 'vault.yaml': 'b\n'}, {'wallet.yaml': 'a\n', 'vault.yaml': 'b\n'},
      'you can remove it'),
-    ({'wallet.yaml': 'a\n'}, {'wallet.yaml': 'other\n'}, 'DIFFERENT wallet'),
-    ({'wallet.yaml': 'a\n'}, {'wallet.yaml': 'a\n', 'vault.yaml': 'b\n'}, 'DIFFERENT wallet'),
+    ({'wallet.yaml': 'a\n'}, {'wallet.yaml': 'other\n'}, 'missing from'),
+    ({'wallet.yaml': 'a\n'}, {'wallet.yaml': 'a\n', 'vault.yaml': 'b\n'}, 'missing from'),
     ({'alias.yaml': 'a\n', 'nostr.yaml': 'n\n'}, {'alias.yaml': 'a\n', 'nostr.yaml': 'm\n'},
-     'DIFFERENT wallet'),
+     'missing from'),
+    ({'wallet.yaml': 'a\n'}, {'wallet.yaml': 'a\n', 'wallet.yaml.bak': 'old\n'}, 'missing from'),
+    ({'wallet.yaml': 'a\n'}, {'wallet.yaml': 'a\n', 'backup_1/wallet.yaml': 'old\n'},
+     'missing from'),
+    ({'wallet.yaml': 'a\n', 'backup_1/wallet.yaml': 'b\n'},
+     {'wallet.yaml': 'a\n', 'backup_1/wallet.yaml': 'c\n'}, 'missing from'),
+    ({'wallet.yaml': 'a\n', 'backup_1/wallet.yaml': 'b\n'},
+     {'wallet.yaml': 'a\n', 'backup_1/wallet.yaml': 'b\n'}, 'you can remove it'),
     ({'wallet.yaml': 'a\n'}, {}, 'could be compared'),
 ])
 def test_install_only_lets_an_identical_old_container_go(tmp_path, here, there, says):
@@ -599,6 +609,7 @@ def test_install_only_lets_an_identical_old_container_go(tmp_path, here, there, 
                           (tmp_path / 'state' / 'satori', there)):
         folder.mkdir(parents=True)
         for name, text in files.items():
+            (folder / name).parent.mkdir(exist_ok=True)
             (folder / name).write_text(f'secret-{text}')
     proc, home, ran = _install(tmp_path, names='satori\n')
     assert proc.returncode == 0, proc.stdout + proc.stderr
