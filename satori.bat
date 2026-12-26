@@ -241,7 +241,13 @@ set "WINPATH="
 set "OUT=!TEMP!\satori-!RANDOM!!RANDOM!.txt"
 docker inspect -f "{{range .HostConfig.Binds}}{{println .}}{{end}}" !CONTAINER_NAME! >"!OUT!" || goto :find_failed
 rem A line is source:destination or source:destination:mode, and a Windows
-rem source has a colon after its drive letter
+rem source has a colon after its drive letter. Docker writes UTF-8, so it is
+rem read as that: else a folder with an accent reads as one that does not exist.
+set "CP="
+for /f "tokens=2 delims=:" %%c in ('chcp') do set "CP=%%c"
+if defined CP set "CP=!CP: =!"
+if defined CP set "CP=!CP:.=!"
+chcp 65001 >nul 2>&1
 setlocal disabledelayedexpansion
 set "SOURCE="
 for /f "usebackq tokens=1-3 delims=:" %%a in ("%OUT%") do (
@@ -249,6 +255,7 @@ for /f "usebackq tokens=1-3 delims=:" %%a in ("%OUT%") do (
     if "%%c"=="/Satori/Neuron/wallet" set "SOURCE=%%a:%%b"
 )
 endlocal & set "THERE=%SOURCE%"
+if defined CP chcp !CP! >nul 2>&1
 del "!OUT!" >nul 2>&1
 if not defined THERE exit /b 0
 if "!THERE:~1,2!"==":\" set WINPATH=1

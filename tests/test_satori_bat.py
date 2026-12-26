@@ -104,7 +104,7 @@ class Box:
 
     def calls(self):
         log = self.root / 'state' / 'log'
-        return log.read_text().splitlines() if log.exists() else []
+        return log.read_text(errors='replace').splitlines() if log.exists() else []
 
     def clear(self):
         (self.root / 'state' / 'log').unlink(missing_ok=True)
@@ -448,3 +448,15 @@ def test_bare_makes_nothing_in_a_folder_cmd_cannot_handle(box):
     assert code == 1, out
     assert 'exclamation mark' in out
     box.assert_untouched()
+
+
+# ---- docker writes UTF-8 ----
+
+@pytest.mark.skipif(WINE, reason="Wine's cmd reads a file as ANSI, whatever chcp says")
+def test_a_folder_with_accents_is_read_as_it_is(box):
+    home = box.folder('Jos\u00e9 M\u00fcller')
+    box.keys(home / '1' / 'wallet')
+    box.container(home / '1' / 'wallet')
+    code, out = box.run('restart', cwd=home)
+    assert code == 0, out
+    assert 'no longer exists' not in out and 'rm satori-1' in box.calls()
