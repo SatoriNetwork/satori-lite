@@ -217,6 +217,7 @@ case "$1" in
             *.Mounts*) cat "$STATE/mounts" 2>/dev/null;;
             *) cat "$STATE/binds" 2>/dev/null;;
         esac;;
+    rename) [ -e "$STATE/$2" ] && mv "$STATE/$2" "$STATE/$3";;
     cp) from="$STATE/${2%%:*}"
         [ -e "$from.broken" ] && { echo "Error response from daemon: broken" >&2; exit 1; }
         [ -d "$from" ] || { echo "Error response from daemon: Could not find the file" >&2; exit 1; }
@@ -582,3 +583,29 @@ def test_install_looks_elsewhere_when_the_old_container_has_no_wallet(tmp_path):
     _keys(tmp_path / 'user' / '.satori' / 'wallet')
     proc, _, ran = _install(tmp_path, names='satori\n')
     _untouched(tmp_path, proc, ran)
+
+
+@pytest.mark.parametrize('here, there, says', [
+    ({'wallet.yaml': 'a\n', 'vault.yaml': 'b\n'}, {'wallet.yaml': 'a\n', 'vault.yaml': 'b\n'},
+     'you can remove it'),
+    ({'wallet.yaml': 'a\n'}, {'wallet.yaml': 'other\n'}, 'DIFFERENT wallet'),
+    ({'wallet.yaml': 'a\n'}, {'wallet.yaml': 'a\n', 'vault.yaml': 'b\n'}, 'DIFFERENT wallet'),
+    ({'alias.yaml': 'a\n', 'nostr.yaml': 'n\n'}, {'alias.yaml': 'a\n', 'nostr.yaml': 'm\n'},
+     'DIFFERENT wallet'),
+    ({'wallet.yaml': 'a\n'}, {}, 'could be compared'),
+])
+def test_install_only_lets_an_identical_old_container_go(tmp_path, here, there, says):
+    for folder, files in ((tmp_path / 'home' / '1' / 'wallet', here),
+                          (tmp_path / 'state' / 'satori', there)):
+        folder.mkdir(parents=True)
+        for name, text in files.items():
+            (folder / name).write_text(f'secret-{text}')
+    proc, home, ran = _install(tmp_path, names='satori\n')
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert ran == f'{home} restart\n'
+    assert says in proc.stdout and 'secret-' not in proc.stdout + proc.stderr
+    removable = says == 'you can remove it'
+    assert ('you can remove it' in proc.stdout) == removable
+    assert ('docker rm' in proc.stdout) == removable
+    if not removable:
+        assert proc.stdout.count('do not remove it') == 2

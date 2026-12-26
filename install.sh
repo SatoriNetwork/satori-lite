@@ -147,6 +147,21 @@ container_has_wallet() {
     printf '%s\n' "$list" | grep -qE '(^|/)(wallet|vault|alias)\.yaml$'
 }
 
+# 0 when every key file in the container's wallet folder is byte for byte the
+# one in $DATA/wallet, 1 when one is not, 2 when there is none to compare.
+# Nothing is written or printed.
+same_wallet() {
+    local list name compared=2
+    list="$(docker cp "$1:/Satori/Neuron/wallet" - 2> /dev/null | tar -t 2> /dev/null; exit "${PIPESTATUS[0]}")" || return 2
+    for name in wallet vault alias nostr onchain-alias; do
+        printf '%s\n' "$list" | grep -qE "(^|/)${name}\.yaml$" || continue
+        docker cp "$1:/Satori/Neuron/wallet/${name}.yaml" - 2> /dev/null | tar -xOf - 2> /dev/null \
+            | cmp -s - "$DATA/wallet/${name}.yaml" || return 1
+        compared=0
+    done
+    return "$compared"
+}
+
 # A wallet from before may be somewhere else. Going on would make a new one, so
 # look before changing anything, unless there is one here or one will be rescued
 # from the old container below.
@@ -234,6 +249,9 @@ fi
 
 mkdir -p "$DATA/wallet" "$DATA/config" "$DATA/models" "$DATA/data"
 
+# Said again at the end when the old container must be kept
+KEEP=""
+
 # Rescue a neuron from an older install: its wallet lives inside the container
 if docker ps -a --format '{{.Names}}' | grep -qx "$LEGACY"; then
     echo "Found a neuron from an older install (container '$LEGACY')."
@@ -262,7 +280,15 @@ if docker ps -a --format '{{.Names}}' | grep -qx "$LEGACY"; then
     docker update --restart=no "$LEGACY" > /dev/null 2>&1
     docker rename "$LEGACY" "$OLD_NAME" || fail "could not rename '$LEGACY'. Your wallet is copied to $DATA/wallet."
     echo "  The old container is stopped and kept as '$OLD_NAME'."
-    echo "  Once your neuron is running with your wallet, you can remove it: docker rm $OLD_NAME"
+    same_wallet "$OLD_NAME"
+    case $? in
+        0)
+            echo "  Its wallet is the same as the one in $DATA/wallet."
+            echo "  Once your neuron is running with your wallet, you can remove it: docker rm $OLD_NAME" ;;
+        1) KEEP="The old container '$OLD_NAME' holds a DIFFERENT wallet than $DATA/wallet. Keep it: do not remove it." ;;
+        *) KEEP="No wallet in '$OLD_NAME' could be compared with $DATA/wallet. Keep it: do not remove it." ;;
+    esac
+    [ -z "$KEEP" ] || echo "  $KEEP"
 fi
 
 # Start the neuron (pulls the latest image)
@@ -273,6 +299,10 @@ cd "$SATORI_HOME" || fail "could not open $SATORI_HOME"
 echo ""
 echo "Satori installed. Your wallet and data are in: $DATA"
 echo "Back that folder up; it holds your keys."
+if [ -n "$KEEP" ]; then
+    echo ""
+    echo "$KEEP"
+fi
 echo ""
 echo "Run satori commands from $SATORI_HOME:"
 echo "  cd $SATORI_HOME && satori restart   # update now (it also updates daily on its own)"
