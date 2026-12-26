@@ -134,11 +134,148 @@ ensure_updater() {
     return 0
 }
 
+# This script as a full path, so a printed command works from any folder
+SELF="$0"
+[ -f "$SELF" ] && SELF="$(cd "$(dirname "$SELF")" && pwd)/$(basename "$SELF")"
+
+# A word as it can be pasted into a shell
+quote() {
+    case "$1" in
+        *[!A-Za-z0-9_./-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+has_keys() {
+    [ -f "$1/wallet.yaml" ] || [ -f "$1/vault.yaml" ] || [ -f "$1/alias.yaml" ]
+}
+
+# True when nothing can be overwritten by copying into $1
+is_free() {
+    [ ! -e "$1" ] || { [ -r "$1" ] && [ -x "$1" ] && ! ls "$1"/*.yaml* > /dev/null 2>&1; }
+}
+
+# True when we can tell what is at $1, even that nothing is
+can_see() {
+    local up="$1"
+    while [ ! -e "$up" ]; do up="$(dirname "$up")"; done
+    [ -r "$up" ] && [ -x "$up" ]
+}
+
+# Where the container's wallet is: the folder or volume as the launcher gave it
+# (HostConfig.Binds), or nothing when it is inside the container. A --mount or a
+# mounted parent folder shows only under .Mounts.
+wallet_of() {
+    local wallet=/Satori/Neuron/wallet binds mounts there at line name src
+    binds="$(docker inspect -f '{{range .HostConfig.Binds}}{{println .}}{{end}}' "$1")" || return 1
+    there="$(printf '%s\n' "$binds" | grep ":${wallet}" | head -n 1)"
+    there="${there%%:${wallet}*}"
+    if [ -z "$there" ]; then
+        mounts="$(docker inspect -f '{{range .Mounts}}{{printf "%s|%s|%s\n" .Destination .Name .Source}}{{end}}' "$1")" || return 1
+        for at in "$wallet" /Satori/Neuron /Satori; do
+            line="$(printf '%s\n' "$mounts" | grep "^${at}|" | head -n 1)"
+            [ -n "$line" ] || continue
+            line="${line#*|}"
+            name="${line%%|*}"
+            src="${line#*|}${wallet#$at}"
+            # Docker Desktop may put /host_mnt before the computer's own path
+            [ -e "$src" ] || src="${src#/host_mnt}"
+            there="${name:-$src}"
+            break
+        done
+    fi
+    printf '%s' "$there"
+}
+
+# Before restart removes the container: go on only when the new one will have
+# the same wallet. Otherwise say what to do, with nothing changed.
+check_wallet() {
+    local here="${DATA_DIR}/wallet" names there kept from again aside stamp
+    names="$(docker ps -a --format '{{.Names}}')" || {
+        echo "Error: could not list the containers, so nothing was changed."
+        exit 1
+    }
+    printf '%s\n' "$names" | grep -qx "$CONTAINER_NAME" || return 0
+    there="$(wallet_of "$CONTAINER_NAME")" || {
+        echo "Error: could not look at container ${CONTAINER_NAME}, so nothing was changed."
+        exit 1
+    }
+
+    stamp="$(date +%Y%m%d%H%M%S)"
+    kept="${CONTAINER_NAME}-old-${stamp}"
+    again="$(quote "$SELF") "
+    [ "$LOCAL_MODE" = true ] && again="${again}local "
+    again="${again}${INSTANCE} restart"
+    aside="docker stop ${CONTAINER_NAME} && \\
+  docker rename ${CONTAINER_NAME} ${kept}"
+
+    if [ -z "$there" ]; then
+        echo "Error: the wallet of container ${CONTAINER_NAME} is inside the container itself, not in ${here}."
+        echo "Restart removes the container, and that wallet would be lost with it, so nothing was changed."
+        if is_free "$here"; then
+            cat <<EOF
+To copy the wallet out, keep the old container and restart, run:
+  mkdir -p $(quote "$here") && \\
+  docker cp ${CONTAINER_NAME}:/Satori/Neuron/wallet/. $(quote "$here/") && \\
+  ${aside} && \\
+  cd $(quote "$(pwd)") && ${again}
+EOF
+        else
+            from="${here}-from-${kept}"
+            cat <<EOF
+${here} already holds other wallet files, so do not copy into it.
+To save the container's wallet to a folder of its own and keep the old container, run:
+  mkdir -p $(quote "$from") && \\
+  docker cp ${CONTAINER_NAME}:/Satori/Neuron/wallet/. $(quote "$from/") && \\
+  ${aside}
+After that, restart here uses ${here},
+not what was saved in ${from}.
+EOF
+        fi
+        echo "The old container is kept as ${kept}. Do not remove it until your neuron runs with your wallet."
+        exit 1
+    fi
+
+    [ "$there" = "$here" ] && return 0
+    case "$there" in
+        # A name without a slash is a Docker volume, not a folder
+        */*|*\\*) [ "$there" -ef "$here" ] && return 0 ;;
+    esac
+    # Its folder is gone or has no keys, and this one has them (a moved folder)
+    case "$there" in
+        /*) can_see "$there" && ! has_keys "$there" && has_keys "$here" && return 0 ;;
+    esac
+
+    echo "Error: container ${CONTAINER_NAME} keeps its wallet in ${there}, not in ${here}."
+    echo "Restarting from this folder would start the neuron on a different wallet, so nothing was changed."
+    from="${there%/${INSTANCE}/wallet}"
+    if [ "$from" != "$there" ] && has_keys "$there"; then
+        echo "To restart with the same wallet, run restart from its folder:"
+        echo "  cd $(quote "$from") && ${again}"
+    elif [[ "$there" == /* ]] && [ ! -e "$there" ]; then
+        echo "That folder cannot be found. If you moved it, run restart from the folder that holds ${INSTANCE}/ now."
+    fi
+    cat <<EOF
+To go on from this folder on purpose and keep the old container, run:
+  ${aside} && \\
+  cd $(quote "$(pwd)") && ${again}
+EOF
+    if has_keys "$here"; then
+        echo "That starts the neuron with the wallet in ${here}."
+    else
+        echo "That makes a new, empty wallet, because ${here} has no keys."
+    fi
+    exit 1
+}
+
 # Function to create and start container
 create_container() {
     # Create data directories
     create_data_dirs
     resolve_auto_update
+    if ! has_keys "${DATA_DIR}/wallet"; then
+        echo "Note: ${DATA_DIR}/wallet has no keys, so a new wallet will be made there. If you had a neuron before, its keys are in the folder it ran from."
+    fi
 
     # Pull image only when not in local mode
     if [ "$LOCAL_MODE" = false ]; then
@@ -257,6 +394,7 @@ case "$1" in
         echo "Satori neuron ${INSTANCE} stopped"
         ;;
     restart)
+        check_wallet
         echo "Restarting Satori neuron ${INSTANCE}..."
         # Stop and remove container
         docker stop $CONTAINER_NAME 2>/dev/null

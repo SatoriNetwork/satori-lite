@@ -54,6 +54,15 @@ FAKE_DOCKER = r'''#!/bin/bash
 # Logs every call. `inspect satori-updater` answers from $STATE: it fails
 # unless $STATE/updater exists, and prints $STATE/label for a label query.
 echo "$*" >> "$DOCKER_LOG"
+# `ps` lists $STATE/names; inspect of a neuron prints $STATE/binds or mounts
+if [ "$1" = ps ]; then cat "$STATE/names" 2>/dev/null; exit 0; fi
+case "$1 $*" in
+    inspect*satori-1) case "$*" in
+            *.Mounts*) cat "$STATE/mounts" 2>/dev/null;;
+            *) cat "$STATE/binds" 2>/dev/null;;
+        esac
+        exit 0;;
+esac
 if [ "$1" = inspect ] && [ "$#" -gt 0 ]; then
     [ -e "$STATE/updater" ] || exit 1
     case "$*" in *Labels*) cat "$STATE/label" 2>/dev/null;; esac
@@ -288,3 +297,166 @@ def test_stop_only_stops(launcher):
     assert 'stop satori-1' in calls
     assert not any(c.startswith('rm') for c in calls), calls
     assert 'removed' not in proc.stdout
+
+
+# ---- restart and the wallet ----
+
+def _keys(folder, name='wallet.yaml', text='key\n'):
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text(text)
+    return folder
+
+
+def _restart(launcher, names='satori-1\n', binds='', mounts=''):
+    (launcher.state / 'names').write_text(names)
+    (launcher.state / 'binds').write_text(binds)
+    (launcher.state / 'mounts').write_text(mounts)
+    launcher.log.write_text('')
+    proc = subprocess.run([str(REPO / 'satori'), '1', 'restart'], cwd=launcher.dir,
+                          env=launcher.env, capture_output=True, text=True, timeout=30)
+    launcher.calls = launcher.log.read_text().splitlines()
+    return proc
+
+
+def _bind(folder):
+    return f'{folder}:/Satori/Neuron/wallet\n'
+
+
+def _refused(launcher, proc):
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert 'nothing was changed' in proc.stdout
+    assert not any(c.split()[0] in ('stop', 'rm', 'run', 'pull', 'rename', 'cp', 'network')
+                   for c in launcher.calls), launcher.calls
+    assert 'docker rm' not in proc.stdout
+
+
+def _went_on(launcher, proc):
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert 'rm satori-1' in launcher.calls
+    launcher.neuron_run()
+
+
+def _run_printed(launcher, proc):
+    """Paste the printed commands into a shell, with the same fake docker."""
+    lines = proc.stdout.splitlines()
+    first = next(i for i, line in enumerate(lines) if line.startswith('  '))
+    block = []
+    for line in lines[first:]:
+        block.append(line)
+        if not line.endswith('\\'):
+            break
+    launcher.log.write_text('')
+    done = subprocess.run(['bash', '-c', '\n'.join(block)], cwd='/', env=launcher.env,
+                          capture_output=True, text=True, timeout=30)
+    return done, launcher.log.read_text().splitlines()
+
+
+@pytest.fixture
+def spaced(tmp_path):
+    folder = tmp_path / "my neuron's home"
+    folder.mkdir()
+    lau = Launcher(folder)
+    yield lau
+    lau.close()
+
+
+def test_restart_refuses_a_wallet_inside_the_container(spaced):
+    proc = _restart(spaced)
+    _refused(spaced, proc)
+    assert 'inside the container itself' in proc.stdout
+    here = spaced.dir / '1' / 'wallet'
+    assert not here.exists()
+    _, calls = _run_printed(spaced, proc)
+    assert calls[0] == f'cp satori-1:/Satori/Neuron/wallet/. {here}/'
+    assert calls[1] == 'stop satori-1'
+    assert calls[2].startswith('rename satori-1 satori-1-old-')
+    assert here.is_dir()
+
+
+def test_restart_never_has_a_copy_go_over_keys(spaced):
+    here = _keys(spaced.dir / '1' / 'wallet')
+    proc = _restart(spaced)
+    _refused(spaced, proc)
+    _, calls = _run_printed(spaced, proc)
+    copy = next(c for c in calls if c.startswith('cp '))
+    assert copy.split('wallet/. ')[1].startswith(f'{here}-from-satori-1-old-')
+    assert (here / 'wallet.yaml').read_text() == 'key\n'
+
+
+@pytest.mark.parametrize('here_has_keys', [True, False])
+def test_restart_refuses_another_folder_with_keys(spaced, here_has_keys):
+    there = _keys(spaced.dir / 'other place' / '1' / 'wallet')
+    if here_has_keys:
+        _keys(spaced.dir / '1' / 'wallet')
+    proc = _restart(spaced, binds=_bind(there))
+    _refused(spaced, proc)
+    assert str(there) in proc.stdout and 'run restart from its folder' in proc.stdout
+    assert ('new, empty wallet' in proc.stdout) != here_has_keys
+    # the first command restarts from the old folder, on its wallet
+    done, calls = _run_printed(spaced, proc)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert f'-v {there}:/Satori/Neuron/wallet' in ' '.join(calls)
+
+
+@pytest.mark.parametrize('there', ['missing', 'empty', 'volume', 'windows', 'locked'])
+def test_restart_refuses_when_it_cannot_keep_the_wallet(launcher, there):
+    if there == 'volume':
+        _keys(launcher.dir / '1' / 'wallet')
+        binds = _bind('satori-wallet')
+    elif there == 'windows':
+        _keys(launcher.dir / '1' / 'wallet')
+        binds = _bind('C:\\Users\\me\\1\\wallet')
+    elif there == 'locked':
+        if os.geteuid() == 0:
+            pytest.skip('root can read any folder')
+        _keys(launcher.dir / '1' / 'wallet')
+        folder = _keys(launcher.dir / 'locked' / 'wallet')
+        binds = _bind(folder)
+        folder.parent.chmod(0)
+    else:
+        if there == 'empty':
+            (launcher.dir / 'old' / '1' / 'wallet').mkdir(parents=True)
+        binds = _bind(launcher.dir / 'old' / '1' / 'wallet')
+    try:
+        _refused(launcher, _restart(launcher, binds=binds))
+    finally:
+        if there == 'locked':
+            (launcher.dir / 'locked').chmod(0o755)
+
+
+@pytest.mark.parametrize('mounts', [
+    '/Satori/Neuron/wallet|satori-wallet|/var/lib/docker/volumes/satori-wallet/_data\n',
+    '/Satori/Neuron/wallet||{other}\n',
+    '/Satori/Neuron||{other_parent}\n',
+])
+def test_restart_refuses_another_mounted_wallet(launcher, mounts):
+    other = _keys(launcher.dir / 'other' / 'wallet')
+    proc = _restart(launcher, mounts=mounts.format(other=other, other_parent=other.parent))
+    _refused(launcher, proc)
+    assert 'inside the container' not in proc.stdout
+
+
+def test_restart_goes_on_with_its_own_folder(launcher):
+    here = _keys(launcher.dir / '1' / 'wallet')
+    _went_on(launcher, _restart(launcher, binds=_bind(here)))
+    (launcher.dir / 'link').symlink_to(launcher.dir)
+    _went_on(launcher, _restart(launcher, binds=_bind(launcher.dir / 'link' / '1' / 'wallet')))
+    _went_on(launcher, _restart(launcher, mounts=f'/Satori/Neuron/wallet||{here}\n'))
+
+
+@pytest.mark.parametrize('old_is_there', [False, True])
+def test_restart_goes_on_when_only_this_folder_has_keys(launcher, old_is_there):
+    _keys(launcher.dir / '1' / 'wallet', 'alias.yaml')
+    old = launcher.dir / 'old' / '1' / 'wallet'
+    if old_is_there:
+        old.mkdir(parents=True)
+    proc = _restart(launcher, binds=_bind(old))
+    _went_on(launcher, proc)
+    assert 'Note:' not in proc.stdout
+
+
+def test_a_new_wallet_is_announced(launcher):
+    proc = _restart(launcher, names='satori-10\n')
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert proc.stdout.count('a new wallet will be made there') == 1
+    launcher.neuron_run()
