@@ -234,6 +234,145 @@ def test_every_other_series_is_given_as_it_is_beside_one_of_those(chronos, loade
     assert many == pytest.approx([float(np.float32(ordinary[-1])) + 1, large[-1] + 1], abs=1e-4)
 
 
+# ── other streams as inputs ─────────────────────────────────────────
+
+def held(values, seconds):
+    """Another stream as the engine hands it: date_time and value."""
+    return frame(values, seconds)[['date_time', 'value']]
+
+
+def withInputs(chronos, adapter, **streams):
+    chronos.Adapter.others = lambda uid: streams
+    adapter.neighbours = sorted(streams)
+    return adapter
+
+
+def test_its_inputs_are_read_on_its_grid_30_minutes_late_and_form_one_group(chronos, loaded):
+    adapter, session = loaded
+    # b has a value on each hour, c one 40 minutes before it
+    b = held(np.arange(500.0), np.arange(500) * HOUR)
+    c = held(1000 + np.arange(500.0), np.arange(500) * HOUR - 40 * 60)
+    withInputs(chronos, adapter, b=b, c=c).predict(data=frame(walk(500)), horizonSeconds=HOUR)
+    feed, = session.feeds
+    assert feed['context'].shape == (3, 1024) and feed['group_ids'].tolist() == [0, 0, 0]
+    # the value of the same hour is not 30 minutes old: the one of the hour before is read
+    assert feed['context'][1, -3:].tolist() == [496, 497, 498]
+    assert np.isnan(feed['context'][1, 524]) and feed['context'][1, 525] == 0
+    assert feed['context'][2, -3:].tolist() == [1497, 1498, 1499]      # 40 minutes old: it is read
+    assert np.array_equal(feed['attention_mask'], np.isfinite(feed['context']))
+
+
+def test_an_input_has_no_value_where_it_is_old_and_none_later_than_the_frames_newest(chronos, loaded):
+    adapter, session = loaded
+    seconds = np.r_[np.arange(400), np.arange(490, 590)] * HOUR        # quiet for 90 hours, then on past the frame
+    b = held(np.arange(500.0), seconds)
+    withInputs(chronos, adapter, b=b).predict(data=frame(walk(500)), horizonSeconds=HOUR)
+    given = session.feeds[0]['context'][1, 524:]
+    assert given[400:403].tolist() == [399, 399, 399]        # fresh for 3 hours past the 30 minutes
+    assert np.isnan(given[404:491]).all()
+    assert given[-2:].tolist() == [407, 408]                 # hours 497 and 498: nothing later than the frame's newest
+
+
+def test_an_input_with_10_values_or_fewer_on_the_grid_is_left_out(chronos, loaded):
+    adapter, session = loaded
+    short = held(np.arange(8.0), np.arange(8) * HOUR)
+    long = held(np.arange(500.0), np.arange(500) * HOUR)
+    withInputs(chronos, adapter, short=short, long=long).predict(data=frame(walk(500)), horizonSeconds=HOUR)
+    assert len(session.feeds[0]['context']) == 2
+
+
+def test_a_batch_holds_whole_groups_and_the_median_is_the_streams_own(chronos, loaded):
+    adapter, session = loaded
+    values = walk(1000)
+    streams = {name: held(1000 + np.arange(1000.0), np.arange(1000) * HOUR) for name in 'bcd'}
+    withInputs(chronos, adapter, **streams)
+    frames = [frame(values[:600 + 10 * i]) for i in range(5)]
+    many = adapter.predictMany(frames, 2 * HOUR)
+    assert [f['group_ids'].tolist() for f in session.feeds] == [[0] * 4 + [1] * 4] * 2 + [[0] * 4]
+    assert many == pytest.approx([float(np.float32(values[599 + 10 * i])) + 2 for i in range(5)])
+
+
+def test_an_input_float32_cannot_hold_is_read_from_its_newest_value_alone(chronos, loaded):
+    adapter, session = loaded
+    values, large = walk(500), 1e8 + walk(500, seed=4)
+    b = held(large, np.arange(500) * HOUR)
+    out = withInputs(chronos, adapter, b=b).predict(data=frame(values), horizonSeconds=HOUR)
+    given = session.feeds[0]['context']
+    assert np.array_equal(given[0, 524:], values.astype(np.float32))
+    assert np.array_equal(given[1, 525:], (large[:-1] - large[-2]).astype(np.float32))
+    assert out['pred'].iloc[0] == pytest.approx(float(np.float32(values[-1])) + 1)
+
+
+def test_with_an_input_gone_it_forecasts_with_those_left(chronos, loaded):
+    adapter, session = loaded
+    b = held(np.arange(500.0), np.arange(500) * HOUR)
+    withInputs(chronos, adapter, b=b)
+    adapter.neighbours, adapter.alone = ['b', 'gone'], False
+    adapter.predict(data=frame(walk(500)), horizonSeconds=HOUR)
+    assert len(session.feeds[0]['context']) == 2
+
+
+def test_an_input_gone_quiet_is_none(chronos, loaded):
+    adapter, session = loaded
+    b = held(np.arange(300.0), np.arange(300) * HOUR)          # nothing for the last 200 hours
+    withInputs(chronos, adapter, b=b).predict(data=frame(walk(500)), horizonSeconds=HOUR)
+    assert len(session.feeds[0]['context']) == 1
+    adapter.alone = False
+    with pytest.raises(RuntimeError):
+        adapter.predict(data=frame(walk(500)), horizonSeconds=HOUR)
+
+
+def test_with_no_input_left_it_forecasts_alone_only_where_it_had_passed_alone(chronos, loaded):
+    adapter, session = loaded
+    values = walk(500)
+    withInputs(chronos, adapter)
+    adapter.neighbours = ['gone']
+    assert adapter.predict(data=frame(values), horizonSeconds=HOUR)['pred'].iloc[0] == pytest.approx(
+        float(np.float32(values[-1])) + 1)
+    adapter.alone = False
+    with pytest.raises(RuntimeError):
+        adapter.predict(data=frame(values), horizonSeconds=HOUR)
+
+
+def test_the_inputs_of_a_verdict_are_saved_and_loaded_only_where_asked_for(chronos, tmp_path):
+    path = tmp_path / 'ChronosAdapter.joblib'
+    adapter = chronos.Adapter(uid='a')
+    adapter.neighbours, adapter.alone, adapter.searched, adapter.horizon = ['b', 'c'], False, 1234.5, HOUR
+    adapter.missRange, adapter.checkError, adapter.aloneError = (-1.0, 2.0), 0.6, 0.8
+    assert adapter.save(str(path)) is True
+    again = chronos.Adapter(uid='a').load(str(path), inputs=True)
+    assert (again.neighbours, again.alone, again.searched, again.horizon) == (['b', 'c'], False, 1234.5, HOUR)
+    assert again.missRange == (-1.0, 2.0) and again.adds() == pytest.approx(0.25)
+    chosen = chronos.Adapter(uid='a').load(str(path))          # named in Settings or SATORI_ADAPTER: alone
+    assert chosen.neighbours == [] and chosen.alone is True and chosen.missRange == (-1.0, 2.0)
+
+
+def test_a_file_from_before_the_inputs_still_loads_and_a_bad_one_is_no_verdict(chronos, tmp_path):
+    path = tmp_path / 'ChronosAdapter.joblib'
+    for text, kept in (('[-1.0, 2.0]', (-1.0, 2.0)), ('', None)):
+        path.write_text(text)
+        again = chronos.Adapter(uid='a').load(str(path), inputs=True)
+        assert again.missRange == kept and again.neighbours == [] and again.searched is None
+    for text in ('[-1.0', '{"neighbours": 3}', '"x"', '[1]',
+                 '{"range": [1, 2], "neighbours": ["b"], "searched": "x", "horizon": 86400}'):
+        path.write_text(text)
+        assert chronos.Adapter(uid='a').load(str(path), inputs=True) is None
+
+
+def test_what_the_inputs_add_is_measured_against_the_better_of_the_last_value_and_alone(chronos):
+    adapter = chronos.Adapter(uid='a')
+    assert adapter.adds() is None
+    adapter.neighbours, adapter.checkError, adapter.aloneError = ['b'], 0.8, 1.4
+    assert adapter.adds() == pytest.approx(0.2)
+
+
+def test_the_check_against_the_last_value_leaves_its_error_on_the_model(chronos, loaded):
+    adapter, _ = loaded
+    values = np.arange(1000.0)                       # the stand in says the next value exactly
+    assert beatsLastValue(adapter, frame(values), HOUR) is True
+    assert adapter.checkError == 0.0
+
+
 # ── when it is used and how it loads ────────────────────────────────
 
 def test_only_a_stream_of_450_values_within_48_steps_is_tried(chronos):

@@ -513,6 +513,25 @@ class TestTheNeuronsStep:
         neuron.step()
         assert len(neuron.server.told) == 3
 
+    def test_the_inputs_of_chronos_are_noted_told_and_followed_as_the_neighbours_are(self, neuron):
+        model = neuron.engine.streamModels[uuid('btc')] = Model(uses=['gold'], name='ChronosAdapter')
+        model.extra.adds = lambda: 0.25
+        neuron.step()
+        assert neuron.server.told == [{'btc': ['gold']}] and neuron.server.more == [{'btc': {'error': 0.75}}]
+        assert 'gold' in neuron._networkInputs
+        assert json.loads(neuron.meta[StartupDag.EXPLORE_META_KEY])['gold']['used'] == NOW
+
+    def test_one_that_raised_as_its_inputs_are_not_on_hand_yet_still_takes_them(self, neuron):
+        model = neuron.engine.streamModels[uuid('btc')] = Model(uses=['gold'], name=None)
+        model._extraRaised = True
+        neuron.step()
+        assert neuron.server.told == [{'btc': ['gold']}] and 'gold' in neuron._networkInputs
+
+    def test_chronos_alone_takes_no_input(self, neuron):
+        neuron.engine.streamModels[uuid('btc')] = Model(name='ChronosAdapter')
+        neuron.step()
+        assert neuron.server.told in ([], [{'btc': []}]) and neuron._networkInputs == set()
+
     def test_a_restart_does_not_take_a_report_back(self, neuron):
         model = neuron.engine.streamModels[uuid('btc')] = Model(uses=['gold'], name='NeighboursAdapter')
         neuron.step()

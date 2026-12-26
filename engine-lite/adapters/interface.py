@@ -84,7 +84,7 @@ def beatsLastValue(model: "ModelAdapter", data: pd.DataFrame, horizonSeconds: Op
     horizon, the first value at or after the top of the clock hour plus the
     horizon. A forecast that is not a number fails it.
     The model given is left with the range of these forecasts' misses
-    (missRange).
+    (missRange) and its error as a share of the last value's (checkError).
     """
     values = pd.to_numeric(data['value'], errors='coerce').to_numpy(dtype=float)
     answer = answersOf(pd.to_datetime(data['date_time']), horizonSeconds)
@@ -121,6 +121,7 @@ def beatsLastValue(model: "ModelAdapter", data: pd.DataFrame, horizonSeconds: Op
         lastValueError += periodLast
         wins += periodError < periodLast
     model.missRange = missRange(misses)
+    model.checkError = float(error / lastValueError) if lastValueError > 0 else float('inf')
     return bool(error <= CHECK_MAX_ERROR * lastValueError and wins >= winsNeeded)
 
 
@@ -145,6 +146,8 @@ class ModelAdapter:
     # (ranges.py). None before a check. Saved with the model: a stream with a
     # value a day is forecast after a restart before it is checked again.
     missRange: Union[tuple, None] = None
+    # The error of that check as a share of the last value's (beatsLastValue).
+    checkError: Union[float, None] = None
 
     def __init__(self, *args, **kwargs):
         self.model = None

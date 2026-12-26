@@ -2326,6 +2326,286 @@ class TestChronosIsAskedFirst:
         assert again.forecastsWith() == 'ChronosAdapter' and again.extra.missRange == m.extra.missRange
 
 
+class _Joint(_Extra):
+    """As ChronosAdapter for the engine: it takes other streams as inputs. `errors`: the check's error by inputs."""
+
+    others = staticmethod(lambda uid: {'b': None})
+    errors = {(): 0.8, ('b',): 0.6}
+    ready = True
+    model = property(lambda self: True if type(self).ready else None, lambda self, value: None)
+
+    def __init__(self, **kwargs):
+        super().__init__()
+        self.neighbours, self.alone, self.searched, self.horizon, self.aloneError = [], True, None, None, None
+
+    @classmethod
+    def readiness(cls):
+        return cls.ready
+
+    _KEPT = ('neighbours', 'alone', 'searched', 'horizon', 'aloneError', 'checkError')
+
+    def save(self, path, **kwargs):
+        import joblib
+        joblib.dump({name: getattr(self, name) for name in self._KEPT}, path)
+        return True
+
+    def load(self, path, inputs=False, **kwargs):
+        import joblib
+        if inputs:
+            self.__dict__.update(joblib.load(path))
+        return self
+
+
+class _Search:
+    """As NeighboursAdapter for the engine: `found` are the streams its search gives."""
+
+    found, made, raises = ['b'], [], False
+    others = staticmethod(lambda uid: {})
+
+    @staticmethod
+    def condition():
+        return 1.0
+
+    def __init__(self, **kwargs):
+        self.model, self.neighbours, self.belowFloor = None, [], False
+
+    def fit(self, data, horizonSeconds=None, **kwargs):
+        type(self).made.append((len(data), horizonSeconds))
+        if self.raises:
+            raise ValueError('no')
+        if self.found:
+            self.model, self.neighbours = object(), list(self.found)
+
+    def profileOf(self, data, horizonSeconds=None):
+        return []
+
+
+class TestChronosWithInputs:
+    """StreamModel on Automatic (chronos-with-inputs, 2026-12-26): once a day the streams a NeighboursAdapter search
+    finds are tried as Chronos' inputs, and used where that passes the check with a lower error than Chronos alone."""
+
+    WALK = TestAutomaticTriesTheExtras.WALK
+    _model = TestAutomaticTriesTheExtras._model
+    _turned = TestAutomaticTriesTheExtras._turned
+    _restarted = TestAutomaticTriesTheExtras._restarted
+    _forecast = staticmethod(TestAutomaticTriesTheExtras._forecast)
+
+    @pytest.fixture(autouse=True)
+    def _chronos_and_a_search(self, tmp_path, monkeypatch):
+        self.folder = tmp_path
+        self.checked = []
+        self.Chronos = type('Joint', (_Joint,), {'made': []})
+        self.Search = type('Search', (_Search,), {'made': []})
+        self.now = [1_000_000.0]
+        monkeypatch.setattr(StreamModel, 'inputsFrom', 0.0)
+        monkeypatch.setattr(StreamModel, 'modelPath', lambda m: str(tmp_path / f'{m.adapter.__name__}.joblib'))
+        monkeypatch.setattr(engine_module, 'AUTO_FIRST', [self.Chronos])
+        monkeypatch.setattr(engine_module, 'AUTO_EXTRAS', [])
+        monkeypatch.setattr(engine_module, 'NeighboursAdapter', self.Search)
+        monkeypatch.setattr(engine_module, 'time', SimpleNamespace(time=lambda: self.now[0], sleep=lambda s: None))
+
+        def check(model, data, horizon):
+            self.checked.append(tuple(model.neighbours))
+            model.checkError = type(model).errors[tuple(model.neighbours)]
+            return model.checkError <= 0.9
+        monkeypatch.setattr(engine_module, 'beatsLastValue', check)
+
+    def _again(self, m, seconds=3600):
+        """A later turn, `seconds` on."""
+        self.now[0] += seconds
+        self.checked.clear()
+        m._turnDone = None
+        m._single_training_iteration()
+
+    def test_the_found_streams_are_used_where_they_lower_the_checks_error(self):
+        m = self._turned()
+        assert self.Search.made == [(1000, DAY)] and self.checked == [(), ('b',)]
+        assert m.extra.neighbours == ['b'] and m.forecastsWith() == 'Joint'
+        assert (m.extra.alone, m.extra.aloneError, m.extra.checkError) == (True, 0.8, 0.6)
+        assert (m.extra.searched, m.extra.horizon) == (self.now[0], DAY)
+        assert (self.folder / 'Joint.passed').read_text() == str(DAY)
+
+    @pytest.mark.parametrize('joint', [0.8, 0.85, 0.95])
+    def test_where_they_do_not_chronos_alone_is_used_and_checked_each_turn(self, joint):
+        self.Chronos.errors = {(): 0.8, ('b',): joint}
+        m = self._turned()
+        assert m.extra.neighbours == [] and m.forecastsWith() == 'Joint'
+        self._again(m)
+        assert self.checked == [()] and len(self.Search.made) == 1 and m.extra.searched == self.now[0] - 3600
+
+    def test_they_are_used_where_chronos_alone_did_not_pass(self):
+        self.Chronos.errors = {(): 0.95, ('b',): 0.9}
+        m = self._turned()
+        assert m.extra.neighbours == ['b'] and m.extra.alone is False and m.forecastsWith() == 'Joint'
+
+    def test_while_the_verdict_is_fresh_chronos_is_not_checked_again_and_after_a_day_both_are(self):
+        m = self._turned()
+        kept = m.extra
+        self._again(m, 24 * 3600 - 1)
+        assert self.checked == [] and m.extra is kept and len(self.Search.made) == 1
+        self._again(m, 1)
+        assert self.checked == [(), ('b',)] and len(self.Search.made) == 2 and m.extra is not kept
+
+    @pytest.mark.parametrize('errors', [{(): 0.95, ('b',): 0.95}, {(): 0.8, ('b',): 0.8}])
+    def test_it_searches_once_a_day_whatever_it_gave_over_a_restart_too(self, errors):
+        self.Chronos.errors = errors
+        m = self._turned()
+        self._again(m)
+        again = self._restarted(m)
+        self._again(again)
+        assert len(self.Search.made) == 1
+        self._again(again, 24 * 3600)
+        assert len(self.Search.made) == 2
+
+    @pytest.mark.parametrize('found', [[], None])
+    def test_a_search_that_finds_none_or_raises_leaves_chronos_alone_for_a_day(self, found):
+        self.Search.found, self.Search.raises = found, found is None
+        m = self._turned()
+        self._again(m)
+        assert m.extra.neighbours == [] and m.forecastsWith() == 'Joint' and len(self.Search.made) == 1
+
+    def test_a_joint_check_that_raises_leaves_chronos_alone(self, monkeypatch):
+        def check(model, data, horizon):
+            if model.neighbours:
+                raise ValueError('no')
+            model.checkError = 0.8
+            return True
+        monkeypatch.setattr(engine_module, 'beatsLastValue', check)
+        m = self._turned()
+        assert m.extra.neighbours == [] and m.forecastsWith() == 'Joint'
+
+    def test_a_restart_keeps_the_inputs_and_does_not_check_again(self):
+        m = self._turned()
+        again = self._restarted(m)
+        assert again.extra.neighbours == ['b'] and again.forecastsWith() == 'Joint'
+        self._again(again)
+        assert self.checked == [] and len(self.Search.made) == 1
+
+    def test_without_other_streams_nothing_is_searched_and_the_day_does_not_start(self):
+        self.Chronos.others = staticmethod(lambda uid: {})
+        m = self._turned()
+        assert self.Search.made == [] and m.extra.searched is None
+        self.Chronos.others = staticmethod(lambda uid: {'b': None})
+        self._again(m)
+        assert m.extra.neighbours == ['b']
+
+    @pytest.mark.parametrize('what', ['no search', 'no horizon', 'a chosen adapter'])
+    def test_where_it_cannot_or_may_not_search_chronos_is_alone(self, monkeypatch, what):
+        if what == 'no search':
+            monkeypatch.setattr(engine_module, 'NeighboursAdapter', None)
+        if what == 'no horizon':
+            m = self._model(self.WALK[:1000])
+            m.horizonSeconds = None
+            m._single_training_iteration()
+        else:
+            preferred = [XgbTreesAdapter, XgbAdapter, StarterAdapter] if what == 'a chosen adapter' else None
+            m = self._turned(preferred=preferred)
+        assert self.Search.made == [] and getattr(m.extra, 'neighbours', []) == []
+
+    def test_a_fresh_verdict_is_dropped_where_the_condition_is_no_longer_met(self):
+        m = self._turned()
+        self.Chronos.condition = classmethod(lambda cls, **kwargs: 0.0)
+        self._again(m)
+        assert m.extra is None and not (self.folder / 'Joint.passed').exists()
+
+    def test_a_fresh_verdict_that_cannot_be_asked_is_kept(self):
+        m = self._turned()
+        self.Chronos.ready = False
+        self.Chronos.condition = classmethod(lambda cls, **kwargs: 1.0 if cls.ready else 0.0)
+        self._again(m)
+        assert m.extra.neighbours == ['b'] and (self.folder / 'Joint.passed').is_file()
+        assert m.forecastsWith() != 'Joint'
+        self.Chronos.ready = True
+        assert m.forecastsWith() == 'Joint'
+
+    def test_at_another_horizon_the_verdict_is_not_fresh(self):
+        m = self._turned()
+        m.horizonSeconds = DAY // 2
+        self._again(m)
+        assert self.checked == [(), ('b',)] and self.Search.made[-1] == (1000, DAY // 2)
+        assert m.extra.horizon == DAY // 2 and (self.folder / 'Joint.passed').read_text() == str(DAY // 2)
+
+    def test_the_neighbours_adapter_as_the_extra_is_tried_anew_each_turn_as_before(self, monkeypatch):
+        # It has inputs too, but no search time: it was dropped at every other turn.
+        self.Chronos.errors = {(): 0.95, ('b',): 0.95}
+        Neighbours = type('Neighbours', (_Extra,), {'made': [], 'checksItself': True})
+        fit = Neighbours.fit
+
+        def withOne(self, *args, **kwargs):
+            self.model, self.neighbours, self.belowFloor = object(), ['b'], False
+            return fit(self, *args, **kwargs)
+        Neighbours.fit = withOne
+        monkeypatch.setattr(engine_module, 'AUTO_EXTRAS', [Neighbours])
+        m = self._turned()
+        for _ in range(3):
+            assert m.forecastsWith() == 'Neighbours' and (self.folder / 'Neighbours.passed').is_file()
+            self._again(m)
+
+    def test_after_a_start_no_search_is_made_till_the_inputs_had_time_to_come(self, monkeypatch):
+        m = self._turned()
+        self.now[0] += 2 * 24 * 3600
+        monkeypatch.setattr(StreamModel, 'inputsFrom', self.now[0] + 1800)
+        self.Chronos.others = staticmethod(lambda uid: {'other': None})       # b is not on hand yet
+        again = self._restarted(m)
+        self._again(again, 60)
+        assert self.checked == [] and again.extra.neighbours == ['b'] and len(self.Search.made) == 1
+        self.Chronos.others = staticmethod(lambda uid: {'b': None})
+        self.now[0] += 1800
+        again._single_training_iteration()          # no new value: the search that waited gives the turn
+        assert len(self.Search.made) == 2 and again.extra.neighbours == ['b'] and again.extra.searched == self.now[0]
+        self.checked.clear()
+        again._single_training_iteration()
+        assert self.checked == []
+
+    def test_a_stream_with_no_verdict_waits_for_its_search_too(self, monkeypatch):
+        monkeypatch.setattr(StreamModel, 'inputsFrom', self.now[0] + 1800)
+        m = self._turned()
+        assert self.Search.made == [] and m.extra.neighbours == []
+        self.now[0] += 1800
+        m._single_training_iteration()
+        assert len(self.Search.made) == 1 and m.extra.neighbours == ['b']
+
+    @pytest.mark.parametrize('restart', [False, True])
+    def test_inputs_that_did_better_come_back_the_same_day_after_another_took_its_place(self, monkeypatch, restart):
+        m = self._turned()
+        Other = type('Other', (_Extra,), {'made': []})
+        self.Chronos.ready = None
+        m = self._restarted(m) if restart else m
+        monkeypatch.setattr(engine_module, 'AUTO_EXTRAS', [Other])
+        monkeypatch.setattr(engine_module, 'beatsLastValue', self._checkOr(Other))
+        self._again(m)
+        assert m.forecastsWith() == 'Other'
+        self.Chronos.ready = True
+        self._again(m)
+        assert m.extra.neighbours == ['b'] and m.forecastsWith() == 'Joint' and len(self.Search.made) == 1
+
+    @staticmethod
+    def _checkOr(other):
+        check = engine_module.beatsLastValue
+
+        def either(model, data, horizon):
+            if type(model) is other:
+                model.checkError = 0.5
+                return True
+            return check(model, data, horizon)
+        return either
+
+    def test_inputs_come_back_after_a_turn_whose_check_raised(self):
+        m = self._turned()
+        m._keepExtra(None, DAY)                     # as a turn leaves it where chronos could not be tried
+        self._again(m)
+        assert self.checked == [(), ('b',)] and m.extra.neighbours == ['b'] and len(self.Search.made) == 1
+
+    def test_the_engine_hands_chronos_the_other_streams(self):
+        chronos = pytest.importorskip('satoriengine.veda.adapters.chronos.chronos_adapter')
+        with mock.patch.object(chronos.ChronosAdapter, 'others', None):
+            engine = engine_module.Engine.__new__(engine_module.Engine)
+            with mock.patch.object(engine_module.EngineStorageManager, 'getInstance', lambda: None):
+                engine.__init__()
+            assert chronos.ChronosAdapter.others == engine.otherStreams
+            assert StreamModel.inputsFrom == self.now[0] + engine_module.CHRONOS_INPUTS_WAIT
+
+
 class TestTimesFmLoadsOnlyWhereTheMachineCan:
     """TimesFmAdapter.readiness: the model loads in a thread of its own, on a machine with the free memory
     for it, and stays off where a check is too slow (numbers in tasks/todo.md, 2026-12-05)."""

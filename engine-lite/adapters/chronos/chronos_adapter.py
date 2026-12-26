@@ -1,6 +1,7 @@
-from typing import Union
+from typing import Callable, Union
 import gc
 import hashlib
+import json
 import os
 import random
 import time
@@ -13,6 +14,8 @@ from satorilib.logging import info, warning
 from satoriengine.veda.priority import stepAside
 from satoriengine.veda.adapters.interface import CHECK_FORECASTS, CHRONOS_MIN_POINTS
 from satoriengine.veda.adapters.pretrained import PretrainedAdapter, freeMemoryGigs, usableCores
+# An input is read as the neighbours' search, which finds it, reads it.
+from satoriengine.veda.adapters.neighbours.neighbours import NeighboursAdapter, _asOf, _unit, _DELAY, _FRESH
 
 # The weights (Chronos 3 mini as one ONNX file, Apache 2.0), at one revision and
 # one hash: every neuron forecasts with the same model, and a file that is not
@@ -30,6 +33,7 @@ CHRONOS_QUANTILES = 103
 CHRONOS_MEDIAN = 51
 CHRONOS_TEXT_SIZE = 1024
 CHRONOS_BATCH = 8
+CHRONOS_INPUT_POINTS = 10           # an input with this many values on the grid or fewer is left out
 # The model reads float32. Where the gap between two float32 numbers at a
 # series' size is over this share of its standard deviation, its moves would be
 # lost: it is read from its newest value.
@@ -55,7 +59,9 @@ class ChronosAdapter(PretrainedAdapter):
     downloaded and loaded in a thread of its own, the first time a stream asks
     whether it is ready (readiness): building an adapter loads nothing, and until
     the model is there a forecast is the last value. It gets the stream on an
-    even grid (_grid), and one series never sees another of its batch.
+    even grid (_grid). With inputs (neighbours), other streams on that grid
+    are its group, which it reads together with it; no series sees one of
+    another group.
     """
 
     # The one loaded model: an onnxruntime session, which may be run by several
@@ -67,6 +73,11 @@ class ChronosAdapter(PretrainedAdapter):
     _loader: Union[Thread, None] = None
     _off: bool = False
     _retryAt: float = 0.0
+
+    # Set by the Engine, as NeighboursAdapter's: given a stream's uuid, the
+    # values of the other streams this neuron holds.
+    others: Union[Callable[[str], dict], None] = None
+    _held = NeighboursAdapter._held
 
     @staticmethod
     def condition(*args, **kwargs) -> float:
@@ -114,7 +125,7 @@ class ChronosAdapter(PretrainedAdapter):
                 raise MemoryError('the free memory is gone')
             session = cls._build()
             began = time.monotonic()
-            cls._run(session, [np.sin(np.arange(CHRONOS_CONTEXT) / 4 + i) for i in range(CHECK_FORECASTS)],
+            cls._run(session, [[np.sin(np.arange(CHRONOS_CONTEXT) / 4 + i)] for i in range(CHECK_FORECASTS)],
                      [CHRONOS_MAX_HORIZON] * CHECK_FORECASTS)
             took = time.monotonic() - began
         except Exception as e:
@@ -158,28 +169,42 @@ class ChronosAdapter(PretrainedAdapter):
         return onnxruntime.InferenceSession(path, options, providers=['CPUExecutionProvider'])
 
     @staticmethod
-    def _run(session, grids: list, steps: list) -> np.ndarray:
-        """The median forecast of each grid at its step, CHRONOS_BATCH to a
-        call. Each series has a group of its own, so none sees another. One
-        whose moves float32 cannot hold (CHRONOS_FLOAT_SPACING) is given less
-        its newest value, which its forecast gets back; the others are given
-        as they are, as they were tested."""
+    def _offset(row: np.ndarray) -> float:
+        """What is taken off a series before the model reads it: its newest
+        value where float32 cannot hold its moves (CHRONOS_FLOAT_SPACING),
+        else nothing."""
+        values = row[np.isfinite(row)]
+        lost = np.spacing(np.float32(np.max(np.abs(values)))) > CHRONOS_FLOAT_SPACING * np.std(values)
+        return values[-1] if lost else 0.0
+
+    @staticmethod
+    def _run(session, groups: list, steps: list) -> np.ndarray:
+        """The median forecast of each group's first series at its step, whole
+        groups to a call, CHRONOS_BATCH series of them. A series sees those of
+        its group and no other. One whose moves float32 cannot hold is given
+        less its newest value (_offset), which its forecast gets back; the
+        others are given as they are, as they were tested."""
         kinds = {i.name: _TYPES[i.type] for i in session.get_inputs()}
-        offsets = [
-            grid[-1] if np.spacing(np.float32(np.max(np.abs(grid)))) > CHRONOS_FLOAT_SPACING * np.std(grid) else 0.0
-            for grid in grids]
-        grids = [grid - offset for grid, offset in zip(grids, offsets)]
+        batches, held = [[]], 0
+        for group in groups:
+            if batches[-1] and held + len(group) > CHRONOS_BATCH:
+                batches.append([])
+                held = 0
+            batches[-1].append(group)
+            held += len(group)
         forecasts = []
-        for start in range(0, len(grids), CHRONOS_BATCH):
-            if start:
+        for number, batch in enumerate(batches):
+            if number:
                 stepAside()     # prediction first: a check waits for a new value's forecast
-            some = grids[start:start + CHRONOS_BATCH]
-            size = len(some)
+            rows = [row for group in batch for row in group]
+            offsets = [ChronosAdapter._offset(row) for row in rows]
             context = np.stack([
-                np.r_[np.full(CHRONOS_CONTEXT - len(grid), np.nan), grid] for grid in some])
+                np.r_[np.full(CHRONOS_CONTEXT - len(row), np.nan), row - offset]
+                for row, offset in zip(rows, offsets)])
+            size = len(rows)
             feed = {
                 'context': context,
-                'group_ids': np.arange(size),
+                'group_ids': np.repeat(np.arange(len(batch)), [len(group) for group in batch]),
                 'attention_mask': np.isfinite(context),
                 'future_covariates': np.full((size, CHRONOS_MAX_HORIZON), np.nan),
                 'future_covariates_mask': np.zeros((size, CHRONOS_MAX_HORIZON)),
@@ -188,35 +213,105 @@ class ChronosAdapter(PretrainedAdapter):
             out = session.run(None, {
                 name: np.asarray(value).astype(kinds[name]) for name, value in feed.items() if name in kinds})[0]
             out = np.asarray(out).reshape(size, CHRONOS_QUANTILES, -1)
-            forecasts.extend(out[row, CHRONOS_MEDIAN, steps[start + row] - 1] for row in range(size))
-        return np.array(forecasts, dtype=np.float64) + offsets
+            first = 0
+            for group in batch:
+                forecasts.append(float(out[first, CHRONOS_MEDIAN, steps[len(forecasts)] - 1]) + offsets[first])
+                first += len(group)
+        return np.array(forecasts, dtype=np.float64)
 
     def __init__(self, **kwargs):
         # Not ModelAdapter's: model is the shared one here (the property).
+        self.uid: str = str(kwargs.get('uid') or '')
         self.modelError: float = None
+        # The uuids of the streams it reads beside its own, [] for none.
+        self.neighbours: list = []
+        # Whether it beat the last value without them: with none of them left
+        # it forecasts alone only then.
+        self.alone: bool = True
+        # When inputs were last searched for (time.time()) and at what horizon.
+        self.searched: Union[float, None] = None
+        self.horizon: Union[int, None] = None
+        # The error of its check without the inputs, where it has them.
+        self.aloneError: Union[float, None] = None
 
     @property
     def model(self):
         """The shared model, None until it is loaded."""
         return ChronosAdapter._shared_model
 
+    def adds(self) -> Union[float, None]:
+        """What the inputs add, as NeighboursAdapter.adds: how far the check's
+        error is under the better of the last value's and that without them."""
+        if not self.neighbours or self.checkError is None or self.aloneError is None:
+            return None
+        return 1.0 - self.checkError / min(1.0, self.aloneError)
+
+    def load(self, modelPath: str, *args, inputs: bool = False, **kwargs) -> Union[None, "ChronosAdapter"]:
+        """The range of its check and, for a verdict of Automatic (inputs), the
+        rest of it. None for a file that cannot be read. A file with a list is
+        one without inputs, an empty one has no range either."""
+        try:
+            with open(modelPath) as kept:
+                text = kept.read()
+            state = json.loads(text) if text.strip() else []
+            if isinstance(state, list):
+                state = {'range': state}
+            missRange = tuple(float(v) for v in state.get('range') or ())
+            if len(missRange) not in (0, 2):
+                raise ValueError('not a range')
+            neighbours = state.get('neighbours') or []
+            if not (isinstance(neighbours, list) and all(isinstance(u, str) for u in neighbours)):
+                raise ValueError('not uuids')
+            numbers = {name: None if state.get(name) is None else float(state[name])
+                       for name in ('searched', 'horizon', 'error', 'aloneError')}
+        except (OSError, AttributeError, TypeError, ValueError):
+            return None
+        self.missRange = missRange or None
+        if inputs:
+            self.neighbours, self.alone = neighbours, bool(state.get('alone', True))
+            self.searched, self.horizon = numbers['searched'], numbers['horizon']
+            self.checkError, self.aloneError = numbers['error'], numbers['aloneError']
+        return self
+
+    def save(self, modelpath: str, *args, **kwargs) -> bool:
+        """The range of its check (PretrainedAdapter.save), and with it, once
+        inputs have been searched for, what the verdict was."""
+        if self.searched is None and not self.neighbours:
+            return super().save(modelpath)
+        try:
+            os.makedirs(os.path.dirname(modelpath), exist_ok=True)
+            with open(modelpath, 'w') as kept:
+                json.dump({
+                    'range': self.missRange, 'neighbours': self.neighbours, 'alone': self.alone,
+                    'searched': self.searched, 'horizon': self.horizon,
+                    'error': self.checkError, 'aloneError': self.aloneError}, kept)
+            return True
+        except OSError:
+            return False
+
     def predictMany(self, frames: list, horizonSeconds: Union[int, None] = None) -> list:
-        """The forecast from each of the frames, the model asked in batches."""
-        asked = [self._asked(data, horizonSeconds) for data in frames]
+        """The forecast from each of the frames, the model asked in batches.
+        It raises where it has inputs, none of them is left and it did not
+        pass without them: the default model forecasts then."""
+        held = self._held(only=self.neighbours) if self.neighbours else {}
+        asked = [self._asked(data, horizonSeconds, held) for data in frames]
         forecasts = [last for last, _, _ in asked]      # the last value where the model is not asked
-        todo = [i for i, (_, _, grid) in enumerate(asked) if grid is not None]
+        todo = [i for i, (_, _, group) in enumerate(asked) if group is not None]
         session = self.model
         if session is not None and todo:
+            if self.neighbours and not self.alone and any(len(asked[i][2]) == 1 for i in todo):
+                raise RuntimeError('none of its inputs is left')
             made = self._run(session, [asked[i][2] for i in todo], [asked[i][1] for i in todo])
             for i, value in zip(todo, made):
                 if np.isfinite(value):
                     forecasts[i] = float(value)
         return forecasts
 
-    def _asked(self, data: pd.DataFrame, horizonSeconds: Union[int, None]) -> tuple:
+    def _asked(self, data: pd.DataFrame, horizonSeconds: Union[int, None], held: dict) -> tuple:
         """For one forecast: the last value, the steps ahead and what the model
-        is given, which is None where the last value is the forecast (under two
-        values, a flat series, or a horizon beyond the model's steps)."""
+        is given (the stream on its grid, then its inputs on the same one),
+        which is None where the last value is the forecast (under two values,
+        a flat series, or a horizon beyond the model's steps)."""
         seconds, values = self._series(data)
         if len(values) == 0:
             return 0.0, 1, None
@@ -228,7 +323,25 @@ class ChronosAdapter(PretrainedAdapter):
         if steps > CHRONOS_MAX_HORIZON:
             return last, steps, None
         grid = self._grid(seconds, values, step)
-        return last, steps, None if np.all(grid == grid[0]) else grid
+        if np.all(grid == grid[0]):
+            return last, steps, None
+        rows = (self._onGrid(*held[u], seconds[-1], step, len(grid)) for u in self.neighbours if u in held)
+        return last, steps, [grid] + [row for row in rows if row is not None]
+
+    @staticmethod
+    def _onGrid(pt: np.ndarray, pv: np.ndarray, end: float, step: float, count: int) -> Union[np.ndarray, None]:
+        """Another stream (times in ns, values) on the grid of `count` steps
+        that ends at `end`: at each step its newest value at least _DELAY
+        older, none where that is older than _FRESH of its units past it, and
+        no value later than `end`. None with too few, and for one that is gone:
+        it has no value at the newest step."""
+        known = int(np.searchsorted(pt / 1e9, end, side='right'))
+        if known < 3:
+            return None
+        pt, pv = pt[:known], pv[:known]
+        at = ((end + step * np.arange(1 - count, 1)) * 1e9).astype(np.int64)
+        row = _asOf(pt, pv, at - _DELAY, _FRESH * max(_unit(pt), int(step * 1e9)))
+        return row if np.isfinite(row[-1]) and np.isfinite(row).sum() > CHRONOS_INPUT_POINTS else None
 
     @staticmethod
     def _series(data: pd.DataFrame) -> tuple:

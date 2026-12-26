@@ -357,7 +357,8 @@ last value on the stream's past (its own check, or `beatsLastValue` on a copy):
 1. `AUTO_FIRST` (`engine.py`): Chronos 3 mini, tried whatever the default model
    says, on a stream of 450 values whose horizon is at most 48 of its steps, on
    a machine that can hold it. Added on 2026-12-26 after it was compared with
-   the engine without it (`tasks/research-2026-12-24`).
+   the engine without it (`tasks/research-2026-12-24`). Where the streams a
+   search finds do better still, it is used with them (below).
 2. `AUTO_EXTRAS`, only where the default model gives the last value: ETS, then
    `NeighboursAdapter` where the stream has a horizon and the neuron holds other
    streams, then TimesFM where the stream has 350 values and the machine can
@@ -403,7 +404,8 @@ one of Chronos, which does not train either (`adapters/pretrained.py`).
 For a stream with a horizon: a ridge with no constant on the stream's own 12
 changes (the default model's) and on the changes over the last 1, 2, 3 and 24
 hours of up to 3 other streams the neuron holds. `Engine.otherStreams` hands
-it the values of the other models in `streamModels` (`NeighboursAdapter.others`).
+it the values of the other models in `streamModels` (`NeighboursAdapter.others`;
+`ChronosAdapter.others` is the same).
 A neighbour's value counts only if it is at least 30 minutes older than the row
 it is used on, and no more than 3 hours older than that: the values of an hour
 arrive in any order, so a model trained on same hour values would be given
@@ -498,7 +500,8 @@ the stream. With the inputs goes what the neuron measured (satorilib
 `reportInputs(uses, more)`; an older central is told the inputs alone):
 `error`, the model's check with its inputs over its check without them
 (`NeighboursAdapter.adds`: the same ridge on the stream's own past alone, or
-the last value where that does better, so an input that only rides beside a
+the last value where that does better; `ChronosAdapter.adds`: the same with
+Chronos alone as what is beaten, so an input that only rides beside a
 predictable stream claims nothing), and `profile`, what goes with the stream
 by the engine's correlation profile (`StreamModel.inputsProfile`: for each
 other stream held its strength, lead, sign and steadiness, the 13 strongest
@@ -550,7 +553,8 @@ its size over 1% of its standard deviation) is given less its newest value,
 which the forecast gets back. The forecast is the
 median at the step of the horizon. It is the last value beyond 48 steps, on a
 flat series and where the model's answer is not a number. A batch holds 8
-series, each a group of its own, so none sees another. The model is one ONNX
+series in whole groups, a stream and its inputs, and none sees another group.
+The model is one ONNX
 file (`OpenSTEF/chronos-3-onnx`, Apache 2.0, pinned to one revision, 148 MB),
 checked by its sha256 before it is loaded (a file with another one is deleted),
 kept in `HF_HOME` and run by onnxruntime 1.23.2 on the processor with half the
@@ -560,6 +564,34 @@ machine with 1 GB of free memory, counted as for TimesFM. A load adds about
 330 MB, 3 s on one core; a forecast takes 80 ms and a check (40 forecasts)
 2.4 s on one core. A trial check over 15 s turns it off until the next start,
 and a load that failed is not tried again for an hour.
+
+**Chronos with other streams** (chronos-with-inputs, 2026-12-26,
+`StreamModel._withInputs`). On "Automatic", a stream with a horizon on a neuron
+that holds other streams is searched with `NeighboursAdapter.fit` at most once
+in 24 h (`CHRONOS_INPUTS_EVERY`), whatever the search gives; it was measured at
+once a week. Where the search is in use, Chronos is checked again with the up to
+3 streams it found in one group, and that is used where it beats the last value
+and its error is under that of Chronos alone (or Chronos alone did not pass).
+While such a verdict is fresh the turn does not check Chronos again; without one
+Chronos alone is checked each turn. Inputs that did better are checked again the
+same day, with no new search, where another model took Chronos' place meanwhile.
+For 30 minutes after a start (`CHRONOS_INPUTS_WAIT`) no search is made and a kept
+verdict stays, as the other streams come on hand one by one; a stream whose
+search waited has one more turn then. Each input is read on the stream's own grid:
+at each step its newest value at least 30 minutes older, none where that is
+older than 3 of its units past that, and no value later than the stream's
+newest. An input with 10 values or fewer on the grid, or with none at the newest
+step (it went quiet), is left out. With some
+inputs gone the forecast is made with those left; with none left, by Chronos
+alone where it had passed alone, else by the default model. The verdict file
+(`ChronosAdapter.joblib`) keeps the inputs, whether Chronos alone passed, the
+time and horizon of the search and the two errors beside the range; one with
+only the range still loads. An adapter named by `SATORI_ADAPTER` reads the
+stream alone. The neuron follows these inputs and tells central of them as it
+does for `NeighboursAdapter`. Measured on 9 weather streams the error over the
+last value's went from 0.908 to 0.768 where the search finds streams; on 40
+daily streams it was level (0.555 alone, 0.564), so the stream's own check
+decides.
 
 **History.** One of central's streams with under 200 values
 (`StartupDag.BACKFILL_BELOW`) gets up to 1000 from central's

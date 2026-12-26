@@ -1650,10 +1650,10 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
 
     # ── Central's other streams as inputs ────────────────────────────────
     # A model may take other streams as inputs (the engine's
-    # NeighboursAdapter). The neuron gets to know central's other streams by
-    # reading their past from the relays it holds, slowly (their publisher
-    # stores it there), and follows on the relays those a model in use
-    # takes. The rules: satorineuron/explore.py.
+    # NeighboursAdapter and ChronosAdapter). The neuron gets to know central's
+    # other streams by reading their past from the relays it holds, slowly
+    # (their publisher stores it there), and follows on the relays those a
+    # model in use takes. The rules: satorineuron/explore.py.
 
     EXPLORE_META_KEY = 'explored_streams'
     REPORTED_META_KEY = 'reported_inputs'
@@ -1716,8 +1716,10 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         newly = set()   # inputs a model starts to use, followed from the end of this step
         for streamUuid, model in list(engine.streamModels.items()):
             taken, adds = [], None
-            if model.forecastsWith() == engines.NeighboursAdapter.__name__:
-                taken = [names[uuid] for uuid in model.extra.neighbours if uuid in names]
+            # One that raised at its last forecast (its inputs are not on hand yet) still takes them.
+            if (model.forecastsWith() in (engines.NeighboursAdapter.__name__, 'ChronosAdapter')
+                    or getattr(model, '_extraRaised', False)):
+                taken = [names[uuid] for uuid in getattr(model.extra, 'neighbours', ()) if uuid in names]
                 adds = getattr(model.extra, 'adds', lambda: None)()
                 for name in taken:
                     entry = explored.setdefault(name, {})
