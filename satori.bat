@@ -1,10 +1,8 @@
 @echo off
-rem How this script was started, for the commands it prints. Read before any
-rem shift, which moves %0 too, and with delayed expansion off, which keeps a !
+rem This script, for the commands it prints. Read before any shift, which moves
+rem %0 too, and with delayed expansion off, which keeps a !
 setlocal disabledelayedexpansion
 set "SELF=%~f0"
-set "SELF_DIR=%~dp0"
-set "SELF_NAME=%~nx0"
 setlocal enabledelayedexpansion
 
 rem Check if Docker is installed
@@ -258,30 +256,49 @@ endlocal & set "THERE=%SOURCE%"
 if defined CP chcp !CP! >nul 2>&1
 del "!OUT!" >nul 2>&1
 if not defined THERE exit /b 0
+rem Docker Desktop may name C:\x as /run/desktop/mnt/host/c/x and the like
+set "REST="
+if "!THERE:~0,22!"=="/run/desktop/mnt/host/" set "REST=!THERE:~22!"
+if "!THERE:~0,10!"=="/host_mnt/" set "REST=!THERE:~10!"
+if "!THERE:~0,10!"=="/mnt/host/" set "REST=!THERE:~10!"
+if defined REST if "!REST:~1,1!"=="/" set "THERE=!REST:~0,1!:!REST:~1!"
 if "!THERE:~1,2!"==":\" set WINPATH=1
 if "!THERE:~1,2!"==":/" set WINPATH=1
 if "!THERE:~0,2!"=="\\" set WINPATH=1
 if not defined WINPATH exit /b 0
 set "THERE=!THERE:/=\!"
-if "!THERE:~-1!"=="\" set "THERE=!THERE:~0,-1!"
+rem One backslash where there were two, with delayed expansion off to keep a !
+setlocal disabledelayedexpansion
+set "FULL=%THERE%"
+for %%p in ("%THERE%") do set "FULL=%%~fp"
+endlocal & set "THERE=%FULL%"
+if "!THERE:~-1!"=="\" if not "!THERE:~-2!"==":\" set "THERE=!THERE:~0,-1!"
 exit /b 0
 
-rem Print the commands that run satori.bat again from the folder TARGET, each
-rem valid in cmd and in PowerShell
+rem Goes before each block of printed commands: they are for cmd only
+:say_cmd
+echo Run these in Command Prompt (in PowerShell, type cmd first):
+exit /b 0
+
+rem Print the commands that run satori.bat again from the folder TARGET
 :print_again
-if /i not "!TARGET:~0,2!"=="!cd:~0,2!" echo   !TARGET:~0,2!
-echo   cd "!TARGET!"
-if /i "!SELF_DIR!!SELF_NAME!"=="!TARGET!\satori.bat" goto :print_here
-echo   cmd /c call "!SELF!" !AGAIN!
-exit /b 0
-:print_here
-echo   .\satori.bat !AGAIN!
+echo   cd /d "!TARGET!"
+echo   "!SELF!" !AGAIN!
 exit /b 0
 
-rem Before a container is made here with no keys: an install older than this
-rem script kept its wallet in %APPDATA%\Satori\wallet (container satorineuron)
-:check_old_install
+rem HERE is this folder's wallet, with no doubled slash at a drive root
+:set_here
 set "HERE=!DATA_DIR!\wallet"
+for %%p in ("!HERE!") do set "HERE=%%~fp"
+exit /b 0
+
+rem Before the first neuron is made here with no keys: an install older than
+rem this script kept its wallet in %APPDATA%\Satori\wallet (satorineuron).
+rem FOUND is from :find_container.
+:check_old_install
+if not "!INSTANCE!"=="1" exit /b 0
+if defined FOUND exit /b 0
+call :set_here
 set "KEYDIR=!HERE!"
 call :has_keys
 if defined HAS_KEYS exit /b 0
@@ -292,12 +309,12 @@ set "KEYDIR=!OLD!"
 call :has_keys
 if not defined HAS_KEYS exit /b 0
 set "AGAIN=!CMD!"
-if not "!INSTANCE!"=="1" set "AGAIN=!INSTANCE! !CMD!"
 if "!LOCAL_MODE!"=="true" set "AGAIN=local !AGAIN!"
 echo Error: !HERE! has no keys, but an older Satori neuron left a wallet in !OLD!.
 echo A neuron made here would start on a new, empty wallet, so nothing was changed.
 echo To use the old wallet, run these one at a time and stop if one fails.
 echo If Docker says there is no container satorineuron, go on.
+call :say_cmd
 echo   docker stop satorineuron
 if exist "!HERE!\*.yaml*" echo   move "!HERE!" "!HERE!-aside-!RANDOM!!RANDOM!"
 if exist "!HERE!\*.yaml*" echo   mkdir "!HERE!"
@@ -331,9 +348,24 @@ if not "!INSTANCE!"=="1" set "AGAIN=!INSTANCE! restart"
 if "!LOCAL_MODE!"=="true" set "AGAIN=local !AGAIN!"
 echo Error: container !CONTAINER_NAME! keeps its wallet in !THERE!, and that folder cannot be found, so nothing was started.
 echo If it is on a drive or share that is not connected, connect it and run this again.
-echo If you moved it, run this from the folder that holds !INSTANCE!\ now:
-echo   cmd /c call "!SELF!" !AGAIN!
+echo If you moved it, run this from the folder that holds !INSTANCE!\ now.
+call :say_cmd
+echo   "!SELF!" !AGAIN!
 exit /b 1
+
+rem For a THERE that does not exist: succeeds only when the nearest folder above
+rem it that does can be listed, so it is not just hidden from us or on a drive
+rem that is not there
+:really_gone
+setlocal disabledelayedexpansion
+set "AT=%THERE%"
+:go_up
+for %%p in ("%AT%\..") do set "UP=%%~fp"
+if /i "%UP%"=="%AT%" exit /b 1
+set "AT=%UP%"
+if not exist "%AT%" goto :go_up
+dir /a "%AT%" >nul 2>&1 || exit /b 1
+exit /b 0
 
 rem Before restart stops anything: go on only when the new container will have
 rem the wallet of the old one. Otherwise say what to do, with nothing changed.
@@ -344,7 +376,7 @@ if not defined FOUND exit /b 0
 call :wallet_of
 if errorlevel 1 goto :cannot_look
 
-set "HERE=!DATA_DIR!\wallet"
+call :set_here
 set "KEPT=!CONTAINER_NAME!-old-!RANDOM!!RANDOM!"
 set "AGAIN=restart"
 if not "!INSTANCE!"=="1" set "AGAIN=!INSTANCE! restart"
@@ -360,8 +392,9 @@ set "HERE_KEYS=!HAS_KEYS!"
 if not defined WINPATH goto :wallet_elsewhere
 if not defined HERE_KEYS goto :wallet_elsewhere
 if "!THERE:~0,2!"=="\\" goto :wallet_elsewhere
-if not exist "!THERE:~0,3!" goto :wallet_elsewhere
 if exist "!THERE!" goto :wallet_elsewhere
+call :really_gone
+if errorlevel 1 goto :wallet_elsewhere
 echo The old container kept its wallet in !THERE!, which no longer exists. The new one uses !HERE!.
 exit /b 0
 
@@ -380,14 +413,29 @@ call :has_keys
 if not defined FROM goto :elsewhere_unknown
 if not defined HAS_KEYS goto :elsewhere_unknown
 if /i not "!FROM!\!INSTANCE!\wallet"=="!THERE!" goto :elsewhere_unknown
-echo To restart with the same wallet, run restart from its folder:
+echo To restart with the same wallet, run restart from its folder.
+call :say_cmd
 set "TARGET=!FROM!"
 call :print_again
 goto :elsewhere_on_purpose
 :elsewhere_unknown
-if defined WINPATH if not exist "!THERE!" echo That folder cannot be found. If you moved it, run restart from the folder that holds !INSTANCE!\ now.
+if not defined WINPATH goto :elsewhere_on_purpose
+if not defined HAS_KEYS goto :elsewhere_missing
+if exist "!HERE!\*.yaml*" goto :elsewhere_on_purpose
+echo To bring that wallet here and keep the old container, run these one at a time and stop if one fails.
+call :say_cmd
+echo   docker stop !CONTAINER_NAME!
+if not exist "!HERE!" echo   mkdir "!HERE!"
+echo   copy "!THERE!\*" "!HERE!"
+echo   docker rename !CONTAINER_NAME! !KEPT!
+set "TARGET=!cd!"
+call :print_again
+exit /b 1
+:elsewhere_missing
+if not exist "!THERE!" echo That folder cannot be found. If you moved it, run restart from the folder that holds !INSTANCE!\ now.
 :elsewhere_on_purpose
-echo To go on from this folder on purpose and keep the old container, run these one at a time:
+echo To go on from this folder on purpose and keep the old container, run these one at a time.
+call :say_cmd
 echo   docker stop !CONTAINER_NAME!
 echo   docker rename !CONTAINER_NAME! !KEPT!
 set "TARGET=!cd!"
@@ -400,7 +448,8 @@ exit /b 1
 echo Error: the wallet of container !CONTAINER_NAME! is inside the container itself, not in a folder on this computer.
 echo Restart removes the container, and that wallet would be lost with it, so nothing was changed.
 if exist "!HERE!\*.yaml*" goto :inside_own_folder
-echo To copy the wallet out, keep the old container and restart, run these one at a time and stop if one fails:
+echo To copy the wallet out, keep the old container and restart, run these one at a time and stop if one fails.
+call :say_cmd
 if not exist "!HERE!" echo   mkdir "!HERE!"
 echo   docker cp !CONTAINER_NAME!:/Satori/Neuron/wallet/. "!HERE!"
 echo   docker stop !CONTAINER_NAME!
@@ -411,7 +460,8 @@ goto :inside_end
 :inside_own_folder
 set "FROM=!HERE!-from-!KEPT!"
 echo !HERE! already holds wallet files, so do not copy into it.
-echo To save the container's wallet to a folder of its own and keep the old container, run these one at a time and stop if one fails:
+echo To save the container's wallet to a folder of its own and keep the old container, run these one at a time and stop if one fails.
+call :say_cmd
 echo   mkdir "!FROM!"
 echo   docker cp !CONTAINER_NAME!:/Satori/Neuron/wallet/. "!FROM!"
 echo   docker stop !CONTAINER_NAME!
@@ -519,9 +569,9 @@ docker ps --format "{{.Names}}" | findstr /r "^%CONTAINER_NAME%$" >nul 2>&1
 if %errorlevel% equ 0 goto :run_cli
 
 call :check_start
-if errorlevel 1 exit /b 1
+if errorlevel 1 goto :cli_refused
 call :check_create
-if errorlevel 1 exit /b 1
+if errorlevel 1 goto :cli_refused
 echo Satori neuron %INSTANCE% is not running. Starting on port %PORT%...
 
 docker start %CONTAINER_NAME% >nul 2>&1
@@ -539,6 +589,11 @@ timeout /t 2 /nobreak >nul
 :run_cli
 docker exec -it %CONTAINER_NAME% python /Satori/Neuron/cli.py
 exit /b 0
+
+:cli_refused
+rem A double click runs the bare command: keep the window open to be read
+pause
+exit /b 1
 
 :unknown
 echo Unknown command: %CMD%

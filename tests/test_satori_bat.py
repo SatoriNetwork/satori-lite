@@ -32,8 +32,9 @@ def fake_exe(tmp_path_factory):
     exe = os.environ.get('FAKE_DOCKER_EXE')
     if exe:
         return Path(exe)
+    # a failure, not a skip: CI must not pass with nothing run
     if not shutil.which('gcc'):
-        pytest.skip('no FAKE_DOCKER_EXE and no gcc')
+        pytest.fail('no FAKE_DOCKER_EXE and no gcc to build the fake docker')
     exe = tmp_path_factory.mktemp('fake') / 'docker.exe'
     subprocess.run(['gcc', '-o', str(exe), str(REPO / 'tests' / 'fake_docker.c')],
                    check=True)
@@ -124,6 +125,26 @@ def commands(out):
     return [line[2:].rstrip() for line in out.splitlines() if line.startswith('  ')]
 
 
+def again(box, *args, script=None):
+    """The printed line that runs satori.bat again."""
+    return '"%s" %s' % (win(script or box.home / 'satori.bat'), ' '.join(args))
+
+
+def cd(folder):
+    return 'cd /d "%s"' % win(folder)
+
+
+def assert_says_cmd(out):
+    """Each block of commands is preceded by where to run it."""
+    lines = out.splitlines()
+    starts = [i for i, line in enumerate(lines)
+              if line.startswith('  ') and not lines[i - 1].startswith('  ')]
+    assert starts, out
+    for i in starts:
+        assert lines[i - 1] == ('Run these in Command Prompt '
+                                '(in PowerShell, type cmd first):'), out
+
+
 def mounted(box):
     """The docker run that made the neuron."""
     return next(c for c in box.calls() if c.startswith('run -d --name satori-1 '))
@@ -184,13 +205,17 @@ def test_restart_with_the_wallet_inside_the_container_refuses(box):
     assert lines[1] == 'docker cp satori-1:%s/. "%s"' % (WALLET, here)
     assert lines[2] == 'docker stop satori-1'
     assert lines[3].startswith('docker rename satori-1 satori-1-old-')
-    assert lines[4:] == ['cd "%s"' % win(box.home), '.\\satori.bat restart']
+    assert lines[4:] == [cd(box.home), again(box, 'restart')]
+    assert_says_cmd(out)
     assert not (box.home / '1').exists()
     box.clear()
     box.paste(out)
     assert (box.home / '1' / 'wallet').is_dir()
     assert any(c.startswith('cp satori-1:') and c.endswith(here) for c in box.calls())
-    assert 'rm satori-1' not in box.calls()
+    calls = box.calls()
+    renamed = next(i for i, c in enumerate(calls)
+                   if c.startswith('rename satori-1 satori-1-old-'))
+    assert 'rm satori-1' not in calls[:renamed]
 
 
 def test_a_bind_of_a_longer_folder_is_not_the_wallet(box):
@@ -229,11 +254,12 @@ def test_restart_from_another_folder_names_the_right_one(box, here_has_keys):
     box.assert_untouched()
     lines = commands(out)
     # this script, not whatever copy the other folder has
-    assert lines[:2] == ['cd "%s"' % win(box.home),
-                         'cmd /c call "%s" restart' % win(other / 'satori.bat')]
+    script = other / 'satori.bat'
+    assert lines[:2] == [cd(box.home), again(box, 'restart', script=script)]
+    assert_says_cmd(out)
     assert lines[2] == 'docker stop satori-1'
     assert lines[3].startswith('docker rename satori-1 satori-1-old-')
-    assert lines[4:] == ['cd "%s"' % win(other), '.\\satori.bat restart']
+    assert lines[4:] == [cd(other), again(box, 'restart', script=script)]
     assert ('new, empty wallet' in out) is not here_has_keys
     # the first two lines, pasted, restart on the wallet the container had
     box.clear()
@@ -241,12 +267,13 @@ def test_restart_from_another_folder_names_the_right_one(box, here_has_keys):
     assert '-v %s:%s' % (win(box.home / '1' / 'wallet'), WALLET) in mounted(box)
 
 
-def test_a_script_kept_elsewhere_is_called_by_its_full_path(box):
-    tools = box.folder('tools (x86) & more')
+@pytest.mark.parametrize('name', ['tools (x86) & more', 'R&D'])
+def test_a_script_kept_elsewhere_is_called_by_its_full_path(box, name):
+    tools = box.folder(name)
     box.container(None)
     code, out = box.run('restart', script=tools / 'satori.bat')
     assert code == 1, out
-    assert commands(out)[-1] == 'cmd /c call "%s" restart' % win(tools / 'satori.bat')
+    assert commands(out)[-1] == again(box, 'restart', script=tools / 'satori.bat')
     box.container(box.home / '1' / 'wallet')
     box.clear()
     box.paste('  ' + commands(out)[-1])
@@ -295,6 +322,7 @@ def test_restart_refuses_a_folder_cmd_cannot_handle(box):
     code, out = box.run('restart', cwd=home)
     assert code == 1, out
     assert 'exclamation mark' in out and 'wow! it works!' in out
+    assert 'Press any key' not in out
     box.assert_untouched()
     assert not (home / '1').exists()
 
@@ -306,7 +334,7 @@ def test_the_commands_name_the_instance(box):
     code, out = box.run('2', 'restart')
     assert code == 1, out
     assert 'docker stop satori-2' in commands(out)
-    assert commands(out)[-1] == '.\\satori.bat 2 restart'
+    assert commands(out)[-1] == again(box, '2', 'restart')
     box.assert_untouched()
 
 
@@ -327,8 +355,9 @@ def test_nothing_starts_on_a_wallet_folder_that_is_gone(box, args, there):
     code, out = box.run(*args)
     assert code == 1, out
     assert there in out and 'nothing was started' in out
-    assert commands(out) == [
-        'cmd /c call "%s" restart' % win(box.home / 'satori.bat')]
+    assert commands(out) == [again(box, 'restart')]
+    assert_says_cmd(out)
+    assert ('Press any key' in out) is not bool(args)   # a double click
     box.assert_untouched()
     assert not any(c.startswith(('start ', 'exec ')) for c in box.calls())
 
@@ -382,12 +411,14 @@ def test_an_old_install_is_not_left_behind(box, args):
     box.assert_untouched()
     assert not (box.home / '1').exists()
     here = win(box.home / '1' / 'wallet')
+    assert_says_cmd(out)
+    assert ('Press any key' in out) is not bool(args)
     assert commands(out) == [
         'docker stop satorineuron',
         'mkdir "%s"' % here,
         'copy "%s\\*" "%s"' % (win(old), here),
-        'cd "%s"' % win(box.home),
-        ' '.join(['.\\satori.bat'] + args)]
+        cd(box.home),
+        again(box, *args).rstrip()]
     # pasted, they bring the wallet here and the neuron is made with it
     box.clear()
     code, out = box.paste(out)
@@ -425,6 +456,8 @@ def test_a_first_install_is_told_its_wallet_is_new(box, args):
     assert code == 0, out
     assert NOTE in out and win(box.home / '1' / 'wallet') in out
     assert mounted(box)
+    assert 'Press any key' not in out
+    assert any(c.startswith('exec ') for c in box.calls()) is (not args)
 
 
 def test_keys_here_need_no_note(box):
@@ -449,7 +482,7 @@ def test_bare_makes_nothing_in_a_folder_cmd_cannot_handle(box):
     nothing_yet(box)
     code, out = box.run(cwd=home)
     assert code == 1, out
-    assert 'exclamation mark' in out
+    assert 'exclamation mark' in out and 'Press any key' in out
     box.assert_untouched()
 
 
@@ -463,3 +496,115 @@ def test_a_folder_with_accents_is_read_as_it_is(box):
     code, out = box.run('restart', cwd=home)
     assert code == 0, out
     assert 'no longer exists' not in out and 'rm satori-1' in box.calls()
+
+
+# ---- a wallet in a folder restart cannot be run from ----
+
+def test_the_old_script_s_cut_path_is_brought_here(box):
+    # it set DATA_DIR unquoted: from R&D it mounted and filled R\\wallet
+    home = box.folder('R&D')
+    there = box.root / 'R' / 'wallet'
+    for name in ('wallet.yaml', 'vault.yaml'):
+        box.keys(there, name)
+    box.container(there)
+    code, out = box.run('restart', cwd=home)
+    assert code == 1, out
+    box.assert_untouched()
+    assert_says_cmd(out)
+    here = win(home / '1' / 'wallet')
+    lines = commands(out)
+    assert lines[:3] == ['docker stop satori-1', 'mkdir "%s"' % here,
+                         'copy "%s\\*" "%s"' % (win(there), here)]
+    assert lines[3].startswith('docker rename satori-1 satori-1-old-')
+    assert lines[4:] == [cd(home),
+                         again(box, 'restart', script=home / 'satori.bat')]
+    assert 'new, empty wallet' not in out
+    box.clear()
+    code, pasted = box.paste(out, cwd=home)
+    assert NOTE not in pasted
+    for name in ('wallet.yaml', 'vault.yaml'):
+        assert (home / '1' / 'wallet' / name).read_bytes() == (there / name).read_bytes()
+    assert '-v %s:%s' % (here, WALLET) in mounted(box)
+
+
+def test_no_copy_over_other_wallet_files(box):
+    there = box.root / 'R' / 'wallet'
+    box.keys(there)
+    box.keys(box.home / '1' / 'wallet', 'wallet.yaml.bak')
+    box.container(there)
+    code, out = box.run('restart')
+    assert code == 1, out
+    assert not any(line.startswith('copy ') for line in commands(out))
+    box.assert_untouched()
+
+
+# ---- one folder written in other ways ----
+
+def forms(path):
+    drive, rest = win(path)[0].lower(), win(path)[2:].replace('\\', '/')
+    return [prefix + drive + rest for prefix in
+            ('/run/desktop/mnt/host/', '/host_mnt/', '/mnt/host/')]
+
+
+@pytest.mark.parametrize('form', [0, 1, 2])
+def test_docker_desktop_s_name_for_this_folder(box, form):
+    box.keys(box.home / '1' / 'wallet')
+    box.container(forms(box.home / '1' / 'wallet')[form])
+    code, out = box.run('restart')
+    assert code == 0, out
+    assert 'no longer exists' not in out and 'rm satori-1' in box.calls()
+
+
+@pytest.mark.parametrize('form', [0, 1, 2])
+def test_docker_desktop_s_name_for_a_folder_that_is_gone(box, form):
+    gone = box.root / 'gone' / '1' / 'wallet'
+    stopped(box, forms(gone)[form])
+    code, out = box.run('start')
+    assert code == 1, out
+    assert win(gone).lower() in out.lower()
+    assert 'start satori-1' not in box.calls()
+
+
+def test_a_doubled_backslash_is_the_same_folder(box):
+    box.keys(box.home / '1' / 'wallet')
+    box.container(win(box.home) + '\\\\1\\wallet')
+    code, out = box.run('restart')
+    assert code == 0, out
+    assert 'no longer exists' not in out and 'rm satori-1' in box.calls()
+
+
+@pytest.mark.skipif(WINE, reason='Wine runs as root, which may list anything')
+def test_a_folder_we_may_not_list_is_not_a_moved_one(box):
+    box.keys(box.home / '1' / 'wallet')
+    locked = box.root / 'locked'
+    locked.mkdir()
+    box.container(locked / '1' / 'wallet')
+    deny = '%s:(RD)' % os.environ['USERNAME']
+    subprocess.run(['icacls', str(locked), '/deny', deny], check=True,
+                   capture_output=True)
+    try:
+        code, out = box.run('restart')
+    finally:
+        subprocess.run(['icacls', str(locked), '/remove:d',
+                        os.environ['USERNAME']], check=True, capture_output=True)
+    assert code == 1, out
+    box.assert_untouched()
+
+
+# ---- only the first neuron can be the old one ----
+
+def test_a_neuron_that_has_its_own_folder_is_not_asked_about_the_old_one(box):
+    old_install(box)
+    box.container(box.home / '1' / 'wallet')
+    code, out = box.run('restart')
+    assert code == 0, out
+    assert 'older Satori neuron' not in out and NOTE in out
+
+
+@pytest.mark.skipif(WINE, reason="Wine's findstr has no [0-9], so no instance number")
+def test_a_second_instance_is_not_asked_about_the_old_one(box):
+    old_install(box)
+    nothing_yet(box)
+    code, out = box.run('2', 'restart')
+    assert code == 0, out
+    assert 'older Satori neuron' not in out and NOTE in out
