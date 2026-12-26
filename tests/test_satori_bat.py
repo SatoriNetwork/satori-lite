@@ -341,3 +341,13 @@ def test_a_wallet_that_is_there_or_not_a_windows_folder_starts(box, args, there)
     code, out = box.run(*args)
     assert code == 0, out
     assert 'start satori-1' in box.calls()
+
+
+# ---- stop ----
+
+def test_stop_keeps_the_container(box):
+    box.container(None)     # its wallet would be lost with it
+    code, out = box.run('stop')
+    assert code == 0, out
+    assert 'Satori neuron 1 stopped' in out and 'removed' not in out
+    assert box.calls()[1:] == ['stop satori-1']
