@@ -180,11 +180,26 @@ found() {
     FOUND_COPY+=("$2")
 }
 
+# Whether satorineuron holds a wallet, and where it is in FOUND when listed
+NEURON_HAS=""
+NEURON_AT=""
+
 look_in_container() {
+    local mounted other
     docker ps -a --format '{{.Names}}' | grep -qx "$1" || return 0
     container_has_wallet "$1"
     case $? in
-        0) found "container '$1'" "docker cp $1:/Satori/Neuron/wallet/. $(quote "$DATA/wallet/")" ;;
+        0)
+            if [ "$1" = satorineuron ]; then
+                NEURON_HAS=1
+                # Its wallet folder may be one listed already
+                mounted="$(wallet_of "$1" 2> /dev/null)"
+                for other in "${SEEN[@]}"; do
+                    case "$mounted" in /*) [ "$mounted" -ef "$other" ] && return 0 ;; esac
+                done
+                NEURON_AT="${#FOUND[@]}"
+            fi
+            found "container '$1'" "docker cp $1:/Satori/Neuron/wallet/. $(quote "$DATA/wallet/")" ;;
         2)
             cat "$ERR"
             fail "could not look for a wallet in container '$1', so nothing was changed.
@@ -227,16 +242,34 @@ if [ "${#FOUND[@]}" -gt 0 ]; then
     echo "Error: there is no wallet in $DATA/wallet yet, but there is one from before, so nothing was changed."
     # Other key files here are set aside, never copied over
     ASIDE=""
+    # A satorineuron left running would be a second neuron on the same keys and
+    # port, so it is stopped before any copy
+    STOP=""
+    REMOVES=""
+    if docker ps -a --format '{{.Names}}' | grep -qx satorineuron; then
+        if [ "$(docker inspect -f '{{.HostConfig.AutoRemove}}' satorineuron 2> /dev/null)" = false ]; then
+            STOP="docker update --restart=no satorineuron && docker stop satorineuron && "
+        else
+            # Stopping removes one made with --rm, so save its wallet first
+            STOP="docker stop satorineuron && "
+            if [ -n "$NEURON_HAS" ]; then
+                REMOVES="$DATA/wallet-from-satorineuron-$(date +%Y%m%d%H%M%S)"
+                STOP="mkdir -p $(quote "$REMOVES") && docker cp satorineuron:/Satori/Neuron/wallet/. $(quote "$REMOVES/") && $STOP"
+                [ -z "$NEURON_AT" ] || FOUND_COPY[$NEURON_AT]="cp -Rp $(quote "$REMOVES/.") $(quote "$DATA/wallet/")"
+            fi
+        fi
+    fi
     is_free "$DATA/wallet" || ASIDE="mv $(quote "$DATA/wallet") $(quote "$DATA/wallet-aside-$(date +%Y%m%d%H%M%S)") && "
     I=0
     while [ "$I" -lt "${#FOUND[@]}" ]; do
         echo ""
         echo "Found in ${FOUND[$I]}. To use it, run:"
-        echo "  ${ASIDE}mkdir -p $(quote "$DATA/wallet") && ${FOUND_COPY[$I]}"
+        echo "  ${STOP}${ASIDE}mkdir -p $(quote "$DATA/wallet") && ${FOUND_COPY[$I]}"
         I=$((I + 1))
     done
     echo ""
     [ "${#FOUND[@]}" -gt 1 ] && echo "Run only the one for the wallet you want."
+    [ -z "$REMOVES" ] || echo "The container 'satorineuron' may remove itself when stopped, so its wallet is saved to $REMOVES first."
     echo "Then run this script again."
     echo "To start with a new, empty wallet instead, run:"
     echo "  curl -fsSL https://raw.githubusercontent.com/SatoriNetwork/satori-lite/main/install.sh | SATORI_NEW_WALLET=1 bash"

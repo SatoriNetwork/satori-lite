@@ -214,9 +214,11 @@ echo "$*" >> "$DOCKER_LOG"
 case "$1" in
     ps) cat "$STATE/names" 2>/dev/null;;
     inspect) case "$*" in
+            *AutoRemove*) cat "$STATE/autoremove" 2>/dev/null || echo false;;
             *.Mounts*) cat "$STATE/mounts" 2>/dev/null;;
             *) cat "$STATE/binds" 2>/dev/null;;
         esac;;
+    stop) if grep -qx true "$STATE/autoremove" 2>/dev/null; then rm -rf "$STATE/$2"; fi;;
     rename) [ -e "$STATE/$2" ] && mv "$STATE/$2" "$STATE/$3";;
     cp) from="$STATE/${2%%:*}"
         [ -e "$from.broken" ] && { echo "Error response from daemon: broken" >&2; exit 1; }
@@ -676,3 +678,36 @@ def test_install_removes_its_temporary_file(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert not (tmp_path / 'tmp' / 'err').exists()
     assert 'satori-install-cp.err' not in (REPO / 'install.sh').read_text()
+
+
+@pytest.mark.parametrize('mounted', [False, True])
+def test_install_stops_satorineuron_before_any_copy(tmp_path, mounted):
+    old = _keys(tmp_path / 'user' / '.satori' / 'wallet', text='old\n')
+    _keys(tmp_path / 'state' / 'satorineuron', text='old\n')
+    proc, home, ran = _install(tmp_path, names='satorineuron\n',
+                               binds=_bind(old) if mounted else '')
+    _untouched(tmp_path, proc, ran)
+    commands = _printed(proc).splitlines()
+    assert len(commands) == (1 if mounted else 2), proc.stdout  # the same folder once
+    for command in commands:
+        assert command.startswith('  docker update --restart=no satorineuron && '
+                                  'docker stop satorineuron && '), command
+    assert 'docker rm' not in proc.stdout
+    _paste(tmp_path, commands[-1])
+    assert (home / '1' / 'wallet' / 'wallet.yaml').read_text() == 'old\n'
+
+
+@pytest.mark.parametrize('other_place', [False, True])
+def test_install_saves_a_self_removing_satorineuron_before_stopping_it(tmp_path, other_place):
+    if other_place:
+        _keys(tmp_path / 'user' / '.satori' / 'wallet', text='other\n')
+    _keys(tmp_path / 'state' / 'satorineuron', text='inside\n')
+    (tmp_path / 'state' / 'autoremove').write_text('true\n')
+    proc, home, ran = _install(tmp_path, names='satorineuron\n')
+    _untouched(tmp_path, proc, ran)
+    assert 'may remove itself' in proc.stdout
+    _paste(tmp_path, _printed(proc).splitlines()[-1])
+    assert not (tmp_path / 'state' / 'satorineuron').exists()
+    assert (home / '1' / 'wallet' / 'wallet.yaml').read_text() == 'inside\n'
+    (spare,) = (home / '1').glob('wallet-from-satorineuron-*')
+    assert (spare / 'wallet.yaml').read_text() == 'inside\n'
