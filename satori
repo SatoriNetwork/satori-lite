@@ -243,7 +243,11 @@ EOF
     esac
     # Its folder is gone or has no keys, and this one has them (a moved folder)
     case "$there" in
-        /*) can_see "$there" && ! has_keys "$there" && has_keys "$here" && return 0 ;;
+        /*)
+            if can_see "$there" && ! has_keys "$there" && has_keys "$here"; then
+                echo "The old container kept its wallet in ${there}; the new one uses ${here}."
+                return 0
+            fi ;;
     esac
 
     echo "Error: container ${CONTAINER_NAME} keeps its wallet in ${there}, not in ${here}."

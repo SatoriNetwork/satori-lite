@@ -473,6 +473,8 @@ def test_restart_goes_on_when_only_this_folder_has_keys(launcher, old_is_there):
     proc = _restart(launcher, binds=_bind(old))
     _went_on(launcher, proc)
     assert 'Note:' not in proc.stdout
+    here = launcher.dir / '1' / 'wallet'
+    assert f'kept its wallet in {old}; the new one uses {here}.' in proc.stdout
 
 
 def test_a_new_wallet_is_announced(launcher):
