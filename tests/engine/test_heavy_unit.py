@@ -2080,6 +2080,252 @@ class TestAutomaticTriesTheExtras:
         assert free == [True, True] and type(m.extra) is self.First
 
 
+class TestChronosIsAskedFirst:
+    """StreamModel on Automatic (chronos-first, 2026-12-26): the adapters of AUTO_FIRST are tried whatever the default
+    model says, and one that beat the last value on the stream's past forecasts, over a default that passed too."""
+
+    WALK = TestAutomaticTriesTheExtras.WALK
+    PATTERN = TestAutomaticTriesTheExtras.PATTERN
+    _model = TestAutomaticTriesTheExtras._model
+    _turned = TestAutomaticTriesTheExtras._turned
+    _restarted = TestAutomaticTriesTheExtras._restarted
+    _forecast = staticmethod(TestAutomaticTriesTheExtras._forecast)
+    _last = staticmethod(TestAutomaticTriesTheExtras._last)
+
+    @pytest.fixture(autouse=True)
+    def _one_first_and_one_extra(self, tmp_path, monkeypatch):
+        self.folder = tmp_path
+
+        def readiness(cls):
+            return cls.ready
+
+        def init(extra, **kwargs):
+            _Extra.__init__(extra)
+            type(extra).madeHere = extra
+
+        # As a pretrained adapter: `model` is there once it is loaded, whatever the instance.
+        self.First = type('First', (_Extra,), {
+            'made': [], 'ready': True, 'gives': 9.0, 'readiness': classmethod(readiness),
+            'model': property(lambda extra: True if type(extra).ready else None, lambda extra, value: None)})
+        self.Other = type('Other', (_Extra,), {'made': []})
+        monkeypatch.setattr(StreamModel, 'modelPath', lambda m: str(tmp_path / f'{m.adapter.__name__}.joblib'))
+        monkeypatch.setattr(engine_module, 'AUTO_FIRST', [self.First])
+        monkeypatch.setattr(engine_module, 'AUTO_EXTRAS', [self.Other])
+        monkeypatch.setattr(engine_module, 'beatsLastValue', lambda model, data, horizon: type(model).beats)
+
+    def test_it_speaks_over_a_default_model_that_passed_too(self):
+        m = self._turned(self.PATTERN[:1000])
+        assert not m.stable.belowFloor
+        assert self._forecast(m) == 9.0 and m.forecastsWith() == 'First' and self.Other.made == []
+        assert (self.folder / 'First.passed').read_text() == str(DAY)
+
+    def test_where_it_does_not_beat_the_last_value_a_default_that_passed_forecasts_and_no_other_is_tried(self):
+        self.First.beats = False
+        m = self._turned(self.PATTERN[:1000])
+        assert len(self.First.made) == 1 and self.Other.made == [] and m.extra is None
+        assert m.forecastsWith() == 'XgbAdapter'
+        assert not list(self.folder.glob('*.passed'))
+
+    def test_where_neither_beats_it_the_others_are_tried_as_before(self):
+        self.First.beats = False
+        m = self._turned()
+        assert m.stable.belowFloor and self._forecast(m) == 7.0 and m.forecastsWith() == 'Other'
+
+    def test_where_it_beats_it_the_others_are_not_tried(self):
+        m = self._turned()
+        assert self._forecast(m) == 9.0 and self.Other.made == []
+
+    def test_while_it_loads_a_stream_has_its_check_of_the_others_and_one_more_turn_once_it_is_in(self):
+        self.First.ready = None
+        m = self._turned()
+        assert self._forecast(m) == 7.0 and m.forecastsWith() == 'Other'
+        assert self.First.made == [] and m._turnDone[0] == 1000
+        for _ in range(3):
+            m._single_training_iteration()              # nothing new: no turn while it loads
+        assert len(self.Other.made) == 1
+        self.First.ready = True
+        m._single_training_iteration()
+        assert self._forecast(m) == 9.0 and m.forecastsWith() == 'First' and len(self.First.made) == 1
+        m._single_training_iteration()
+        assert len(self.First.made) == 1
+
+    def test_while_it_loads_a_default_that_passed_forecasts(self):
+        self.First.ready = None
+        m = self._turned(self.PATTERN[:1000])
+        assert m.forecastsWith() == 'XgbAdapter' and m._turnDone is not None
+
+    def test_a_load_that_ends_in_no_model_gives_one_more_turn_and_no_more(self):
+        self.First.ready = None
+        m = self._turned()
+        self.First.ready = False
+        self.First.condition = classmethod(lambda cls, **kwargs: 0.0)
+        made = len(self.Other.made)
+        for _ in range(3):
+            m._single_training_iteration()
+        assert len(self.Other.made) == made + 1 and self._forecast(m) == 7.0
+
+    def test_on_a_machine_without_room_the_engine_is_as_before(self):
+        self.First.condition = classmethod(lambda cls, **kwargs: 0.0)
+        m = self._turned()
+        assert self.First.made == [] and self._forecast(m) == 7.0
+
+    def test_it_is_asked_with_the_horizon(self):
+        asked = []
+        self.First.condition = classmethod(lambda cls, **kwargs: asked.append(kwargs['horizonSeconds']) or 1.0)
+        self._turned()
+        assert asked == [DAY]
+
+    def test_after_a_restart_its_verdict_is_kept_and_it_speaks_once_it_is_loaded(self):
+        m = self._turned(self.PATTERN[:1000])
+        self.First.ready = None
+        again = self._restarted(m)
+        assert type(again.extra) is self.First and again.forecastsWith() == 'XgbAdapter'
+        again._single_training_iteration()              # a turn while it loads keeps the verdict
+        assert type(again.extra) is self.First and (self.folder / 'First.passed').is_file()
+        assert again.forecastsWith() == 'XgbAdapter'
+        self.First.ready = True
+        assert again.forecastsWith() == 'First' and self._forecast(again) == 9.0
+
+    def _raising(self, extra):
+        def predict(one, data, horizonSeconds=None, **kwargs):
+            raise RuntimeError('the model broke')
+        return mock.patch.object(extra, 'predict', predict)
+
+    def _asForRelay(self, m):
+        m._ingestData = lambda data: 0
+        m._keepPrediction = lambda value, at: ''
+        return m.predictForRelay(m.data.iloc[-1:])
+
+    def test_one_that_raises_while_it_forecasts_gives_way_to_the_default_model(self, monkeypatch):
+        def check(model, data, horizon):
+            model.missRange = (-500.0, 500.0)
+            return True
+        monkeypatch.setattr(engine_module, 'beatsLastValue', check)
+        m = self._turned(self.PATTERN[:1000])
+        default = m.stable.predict(data=m.data, horizonSeconds=DAY)['pred'].iloc[0]
+        with self._raising(self.First):
+            assert float(self._asForRelay(m)) == pytest.approx(default)
+            assert m.forecastsWith() == 'XgbAdapter'
+            low, high = m.relayRange                    # around what was given, not from the extra's misses
+            assert low <= default <= high and high - low < 500
+        assert float(self._asForRelay(m)) == 9.0 and m.forecastsWith() == 'First'
+        assert m.relayRange == (-491.0, 509.0) or m.relayRange == (0.0, 509.0)
+
+    def test_an_older_extra_that_raises_gives_way_too(self):
+        self.First.beats = False
+        m = self._turned()
+        with self._raising(self.Other):
+            assert float(self._asForRelay(m)) == pytest.approx(self._last(m))
+            assert m.forecastsWith() is None and m.relayRange is not None
+
+    def test_a_verdict_that_just_failed_does_not_speak_while_a_later_extra_loads(self):
+        m = self._turned()
+        assert self._forecast(m) == 9.0
+        self.First.beats = False
+        self.Other.readiness = classmethod(lambda cls: None)
+        m.data = _hourly(self.WALK)
+        m._single_training_iteration()
+        assert m.extra is None and m.forecastsWith() is None and self._forecast(m) == self._last(m)
+        assert not (self.folder / 'First.passed').exists()
+        assert m._turnDone[0] == 1000                   # the turn is tried again for the one that loads
+        self.Other.readiness = classmethod(lambda cls: True)
+        m._single_training_iteration()
+        assert self._forecast(m) == 7.0 and m._turnDone[0] == 1001
+
+    def _shortOfMemory(self):
+        self.First.ready = False
+        self.First.condition = classmethod(lambda cls, **kwargs: 1.0 if cls.ready else 0.0)
+
+    def test_a_restart_on_a_machine_short_of_memory_keeps_the_verdict(self):
+        m = self._turned(self.PATTERN[:1000])
+        self._shortOfMemory()
+        again = self._restarted(m)
+        again._single_training_iteration()
+        assert type(again.extra) is self.First and (self.folder / 'First.passed').is_file()
+        assert again.forecastsWith() == 'XgbAdapter'    # it does not speak while its model is not loaded
+        self.First.ready = True
+        assert again.forecastsWith() == 'First' and self._forecast(again) == 9.0
+
+    def test_a_kept_verdict_that_cannot_be_asked_holds_no_older_extra_back(self):
+        m = self._turned()
+        self._shortOfMemory()
+        again = self._restarted(m)
+        self.Other.beats = False
+        again._single_training_iteration()              # the others are tried: none passes
+        assert len(self.Other.made) == 1 and type(again.extra) is self.First
+        assert again.forecastsWith() is None and self._forecast(again) == self._last(again)
+        self.Other.beats = True
+        again.data = _hourly(self.WALK)
+        again._single_training_iteration()              # one passes: it is kept and speaks
+        assert type(again.extra) is self.Other and self._forecast(again) == 7.0
+        assert (self.folder / 'Other.passed').is_file() and not (self.folder / 'First.passed').exists()
+
+    def test_a_verdict_is_dropped_where_the_stream_no_longer_meets_the_condition(self):
+        m = self._turned(self.PATTERN[:1000])
+        assert m.forecastsWith() == 'First'
+        self.First.condition = classmethod(lambda cls, **kwargs: 0.0)      # its model stays loaded
+        m._turnDone = None
+        m._single_training_iteration()
+        assert m.extra is None and not (self.folder / 'First.passed').exists()
+        assert m.forecastsWith() == 'XgbAdapter'
+
+    def test_a_kept_verdict_for_another_horizon_is_dropped(self):
+        m = self._turned(self.PATTERN[:1000])
+        self._shortOfMemory()
+        again = self._restarted(m)
+        self.Other.beats = False
+        again.horizonSeconds = DAY // 2
+        again._turnDone = None
+        again._single_training_iteration()
+        assert again.extra is None and not (self.folder / 'First.passed').exists()
+
+    def test_the_range_is_that_of_its_own_check(self, monkeypatch):
+        def check(model, data, horizon):
+            model.missRange = (-1.0, 2.0)
+            return True
+        monkeypatch.setattr(engine_module, 'beatsLastValue', check)
+        m = self._turned(self.PATTERN[:1000])
+        assert m._rangeAround(9.0) == (8.0, 11.0)
+
+    def test_with_an_adapter_chosen_it_is_not_tried(self):
+        m = self._turned(preferred=[XgbTreesAdapter, XgbAdapter, StarterAdapter])
+        assert self.First.made == [] and m.extra is None
+
+    def test_chronos_is_the_one_asked_first_and_can_be_named_for_development(self, monkeypatch):
+        chronos = pytest.importorskip('satoriengine.veda.adapters.chronos.chronos_adapter')
+        monkeypatch.undo()
+        assert engine_module.AUTO_FIRST == [chronos.ChronosAdapter]
+        assert chronos.ChronosAdapter not in engine_module.AUTO_EXTRAS
+        monkeypatch.setenv('SATORI_ADAPTER', 'chronos')
+        assert engine_module.buildPreferredAdapters()[0] is chronos.ChronosAdapter
+
+    def test_the_real_adapter_through_the_engine_and_over_a_restart(self, monkeypatch):
+        chronos = pytest.importorskip('satoriengine.veda.adapters.chronos.chronos_adapter')
+
+        class Session:
+            def get_inputs(self):
+                return [SimpleNamespace(name='context', type='tensor(float)')]
+
+            def run(self, outputs, feed):
+                out = np.zeros((len(feed['context']), 103, 48))
+                out[:, 51, :] = feed['context'][:, -1:] + 0.5
+                return [out]
+        monkeypatch.setattr(chronos.ChronosAdapter, '_off', False)
+        monkeypatch.setattr(chronos.ChronosAdapter, '_shared_model', Session())
+        monkeypatch.setattr(engine_module, 'AUTO_FIRST', [chronos.ChronosAdapter])
+        monkeypatch.setattr(engine_module, 'beatsLastValue', beatsLastValue)
+        walk = np.arange(1000) * 0.5            # each value half a step above the one before
+        m = self._turned(walk)
+        m.horizonSeconds = 3600
+        m._turnDone = None
+        m._single_training_iteration()
+        assert m.forecastsWith() == 'ChronosAdapter' and self._forecast(m) == walk[-1] + 0.5
+        again = self._restarted(m)
+        again.horizonSeconds = 3600
+        again._loadExtra()
+        assert again.forecastsWith() == 'ChronosAdapter' and again.extra.missRange == m.extra.missRange
+
+
 class TestTimesFmLoadsOnlyWhereTheMachineCan:
     """TimesFmAdapter.readiness: the model loads in a thread of its own, on a machine with the free memory
     for it, and stays off where a check is too slow (numbers in tasks/todo.md, 2026-12-05)."""
@@ -2142,6 +2388,7 @@ class TestTimesFmLoadsOnlyWhereTheMachineCan:
 
     def test_free_memory_is_the_less_of_the_machine_and_the_container(self, tmp_path, monkeypatch):
         import builtins
+        import psutil
         monkeypatch.undo()
         files = {'/sys/fs/cgroup/memory.max': str(3 * 2 ** 30), '/sys/fs/cgroup/memory.current': str(2 ** 30)}
         opened = builtins.open
@@ -2154,7 +2401,7 @@ class TestTimesFmLoadsOnlyWhereTheMachineCan:
                 target.write_text(files[path])
                 return opened(target)
             return opened(path, *args, **kwargs)
-        with mock.patch.object(self.module.psutil, 'virtual_memory', lambda: SimpleNamespace(available=8e9)), \
+        with mock.patch.object(psutil, 'virtual_memory', lambda: SimpleNamespace(available=8e9)), \
                 mock.patch('builtins.open', fake):
             assert self.module.freeMemoryGigs() == pytest.approx(2 * 2 ** 30 / 1e9)
             files['/sys/fs/cgroup/memory.max'] = 'max'              # no limit on the container
@@ -2185,7 +2432,7 @@ class TestTimesFmLoadsOnlyWhereTheMachineCan:
                 target.write_text(files[path])
                 return opened(target)
             return opened(path, *args, **kwargs)
-        with mock.patch.object(self.module.os, 'sched_getaffinity', lambda pid: set(range(12)), create=True), \
+        with mock.patch.object(os, 'sched_getaffinity', lambda pid: set(range(12)), create=True), \
                 mock.patch('builtins.open', fake):
             assert self.module.usableCores() == cores
 

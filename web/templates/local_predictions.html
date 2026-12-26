@@ -654,12 +654,13 @@
                             </div>
                             <ul>
                                 <li>Sends each stream's last value, which is very hard to beat on prices</li>
-                                <li>Learns a stream's daily pattern and uses it only where it has beaten the last value on that stream's own history</li>
+                                <li>Asks a compact model trained beforehand on many other streams (Chronos) first, on a machine that can hold it, and uses it where it beats the last value on that stream's own history</li>
+                                <li>Else learns a stream's daily pattern and uses it only where it has beaten the last value on that stream's own history</li>
                                 <li>Where the pattern has not, it tries in turn smoothing of this stream's own past values (ETS), the values of other streams as well as this one's (Related streams), and a model trained beforehand on many other streams (TimesFM, on a machine that can hold it), and uses the first that does</li>
-                                <li>Light on CPU and memory. TimesFM loads only with 4 GB of memory free: an 800 MB download the first time, then about 1.5 GB of memory</li>
+                                <li>Light on CPU. Chronos loads only with 1 GB of memory free: a 150 MB download the first time, then about 350 MB of memory. TimesFM loads only with 4 GB of memory free: an 800 MB download the first time, then about 1.5 GB of memory</li>
                             </ul>
                             <div style="margin-top:0.6rem;padding-top:0.6rem;border-top:1px solid var(--border-color);font-size:0.74rem;color:var(--text-muted);">
-                                <strong style="color:var(--text-secondary);">Keep in mind:</strong> A stream needs about {{ shortMinValues }} values with known outcomes before ETS is tried on it, {{ timesfmMinValues }} before TimesFM is, and {{ checkMinValues }} before the daily pattern and Related streams are. Until a model is tried on it, and while no model beats it on the stream, it sends the last value.
+                                <strong style="color:var(--text-secondary);">Keep in mind:</strong> A stream needs about {{ chronosMinValues }} values before Chronos is tried on it, {{ shortMinValues }} with known outcomes before ETS is, {{ timesfmMinValues }} before TimesFM is, and {{ checkMinValues }} before the daily pattern and Related streams are. Until a model is tried on it, and while no model beats it on the stream, it sends the last value.
                             </div>
                         </div>
                     </div>
@@ -1483,7 +1484,7 @@ async function loadPerformance() {
 
 // Maps the engine's adapter class name (active_adapter from /api/engine/streams)
 // to a friendly label, so the per-stream meta can show what is really running.
-const ADAPTER_CLASS_LABELS = {ETSAdapter: 'ETS', XgbAdapter: 'Automatic', XgbTreesAdapter: 'XGBoost', TimesFmAdapter: 'TimesFM', NeighboursAdapter: 'Related streams', StarterAdapter: 'Starter'};
+const ADAPTER_CLASS_LABELS = {ETSAdapter: 'ETS', XgbAdapter: 'Automatic', XgbTreesAdapter: 'XGBoost', TimesFmAdapter: 'TimesFM', ChronosAdapter: 'Chronos', NeighboursAdapter: 'Related streams', StarterAdapter: 'Starter'};
 
 document.addEventListener('DOMContentLoaded', async () => {
     applyLocalPredictionsLayout();

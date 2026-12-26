@@ -28,9 +28,10 @@ scikit-learn>=1.5.0
 statsmodels>=0.14.4
 
 # AI Engine - Deep Learning (optional, for advanced models)
-# torch (CPU wheel) + timesfm==2.0.1 are installed in the Dockerfile in a
-# dedicated step AFTER this file, so timesfm does not drag in the ~2 GB CUDA
-# torch. They power the optional TimesFmAdapter (auto-hidden if unavailable).
+# torch (CPU wheel) + timesfm==2.0.1 + onnxruntime==1.23.2 are installed in the
+# Dockerfile in a dedicated step AFTER this file, so timesfm does not drag in the
+# ~2 GB CUDA torch. They power the optional TimesFmAdapter and ChronosAdapter
+# (each auto-hidden if unavailable).
 # prophet>=1.1.6  # has complex dependencies
 # tbats>=1.1.3
 # neuralforecast>=1.7.5

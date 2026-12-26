@@ -50,13 +50,13 @@ RUN pip install --upgrade pip && \
     pip install --no-cache-dir --retries 10 --timeout 120 coincurve && \
     pip install --retries 10 --timeout 120 pytest
 
-# Optional foundation-model adapter (TimesFmAdapter). Install the CPU-only torch
+# Optional foundation-model adapters (TimesFmAdapter, ChronosAdapter). Install the CPU-only torch
 # wheel FIRST so the subsequent timesfm install sees torch>=2.0.0 satisfied and
-# does not pull the ~2 GB CUDA build. If this layer is removed, the engine simply
-# hides TimesFM from the adapter choices (optional-import guard).
+# does not pull the ~2 GB CUDA build. onnxruntime runs Chronos, on the processor.
+# If this layer is removed, the engine simply hides both (optional-import guard).
 RUN pip install --no-cache-dir --retries 10 --timeout 120 \
         torch --index-url https://download.pytorch.org/whl/cpu && \
-    pip install --no-cache-dir --retries 10 --timeout 120 timesfm==2.0.1
+    pip install --no-cache-dir --retries 10 --timeout 120 timesfm==2.0.1 onnxruntime==1.23.2
 
 COPY tests /Satori/tests
 

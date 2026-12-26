@@ -41,6 +41,8 @@ SHORT_MIN_WIN_SHARE = 0.60
 # floor. Its check against the last value is made from there, the short one
 # under CHECK_MIN_ROWS answered values.
 TIMESFM_MIN_POINTS = 350
+# The same for Chronos (ChronosAdapter.condition): the full check then judges it, as in the tests of it.
+CHRONOS_MIN_POINTS = 450
 
 
 def _eachFitAnew(model: "ModelAdapter", frames: list, horizonSeconds: Optional[int]) -> list:

@@ -145,6 +145,7 @@ MADE_WITH = {
     'XgbTreesAdapter': "a model trained on this stream's own past values",
     'NeighboursAdapter': "the values of other streams as well as this one's",
     'TimesFmAdapter': 'a model trained beforehand on many other streams',
+    'ChronosAdapter': 'a compact model trained beforehand on many other streams',
 }
 
 

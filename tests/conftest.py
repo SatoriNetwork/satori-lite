@@ -97,3 +97,15 @@ def timesfm_is_never_loaded(monkeypatch):
         ('_shared_model', None), ('_shared_batch', None), ('_loader', None), ('_off', True), ('_retryAt', 0.0),
     ):
         monkeypatch.setattr(TimesFmAdapter, name, value)
+
+
+@pytest.fixture(autouse=True)
+def chronos_is_never_loaded(monkeypatch):
+    """No test downloads or loads Chronos by the way: for every test it is off,
+    as TimesFM is. A test of it loads the adapter under stand in modules."""
+    try:
+        from satoriengine.veda.adapters.chronos.chronos_adapter import ChronosAdapter
+    except ImportError:
+        return
+    for name, value in (('_shared_model', None), ('_loader', None), ('_off', True), ('_retryAt', 0.0)):
+        monkeypatch.setattr(ChronosAdapter, name, value)

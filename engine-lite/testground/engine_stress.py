@@ -17,7 +17,7 @@ Limits, set before the first run (2026-12-02). A case fails when:
     has one setting and keeps its fitted state)
 
 Run in a throwaway container with no network (see the scratchpad's stress.sh):
-    python engine_stress.py [adapter ...]      # auto xgboost ets timesfm starter
+    python engine_stress.py [adapter ...]      # auto xgboost ets timesfm chronos starter
     python engine_stress.py neighbours         # Automatic with NeighboursAdapter, see run()
 """
 import json
@@ -35,7 +35,7 @@ import pandas as pd
 
 DAY = 86400
 START = 1767225640           # 2026-01-01 00:00:40 UTC
-ADAPTERS = ['auto', 'xgboost', 'ets', 'timesfm', 'starter']
+ADAPTERS = ['auto', 'xgboost', 'ets', 'timesfm', 'chronos', 'starter']
 MAX_FORECAST_SECONDS, MAX_TURN_SECONDS, MAX_CASE_SECONDS = 1.0, 10.0, 120
 LIVE = 10                    # values that come in one at a time
 
@@ -168,6 +168,7 @@ def run(adapter):
         # Automatic with NeighboursAdapter alone beside it, and two other
         # streams held for every case: the case's own values 26 hours early
         # (so it is found and forecasts on every kind of data) and a walk.
+        engineModule.AUTO_FIRST = []
         engineModule.AUTO_EXTRAS = [engineModule.NeighboursAdapter]
         engineModule.NeighboursAdapter.others = staticmethod(lambda uid: held)
     engineModule.StreamModel._loadTrainingDelay = lambda self: 0
@@ -182,6 +183,13 @@ def run(adapter):
         from satoriengine.veda.adapters.timesfm import timesfm_adapter
         timesfm_adapter.TIMESFM_LOAD_WAIT_SECONDS = 0
         while engineModule.TimesFmAdapter.readiness() is None:
+            time.sleep(0.2)
+
+    if adapter in ('auto', 'chronos') and engineModule.ChronosAdapter is not None:
+        # Chronos too, so that no case's result hangs on when it is loaded.
+        from satoriengine.veda.adapters.chronos import chronos_adapter
+        chronos_adapter.CHRONOS_LOAD_WAIT_SECONDS = 0
+        while engineModule.ChronosAdapter.readiness() is None:
             time.sleep(0.2)
 
     errors = []

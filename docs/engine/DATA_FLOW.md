@@ -341,7 +341,7 @@ it keeps a model from making a stream worse, it does not make a model better.
 | `XgbAdapter`, `XgbTreesAdapter` | In `fit` (`_check`): each period is forecast by a model trained only on rows answered before it. The verdict (`belowFloor`) is saved with the model |
 | `NeighboursAdapter` | In `fit` (`_checked`), the same way: each period is forecast by a search and a fit of only the rows answered before it, so choosing the other streams is inside the check |
 | `StarterAdapter` | It is the last value |
-| ETS, TimesFM, any other (`checksItself` is False) | By the engine after each training turn (`StreamModel._checkStable`, `beatsLastValue`): 40 forecasts from the past, each from only the values up to its own (the last 5000 of them). It runs on a copy and outside the stream's lock, so a prediction never waits for it. The verdict (`_passedCheck`) is kept over a restart by a file beside the model (`<Adapter>.passed`) |
+| Chronos, ETS, TimesFM, any other (`checksItself` is False) | By the engine after each training turn (`StreamModel._checkStable`, `beatsLastValue`): 40 forecasts from the past, each from only the values up to its own (the last 5000 of them). It runs on a copy and outside the stream's lock, so a prediction never waits for it. The verdict (`_passedCheck`) is kept over a restart by a file beside the model (`<Adapter>.passed`) |
 
 Where such an adapter has not passed, the stream's forecast is the default
 model's (`StreamModel.fallback`, `_forecaster`): an `XgbAdapter` trained in the
@@ -349,33 +349,46 @@ same turn and saved as the stream's `XgbAdapter.joblib`. It gives the last value
 unless it passed its own check. So no choice is worse than "Automatic" by more
 than luck.
 
-**What "Automatic" tries beside its own model.** Where the default model gives
-the last value, a stream on "Automatic" tries the adapters of `AUTO_EXTRAS`
-(`engine.py`: ETS, then `NeighboursAdapter` where the stream has a horizon and the
-neuron holds other streams, then TimesFM where the stream has 350 values and the machine
-can hold the model. `XgbTreesAdapter` was tried there on 2026-12-05 and
-left out: where it forecast on the real streams its error was 1.12 of the last
-value's) in that order, each newly fitted on
-the same values in the same training turn (`StreamModel._tryExtras`, outside
-the stream's lock). The first that beats the last value on the stream's past
-(its own check, or `beatsLastValue` on a copy) forecasts (`StreamModel.extra`,
-`_forecaster`), at the horizon it passed at only. With none, the forecast stays
-the last value. The order is fixed and it is the first that passes, not the
-lowest error: the adapters' errors are measured on different forecasts. The
-extra is kept over a restart by its own model file and its `<Adapter>.passed`
-file, which holds the horizon. Where the default model passes, no extra is
-fitted. A stream with an adapter named by `SATORI_ADAPTER` tries none. An extra whose
-`condition` the stream or the machine does not meet is passed over. While one
-is still loading (`readiness()` is None) nothing is changed and the turn is
-tried again at the stream's next turn; the check of a chosen adapter waits the
-same way.
+**What "Automatic" tries beside its own model.** In each training turn
+(`StreamModel._tryExtras`, outside the stream's lock) a stream on "Automatic"
+tries, in this order, each newly fitted on the same values, until one beats the
+last value on the stream's past (its own check, or `beatsLastValue` on a copy):
+
+1. `AUTO_FIRST` (`engine.py`): Chronos 3 mini, tried whatever the default model
+   says, on a stream of 450 values whose horizon is at most 48 of its steps, on
+   a machine that can hold it. Added on 2026-12-26 after it was compared with
+   the engine without it (`tasks/research-2026-12-24`).
+2. `AUTO_EXTRAS`, only where the default model gives the last value: ETS, then
+   `NeighboursAdapter` where the stream has a horizon and the neuron holds other
+   streams, then TimesFM where the stream has 350 values and the machine can
+   hold the model. `XgbTreesAdapter` was tried there on 2026-12-05 and left out:
+   where it forecast on the real streams its error was 1.12 of the last value's.
+
+The one that passes forecasts (`StreamModel.extra`, `_forecaster`), at the
+horizon it passed at only: one of `AUTO_FIRST` over a default model that passed
+too, once its model is loaded. With none, the default model's forecast stands
+(the last value where it did not pass). The order is fixed and it is the first
+that passes, not the lowest error: the adapters' errors are measured on
+different forecasts. It is kept over a restart by its own model file and its
+`<Adapter>.passed` file, which holds the horizon. A stream with an adapter named
+by `SATORI_ADAPTER` tries none. One whose `condition` the stream or the machine
+does not meet is passed over. While Chronos is still loading (`readiness()` is
+None) the others are tried as without it, and the stream has one more turn once
+it is loaded (`_awaitedIsIn`), with no new value. A kept Chronos verdict that
+could not be asked (still loading, or too little memory) stays only while no
+other extra passes: one that does takes its place. It does not speak before the
+model is loaded. While one of `AUTO_EXTRAS` is loading the turn is tried again
+at the stream's next turn and nothing is changed, except that a Chronos verdict
+that just failed is dropped; the check of a chosen adapter waits the same way.
+An extra that raises while it forecasts gives way to the default model for that
+forecast.
 
 **No choice of adapter.** Every stream is on "Automatic" (`auto`, the default model above and what it tries beside it).
 The page's choice was taken out on 2026-12-20: a chosen adapter left the neuron without the other models, the inputs
 and the exploring. One once saved (`engine.preferred_adapter`) is not read. For development, `SATORI_ADAPTER` in the
 environment names one of `ADAPTER_REGISTRY`, among them `xgboost` (`XgbTreesAdapter`: the
-XGBoost model beside the default one, the lower error of those that pass), ETS
-and TimesFM. `StreamModel.forecastsWith` tells the page which adapter's model
+XGBoost model beside the default one, the lower error of those that pass), ETS,
+TimesFM and `chronos`. `StreamModel.forecastsWith` tells the page which adapter's model
 gives a stream's forecasts, or that they are the last value.
 
 **The other adapters.** `StarterAdapter` gives the last value at any horizon.
@@ -383,7 +396,8 @@ ETS and TimesFM count steps (the horizon over the median time between values),
 so they are inexact on a stream with gaps. ETS has one setting, no trend (a
 trend runs on for the whole horizon), and keeps its fitted state over a
 restart; its `modelError` is still a one step error. TimesFM does not train: it is in the training queue only for
-its check. A copy of the TimesFM adapter shares the one loaded model.
+its check. A copy of the TimesFM adapter shares the one loaded model, and so does
+one of Chronos, which does not train either (`adapters/pretrained.py`).
 
 **Other streams as inputs** (`adapters/neighbours/neighbours.py`, `NeighboursAdapter`).
 For a stream with a horizon: a ridge with no constant on the stream's own 12
@@ -526,6 +540,26 @@ and 1.2 s on twelve. The 40 forecasts of a check go to the model in one call
 (`predictMany`), which gives the same numbers as one by one in a fraction of
 the time, and no forecast waits for another: the model keeps nothing between
 calls.
+
+**What Chronos is given and when it loads** (`adapters/chronos/chronos_adapter.py`).
+The stream on an even grid that ends at its newest value: the step is the median
+gap to the nearest minute, a step holds its newest value, a hole is filled by a
+straight line, at most 1,024 steps, padded on the left. The model reads float32:
+a series whose moves that cannot hold (the gap between two float32 numbers at
+its size over 1% of its standard deviation) is given less its newest value,
+which the forecast gets back. The forecast is the
+median at the step of the horizon. It is the last value beyond 48 steps, on a
+flat series and where the model's answer is not a number. A batch holds 8
+series, each a group of its own, so none sees another. The model is one ONNX
+file (`OpenSTEF/chronos-3-onnx`, Apache 2.0, pinned to one revision, 148 MB),
+checked by its sha256 before it is loaded (a file with another one is deleted),
+kept in `HF_HOME` and run by onnxruntime 1.23.2 on the processor with half the
+usable cores, at most 4. It loads in a thread of its own the first time a stream
+asks `ChronosAdapter.readiness()`, after a random wait of up to 60 s, on a
+machine with 1 GB of free memory, counted as for TimesFM. A load adds about
+330 MB, 3 s on one core; a forecast takes 80 ms and a check (40 forecasts)
+2.4 s on one core. A trial check over 15 s turns it off until the next start,
+and a load that failed is not tried again for an hour.
 
 **History.** One of central's streams with under 200 values
 (`StartupDag.BACKFILL_BELOW`) gets up to 1000 from central's

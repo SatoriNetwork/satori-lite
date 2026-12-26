@@ -20,6 +20,12 @@ try:
 except ImportError:
     TimesFmAdapter = None
 
+# ChronosAdapter requires onnxruntime + huggingface_hub - make it optional
+try:
+    from satoriengine.veda.adapters.chronos import ChronosAdapter
+except ImportError:
+    ChronosAdapter = None
+
 # NeighboursAdapter: other streams as inputs. It needs nothing beyond numpy.
 try:
     from satoriengine.veda.adapters.neighbours import NeighboursAdapter

@@ -603,7 +603,7 @@ def test_a_network_streams_row_says_nothing_of_your_past(neuron, browser, values
 
 
 @pytest.mark.parametrize('adapter', ['ETSAdapter', 'XgbAdapter', 'XgbTreesAdapter', 'NeighboursAdapter', 'TimesFmAdapter',
-                                     'FutureAdapter'])
+                                     'ChronosAdapter', 'FutureAdapter'])
 def test_a_network_stream_on_a_model_says_nothing_of_your_past_or_your_streams(neuron, browser, adapter):
     """The words of a model are of any stream, the network's price streams too: 'your own past values', 'your other
     streams' and 'on your past' are false of a stream that is not the user's. They say this stream's own past values,
@@ -690,7 +690,7 @@ def test_every_adapter_the_engine_can_name_has_its_words_in_the_one_form():
     from satoriengine.veda import engine
     from satoriengine.veda.adapters import StarterAdapter, XgbAdapter
     from web import my_life
-    adapters = {XgbAdapter, *engine.ADAPTER_REGISTRY.values(), *engine.AUTO_EXTRAS} - {None, StarterAdapter}   # the Starter is the last value
+    adapters = {XgbAdapter, *engine.ADAPTER_REGISTRY.values(), *engine.AUTO_FIRST, *engine.AUTO_EXTRAS} - {None, StarterAdapter}   # the Starter is the last value
     assert {'ETSAdapter', 'XgbAdapter', 'XgbTreesAdapter', 'NeighboursAdapter'} <= {a.__name__ for a in adapters}
     for adapter in adapters:
         said = my_life.made_with_words(adapter.__name__, 40)
@@ -704,7 +704,7 @@ def test_every_adapter_the_engine_can_name_has_its_words_in_the_one_form():
 def test_the_words_of_what_made_it_avoid_the_never_say_words():
     from satoriengine.veda import engine
     from web import my_life
-    names = [None, 'last value', 'FutureAdapter', *(a.__name__ for a in engine.AUTO_EXTRAS), 'XgbAdapter', 'XgbTreesAdapter']
+    names = [None, 'last value', 'FutureAdapter', *(a.__name__ for a in (*engine.AUTO_FIRST, *engine.AUTO_EXTRAS)), 'XgbAdapter', 'XgbTreesAdapter']
     for name in names:
         for values in (3, 40):
             said = my_life.made_with_words(name, values)
@@ -913,18 +913,20 @@ def test_the_page_says_how_many_values_each_model_needs_from_the_engines_constan
         assert r.status_code == 200
         return ' '.join(r.get_data(as_text=True).split())
 
-    def said(ets, timesfm, rest):
-        return (f'A stream needs about {ets} values with known outcomes before ETS is tried on it, {timesfm} before TimesFM is, '
-                f'and {rest} before the daily pattern and Related streams are. Until a model is tried on it, and while no '
+    def said(chronos, ets, timesfm, rest):
+        return (f'A stream needs about {chronos} values before Chronos is tried on it, {ets} with known outcomes before ETS is, '
+                f'{timesfm} before TimesFM is, and {rest} before the daily pattern and Related streams are. Until a model is tried on it, and while no '
                 f'model beats it on the stream, it sends the last value.')
 
-    assert (interface.SHORT_MIN_VALUES, interface.TIMESFM_MIN_POINTS, interface.CHECK_MIN_ROWS) == (30, 350, 400)
-    assert said(30, 350, 400) in page()
+    assert (interface.CHRONOS_MIN_POINTS, interface.SHORT_MIN_VALUES, interface.TIMESFM_MIN_POINTS, interface.CHECK_MIN_ROWS) == (
+        450, 30, 350, 400)
+    assert said(450, 30, 350, 400) in page()
     assert '(TimesFM needs more)' not in page() and 'before a model can be used on it' not in page()
     monkeypatch.setattr(interface, 'SHORT_MIN_VALUES', 45)
     monkeypatch.setattr(interface, 'TIMESFM_MIN_POINTS', 500)
     monkeypatch.setattr(interface, 'CHECK_MIN_ROWS', 600)
-    assert said(45, 500, 600) in page()
+    monkeypatch.setattr(interface, 'CHRONOS_MIN_POINTS', 700)
+    assert said(700, 45, 500, 600) in page()
 
 
 def test_the_daily_pattern_and_related_streams_start_at_the_number_the_page_gives_them():
@@ -957,7 +959,7 @@ def test_the_automatic_card_names_each_model_by_the_name_the_engine_line_gives_i
     assert labels['NeighboursAdapter'] == 'Related streams'
     from web.my_life import MADE_WITH
     card = a_card('adapterCardAuto')
-    for adapter in ('ETSAdapter', 'NeighboursAdapter', 'TimesFmAdapter'):
+    for adapter in ('ChronosAdapter', 'ETSAdapter', 'NeighboursAdapter', 'TimesFmAdapter'):
         assert f'{MADE_WITH[adapter]} ({labels[adapter]}' in card, (adapter, card)
     assert '(Neighbours)' not in card and 'Neighbours' not in card
 
@@ -1001,6 +1003,14 @@ def test_the_automatic_card_names_what_it_tries_in_the_engines_order_and_my_life
     places = [card.find(MADE_WITH[name]) for name in names]
     assert -1 not in places, f'the card does not say {[MADE_WITH[n] for n, p in zip(names, places) if p == -1]}'
     assert places == sorted(places)
+
+
+def test_the_automatic_card_says_chronos_is_asked_first(browser):
+    """The engine tries Chronos before the daily pattern's verdict counts (engine.AUTO_FIRST)."""
+    from web.my_life import MADE_WITH
+    card = a_card('adapterCardAuto')
+    assert card.find(MADE_WITH['ChronosAdapter']) < card.find('daily pattern') and MADE_WITH['ChronosAdapter'] in card
+    assert MADE_WITH['TimesFmAdapter'] not in MADE_WITH['ChronosAdapter']
 
 
 def test_no_page_and_no_call_lets_a_user_pick_the_model(browser):

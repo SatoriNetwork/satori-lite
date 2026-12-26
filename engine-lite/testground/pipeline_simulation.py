@@ -718,6 +718,13 @@ def main():
         while engineModule.TimesFmAdapter.readiness() is None:
             time.sleep(0.2)
         say(f'TimesFM is loaded: {engineModule.TimesFmAdapter.readiness()}')
+    if engineModule.ChronosAdapter is not None:
+        # Chronos too, for the same reason.
+        from satoriengine.veda.adapters.chronos import chronos_adapter
+        chronos_adapter.CHRONOS_LOAD_WAIT_SECONDS = 0
+        while engineModule.ChronosAdapter.readiness() is None:
+            time.sleep(0.2)
+        say(f'Chronos is loaded: {engineModule.ChronosAdapter.readiness()}')
     for part in parts:
         begun = time.monotonic()
         try:
