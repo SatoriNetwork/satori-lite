@@ -249,7 +249,8 @@ exit /b 0
 
 :stop
 docker stop %CONTAINER_NAME% 2>nul
-echo Satori neuron %INSTANCE% stopped
+docker rm %CONTAINER_NAME% 2>nul
+echo Satori neuron %INSTANCE% stopped and removed
 exit /b 0
 
 :restart
