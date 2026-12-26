@@ -722,3 +722,15 @@ def test_install_new_wallet_command_keeps_a_set_home(tmp_path, set_home):
     command = next(line for line in proc.stdout.splitlines() if line.startswith('  curl '))
     assert command.endswith(f"| SATORI_HOME='{home}' SATORI_NEW_WALLET=1 bash" if set_home
                             else 'install.sh | SATORI_NEW_WALLET=1 bash'), command
+
+
+def test_install_looks_in_the_old_container_when_other_key_files_are_here(tmp_path):
+    wallet = _keys(tmp_path / 'home' / '1' / 'wallet', 'nostr.yaml', 'nostr\n')
+    _keys(tmp_path / 'state' / 'satori', text='old\n')
+    proc, _, ran = _install(tmp_path, names='satori\n')
+    _untouched(tmp_path, proc, ran)
+    assert "Found in container 'satori'" in proc.stdout
+    _paste(tmp_path, _printed(proc))
+    assert (wallet / 'wallet.yaml').read_text() == 'old\n'
+    (aside,) = wallet.parent.glob('wallet-aside-*')
+    assert (aside / 'nostr.yaml').read_text() == 'nostr\n'
