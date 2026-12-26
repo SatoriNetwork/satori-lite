@@ -208,11 +208,23 @@ def test_socket_follows_docker_host(tmp_path):
 
 INSTALL_DOCKER = r'''#!/bin/bash
 # Logs every call. `ps` lists the names in $STATE/names, `inspect` prints the
-# binds in $STATE/binds.
+# binds in $STATE/binds or the mounts in $STATE/mounts. A container's wallet
+# folder is $STATE/<name>; without it `cp` finds nothing.
 echo "$*" >> "$DOCKER_LOG"
 case "$1" in
     ps) cat "$STATE/names" 2>/dev/null;;
-    inspect) cat "$STATE/binds" 2>/dev/null;;
+    inspect) case "$*" in
+            *.Mounts*) cat "$STATE/mounts" 2>/dev/null;;
+            *) cat "$STATE/binds" 2>/dev/null;;
+        esac;;
+    cp) from="$STATE/${2%%:*}"
+        [ -e "$from.broken" ] && { echo "Error response from daemon: broken" >&2; exit 1; }
+        [ -d "$from" ] || { echo "Error response from daemon: Could not find the file" >&2; exit 1; }
+        case "$2" in
+            */.) [ "$3" = - ] || cp -R "$from/." "$3";;
+            */wallet) [ "$3" = - ] && tar -C "$from" -cf - .;;
+            *) [ "$3" = - ] && tar -C "$from" -cf - "${2##*/}";;
+        esac;;
 esac
 exit 0
 '''
@@ -229,20 +241,23 @@ cp "$src" "$out"
 '''
 
 
-def _install(tmp_path, names='', binds=''):
-    """Run install.sh with a fake docker, curl and satori command; the
-    neuron's home is tmp_path/home."""
+def _install(tmp_path, names='', binds='', mounts='', **extra_env):
+    """Run install.sh with a fake docker, curl and satori command, from
+    tmp_path/cwd; HOME is tmp_path/user and the neuron's home tmp_path/home."""
     bin_dir, state, home = tmp_path / 'bin', tmp_path / 'state', tmp_path / 'home'
-    for d in (bin_dir, state, home, tmp_path / 'installed'):
-        d.mkdir()
+    for d in (bin_dir, state, home, tmp_path / 'installed', tmp_path / 'user',
+              tmp_path / 'cwd'):
+        d.mkdir(exist_ok=True)
     for name, text in (('docker', INSTALL_DOCKER), ('curl', FAKE_CURL)):
         (bin_dir / name).write_text(text)
         (bin_dir / name).chmod(0o755)
     (tmp_path / 'satori').write_text(FAKE_SATORI)
     (state / 'names').write_text(names)
     (state / 'binds').write_text(binds)
+    (state / 'mounts').write_text(mounts)
     env = {
-        **os.environ,
+        **{k: v for k, v in os.environ.items() if k != 'SATORI_NEW_WALLET'},
+        'HOME': str(tmp_path / 'user'),
         'PATH': f'{bin_dir}:{os.environ["PATH"]}',
         'DOCKER_LOG': str(tmp_path / 'docker.log'),
         'SATORI_LOG': str(tmp_path / 'satori.log'),
@@ -250,8 +265,9 @@ def _install(tmp_path, names='', binds=''):
         'SATORI_HOME': str(home),
         'SATORI_INSTALL_DIR': str(tmp_path / 'installed'),
         'SATORI_WRAPPER_URL': f'file://{tmp_path / "satori"}',
+        **extra_env,
     }
-    proc = subprocess.run(['bash', str(REPO / 'install.sh')], env=env,
+    proc = subprocess.run(['bash', str(REPO / 'install.sh')], env=env, cwd=tmp_path / 'cwd',
                           capture_output=True, text=True, timeout=30)
     log = tmp_path / 'satori.log'
     return proc, home, (log.read_text() if log.exists() else '')
@@ -460,3 +476,109 @@ def test_a_new_wallet_is_announced(launcher):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert proc.stdout.count('a new wallet will be made there') == 1
     launcher.neuron_run()
+
+
+def _untouched(tmp_path, proc, ran):
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert 'nothing was changed' in proc.stdout
+    assert ran == ''
+    assert not (tmp_path / 'installed' / 'satori').exists()
+    calls = (tmp_path / 'docker.log').read_text().splitlines()
+    assert not any(c.split()[0] in ('stop', 'rm', 'rename', 'update', 'run') for c in calls), calls
+    assert 'docker rm' not in proc.stdout
+
+
+def _paste(tmp_path, command):
+    env = {**os.environ, 'PATH': f'{tmp_path / "bin"}:{os.environ["PATH"]}',
+           'STATE': str(tmp_path / 'state'), 'DOCKER_LOG': str(tmp_path / 'paste.log')}
+    subprocess.run(['bash', '-c', command], cwd='/', env=env, check=True,
+                   capture_output=True, text=True, timeout=30)
+
+
+def _printed(proc):
+    lines = [line for line in proc.stdout.splitlines()
+             if line.startswith('  ') and 'curl ' not in line]
+    return '\n'.join(lines)
+
+
+@pytest.mark.parametrize('here_has_keys', [False, True])
+def test_install_gives_safe_commands_for_a_wallet_inside_satori_1(tmp_path, here_has_keys):
+    wallet = tmp_path / 'home' / '1' / 'wallet'
+    if here_has_keys:
+        _keys(wallet, text='mine\n')
+    _keys(tmp_path / 'state' / 'satori-1', text='inside\n')
+    proc, _, ran = _install(tmp_path, names='satori-1\n')
+    _untouched(tmp_path, proc, ran)
+    assert 'the container itself' in proc.stdout and 'restart' not in proc.stdout
+    _paste(tmp_path, _printed(proc))
+    calls = (tmp_path / 'paste.log').read_text()
+    assert 'stop satori-1\nrename satori-1 satori-1-old-' in calls
+    if here_has_keys:
+        assert (wallet / 'wallet.yaml').read_text() == 'mine\n'
+        (saved,) = wallet.parent.glob('wallet-from-satori-1-old-*')
+        assert (saved / 'wallet.yaml').read_text() == 'inside\n'
+    else:
+        assert (wallet / 'wallet.yaml').read_text() == 'inside\n'
+
+
+def test_install_names_a_mounted_wallet_of_satori_1(tmp_path):
+    proc, _, ran = _install(tmp_path, names='satori-1\n',
+                            mounts='/Satori/Neuron/wallet|satori-wallet|/var/x\n')
+    _untouched(tmp_path, proc, ran)
+    assert 'keeps its wallet in satori-wallet' in proc.stdout
+
+
+@pytest.mark.parametrize('place', [
+    'user/.satori/wallet', 'cwd/1/wallet', 'user/1/wallet', 'user/satori-lite/1/wallet'])
+def test_install_points_to_a_wallet_from_before(tmp_path, place):
+    old = _keys(tmp_path / place, 'vault.yaml', 'old\n')
+    wallet = tmp_path / 'home' / '1' / 'wallet'
+    _keys(wallet, 'nostr.yaml', 'nostr\n')  # set aside, never copied over
+    proc, _, ran = _install(tmp_path)
+    _untouched(tmp_path, proc, ran)
+    assert str(old) in proc.stdout and 'SATORI_NEW_WALLET=1 bash' in proc.stdout
+    _paste(tmp_path, _printed(proc))
+    assert (wallet / 'vault.yaml').read_text() == 'old\n'
+    assert (old / 'vault.yaml').exists()
+    (aside,) = wallet.parent.glob('wallet-aside-*')
+    assert (aside / 'nostr.yaml').read_text() == 'nostr\n'
+    proc, home, ran = _install(tmp_path)
+    assert ran == f'{home} restart\n', proc.stdout
+
+
+def test_install_points_to_the_wallet_of_a_satorineuron_container(tmp_path):
+    _keys(tmp_path / 'state' / 'satorineuron', 'wallet.yaml', 'old\n')
+    proc, home, ran = _install(tmp_path, names='satorineuron\n')
+    _untouched(tmp_path, proc, ran)
+    assert "container 'satorineuron'" in proc.stdout
+    _paste(tmp_path, _printed(proc))
+    assert (home / '1' / 'wallet' / 'wallet.yaml').read_text() == 'old\n'
+
+
+def test_install_stops_when_it_cannot_look_in_a_container(tmp_path):
+    (tmp_path / 'state').mkdir()
+    (tmp_path / 'state' / 'satorineuron.broken').write_text('')
+    proc, _, ran = _install(tmp_path, names='satorineuron\n')
+    _untouched(tmp_path, proc, ran)
+
+
+def test_install_makes_a_new_wallet_when_asked(tmp_path):
+    _keys(tmp_path / 'user' / '.satori' / 'wallet')
+    proc, home, ran = _install(tmp_path, SATORI_NEW_WALLET='1')
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert ran == f'{home} restart\n'
+
+
+def test_install_rescues_the_old_container_without_looking_elsewhere(tmp_path):
+    _keys(tmp_path / 'user' / '.satori' / 'wallet', text='other\n')
+    _keys(tmp_path / 'state' / 'satori', text='rescued\n')
+    proc, home, ran = _install(tmp_path, names='satori\n')
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert (home / '1' / 'wallet' / 'wallet.yaml').read_text() == 'rescued\n'
+    assert ran == f'{home} restart\n'
+
+
+def test_install_looks_elsewhere_when_the_old_container_has_no_wallet(tmp_path):
+    _keys(tmp_path / 'user' / '.satori' / 'wallet')
+    proc, _, ran = _install(tmp_path, names='satori\n')
+    _untouched(tmp_path, proc, ran)

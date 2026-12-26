@@ -11,6 +11,9 @@
 # data) are copied out to ~/satori/1 first, and the old container is stopped and
 # renamed, never deleted, so nothing can be lost.
 #
+# When ~/satori/1 has no wallet and one from before is found elsewhere, nothing
+# is changed; SATORI_NEW_WALLET=1 goes on with a new one.
+#
 # Overridable: SATORI_HOME (default ~/satori), SATORI_INSTALL_DIR (default
 # /usr/local/bin), SATORI_LEGACY_CONTAINER (default satori),
 # SATORI_WRAPPER_URL (default: the satori script on main).
@@ -25,6 +28,53 @@ fail() {
     echo ""
     echo "Error: $1"
     exit 1
+}
+
+# A word as it can be pasted into a shell
+quote() {
+    case "$1" in
+        *[!A-Za-z0-9_./-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+has_keys() {
+    ls "$1"/*.yaml &> /dev/null
+}
+
+# The alias or the wallet itself (vault.yaml in the old layout)
+has_wallet() {
+    [ -f "$1/wallet.yaml" ] || [ -f "$1/vault.yaml" ] || [ -f "$1/alias.yaml" ]
+}
+
+# True when nothing can be overwritten by copying into $1
+is_free() {
+    [ ! -e "$1" ] || { [ -r "$1" ] && [ -x "$1" ] && ! ls "$1"/*.yaml* > /dev/null 2>&1; }
+}
+
+# Where the container's wallet is: the folder or volume as it was given
+# (HostConfig.Binds), or nothing when it is inside the container. A --mount or a
+# mounted parent folder shows only under .Mounts.
+wallet_of() {
+    local wallet=/Satori/Neuron/wallet binds mounts there at line name src
+    binds="$(docker inspect -f '{{range .HostConfig.Binds}}{{println .}}{{end}}' "$1")" || return 1
+    there="$(printf '%s\n' "$binds" | grep ":${wallet}" | head -n 1)"
+    there="${there%%:${wallet}*}"
+    if [ -z "$there" ]; then
+        mounts="$(docker inspect -f '{{range .Mounts}}{{printf "%s|%s|%s\n" .Destination .Name .Source}}{{end}}' "$1")" || return 1
+        for at in "$wallet" /Satori/Neuron /Satori; do
+            line="$(printf '%s\n' "$mounts" | grep "^${at}|" | head -n 1)"
+            [ -n "$line" ] || continue
+            line="${line#*|}"
+            name="${line%%|*}"
+            src="${line#*|}${wallet#$at}"
+            # Docker Desktop may put /host_mnt before the computer's own path
+            [ -e "$src" ] || src="${src#/host_mnt}"
+            there="${name:-$src}"
+            break
+        done
+    fi
+    printf '%s' "$there"
 }
 
 # Check Docker
@@ -47,12 +97,129 @@ if docker ps -a --format '{{.Names}}' | grep -qx satori-1; then
     WALLET_THERE="$(docker inspect -f '{{range .HostConfig.Binds}}{{println .}}{{end}}' satori-1 2> /dev/null \
         | grep ':/Satori/Neuron/wallet' | head -n 1)"
     WALLET_THERE="${WALLET_THERE%%:/Satori/Neuron/wallet*}"
+    if [ -z "$WALLET_THERE" ]; then
+        MOUNTED="$(wallet_of satori-1)" || fail "could not look at container 'satori-1', so nothing was changed."
+        if [ -n "$MOUNTED" ]; then
+            fail "the neuron in container 'satori-1' keeps its wallet in $MOUNTED, mounted another way than this script does, not in $DATA/wallet.
+Going on would restart it with a different wallet, so nothing was changed."
+        fi
+        KEPT="satori-1-old-$(date +%Y%m%d%H%M%S)"
+        TO="$DATA/wallet"
+        is_free "$TO" || TO="$DATA/wallet-from-$KEPT"
+        echo ""
+        echo "Error: the neuron in container 'satori-1' keeps its wallet in the container itself, not in $DATA/wallet."
+        echo "Going on would remove that container and its wallet, so nothing was changed."
+        if [ "$TO" = "$DATA/wallet" ]; then
+            echo "To copy the wallet out and keep the old container, run:"
+        else
+            echo "$DATA/wallet already holds other wallet files, so do not copy into it."
+            echo "To save the container's wallet to a folder of its own and keep the old container, run:"
+        fi
+        cat <<EOF
+  mkdir -p $(quote "$TO") && \\
+  docker cp satori-1:/Satori/Neuron/wallet/. $(quote "$TO/") && \\
+  docker stop satori-1 && \\
+  docker rename satori-1 $KEPT
+Then run this script again.
+EOF
+        [ "$TO" = "$DATA/wallet" ] || echo "It will use $DATA/wallet, not what was saved in $TO."
+        echo "The old container is kept as $KEPT. Do not remove it until your neuron runs with your wallet."
+        exit 1
+    fi
     if [ "$WALLET_THERE" != "$WALLET_HERE" ]; then
-        fail "the neuron in container 'satori-1' keeps its wallet in ${WALLET_THERE:-the container itself}, not in $DATA/wallet.
+        fail "the neuron in container 'satori-1' keeps its wallet in $WALLET_THERE, not in $DATA/wallet.
 Going on would restart it with a new, empty wallet, so nothing was changed.
 If you run ./satori or satori.bat from a copy of the repository, update that copy (git pull) and run its restart there.
 To install the satori command for that folder instead, run this script again with SATORI_HOME set to the folder that holds 1/."
     fi
+fi
+
+# 0 when the container's wallet folder holds a wallet, 1 when it does not, 2
+# when that could not be told. Only the names are read; nothing is written.
+container_has_wallet() {
+    local list status
+    list="$(docker cp "$1:/Satori/Neuron/wallet" - 2> /tmp/satori-install-cp.err | tar -t 2> /dev/null; exit "${PIPESTATUS[0]}")"
+    status=$?
+    if [ "$status" != 0 ]; then
+        grep -q "Could not find" /tmp/satori-install-cp.err && return 1
+        return 2
+    fi
+    printf '%s\n' "$list" | grep -qE '(^|/)(wallet|vault|alias)\.yaml$'
+}
+
+# A wallet from before may be somewhere else. Going on would make a new one, so
+# look before changing anything, unless there is one here or one will be rescued
+# from the old container below.
+FOUND=()
+FOUND_COPY=()
+
+# One place a wallet was found: its name, and the command that copies it here
+found() {
+    FOUND+=("$1")
+    FOUND_COPY+=("$2")
+}
+
+look_in_container() {
+    docker ps -a --format '{{.Names}}' | grep -qx "$1" || return 0
+    container_has_wallet "$1"
+    case $? in
+        0) found "container '$1'" "docker cp $1:/Satori/Neuron/wallet/. $(quote "$DATA/wallet/")" ;;
+        2)
+            cat /tmp/satori-install-cp.err
+            fail "could not look for a wallet in container '$1', so nothing was changed.
+To go on with a new wallet anyway, run this script again with SATORI_NEW_WALLET=1." ;;
+    esac
+}
+
+if [ "$SATORI_NEW_WALLET" != 1 ] && ! has_wallet "$DATA/wallet"; then
+    LOOK=1
+    if docker ps -a --format '{{.Names}}' | grep -qx "$LEGACY" && ! has_keys "$DATA/wallet"; then
+        container_has_wallet "$LEGACY"
+        case $? in
+            0) LOOK=0 ;;
+            2)
+                cat /tmp/satori-install-cp.err
+                fail "could not look for a wallet in container '$LEGACY', so nothing was changed." ;;
+        esac
+    fi
+    if [ "$LOOK" = 1 ]; then
+        SEEN=()
+        for DIR in "$HOME/.satori/wallet" "$(pwd)/1/wallet" "$HOME/1/wallet" "$HOME/satori-lite/1/wallet"; do
+            [ -d "$DIR" ] && [ ! "$DIR" -ef "$DATA/wallet" ] || continue
+            # A folder we cannot read may hold one
+            if has_wallet "$DIR" || [ ! -r "$DIR" ] || [ ! -x "$DIR" ]; then
+                for OTHER in "${SEEN[@]}"; do
+                    [ "$DIR" -ef "$OTHER" ] && continue 2
+                done
+                SEEN+=("$DIR")
+                found "$DIR" "cp -Rpn $(quote "$DIR/.") $(quote "$DATA/wallet/")"
+            fi
+        done
+        look_in_container satorineuron
+        # With other key files here, the rescue below leaves the old one alone
+        has_keys "$DATA/wallet" && [ "$LEGACY" != satorineuron ] && look_in_container "$LEGACY"
+    fi
+fi
+
+if [ "${#FOUND[@]}" -gt 0 ]; then
+    echo ""
+    echo "Error: there is no wallet in $DATA/wallet yet, but there is one from before, so nothing was changed."
+    # Other key files here are set aside, never copied over
+    ASIDE=""
+    is_free "$DATA/wallet" || ASIDE="mv $(quote "$DATA/wallet") $(quote "$DATA/wallet-aside-$(date +%Y%m%d%H%M%S)") && "
+    I=0
+    while [ "$I" -lt "${#FOUND[@]}" ]; do
+        echo ""
+        echo "Found in ${FOUND[$I]}. To use it, run:"
+        echo "  ${ASIDE}mkdir -p $(quote "$DATA/wallet") && ${FOUND_COPY[$I]}"
+        I=$((I + 1))
+    done
+    echo ""
+    [ "${#FOUND[@]}" -gt 1 ] && echo "Run only the one for the wallet you want."
+    echo "Then run this script again."
+    echo "To start with a new, empty wallet instead, run:"
+    echo "  curl -fsSL https://raw.githubusercontent.com/SatoriNetwork/satori-lite/main/install.sh | SATORI_NEW_WALLET=1 bash"
+    exit 1
 fi
 
 # Install the satori command
@@ -66,10 +233,6 @@ else
 fi
 
 mkdir -p "$DATA/wallet" "$DATA/config" "$DATA/models" "$DATA/data"
-
-has_keys() {
-    ls "$1"/*.yaml &> /dev/null
-}
 
 # Rescue a neuron from an older install: its wallet lives inside the container
 if docker ps -a --format '{{.Names}}' | grep -qx "$LEGACY"; then
