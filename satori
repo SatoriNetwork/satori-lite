@@ -254,8 +254,7 @@ case "$1" in
         ;;
     stop)
         docker stop $CONTAINER_NAME 2>/dev/null
-        docker rm $CONTAINER_NAME 2>/dev/null
-        echo "Satori neuron ${INSTANCE} stopped and removed"
+        echo "Satori neuron ${INSTANCE} stopped"
         ;;
     restart)
         echo "Restarting Satori neuron ${INSTANCE}..."

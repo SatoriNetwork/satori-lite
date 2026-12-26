@@ -275,3 +275,16 @@ def test_install_goes_on_with_no_neuron_yet(tmp_path):
     proc, home, ran = _install(tmp_path)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert ran == f'{home} restart\n'
+
+
+# ---- stop ----
+
+def test_stop_only_stops(launcher):
+    launcher.log.write_text('')
+    proc = subprocess.run([str(REPO / 'satori'), '1', 'stop'], cwd=launcher.dir,
+                          env=launcher.env, capture_output=True, text=True,
+                          timeout=30, check=True)
+    calls = launcher.log.read_text().splitlines()
+    assert 'stop satori-1' in calls
+    assert not any(c.startswith('rm') for c in calls), calls
+    assert 'removed' not in proc.stdout
