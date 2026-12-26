@@ -87,6 +87,10 @@ if ! docker info &> /dev/null; then
     fail "Docker is not running. Please start Docker."
 fi
 
+# What docker says when it fails. A file of this run's own, removed at exit
+ERR="$(mktemp)" || fail "could not make a temporary file, so nothing was changed."
+trap 'rm -f "$ERR"' EXIT
+
 # A neuron already set up as satori-1 keeps its wallet in the folder it was
 # started from. When that is not $DATA (a copy of the repository run with
 # ./satori or satori.bat, or a container made by hand), the restart below would
@@ -138,10 +142,10 @@ fi
 # when that could not be told. Only the names are read; nothing is written.
 container_has_wallet() {
     local list status
-    list="$(docker cp "$1:/Satori/Neuron/wallet" - 2> /tmp/satori-install-cp.err | tar -t 2> /dev/null; exit "${PIPESTATUS[0]}")"
+    list="$(docker cp "$1:/Satori/Neuron/wallet" - 2> "$ERR" | tar -t 2> /dev/null; exit "${PIPESTATUS[0]}")"
     status=$?
     if [ "$status" != 0 ]; then
-        grep -q "Could not find" /tmp/satori-install-cp.err && return 1
+        grep -q "Could not find" "$ERR" && return 1
         return 2
     fi
     printf '%s\n' "$list" | grep -qE '(^|/)(wallet|vault|alias)\.yaml$'
@@ -182,7 +186,7 @@ look_in_container() {
     case $? in
         0) found "container '$1'" "docker cp $1:/Satori/Neuron/wallet/. $(quote "$DATA/wallet/")" ;;
         2)
-            cat /tmp/satori-install-cp.err
+            cat "$ERR"
             fail "could not look for a wallet in container '$1', so nothing was changed.
 To go on with a new wallet anyway, run this script again with SATORI_NEW_WALLET=1." ;;
     esac
@@ -195,7 +199,7 @@ if [ "$SATORI_NEW_WALLET" != 1 ] && ! has_wallet "$DATA/wallet"; then
         case $? in
             0) LOOK=0 ;;
             2)
-                cat /tmp/satori-install-cp.err
+                cat "$ERR"
                 fail "could not look for a wallet in container '$LEGACY', so nothing was changed." ;;
         esac
     fi
@@ -261,11 +265,11 @@ if docker ps -a --format '{{.Names}}' | grep -qx "$LEGACY"; then
         echo "  $DATA/wallet already has keys; not copying over them."
     else
         echo "  Copying its wallet out to $DATA/wallet..."
-        if ! docker cp "$LEGACY:/Satori/Neuron/wallet/." "$DATA/wallet/" 2> /tmp/satori-install-cp.err; then
-            if grep -q "Could not find" /tmp/satori-install-cp.err; then
+        if ! docker cp "$LEGACY:/Satori/Neuron/wallet/." "$DATA/wallet/" 2> "$ERR"; then
+            if grep -q "Could not find" "$ERR"; then
                 echo "  It has no wallet yet; nothing to copy."
             else
-                cat /tmp/satori-install-cp.err
+                cat "$ERR"
                 fail "could not copy the wallet out of '$LEGACY'. Nothing was changed; the old container is untouched."
             fi
         fi

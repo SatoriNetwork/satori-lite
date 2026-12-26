@@ -655,3 +655,24 @@ def test_start_goes_on_with_an_existing_folder(launcher, args):
         proc = _satori(launcher, *args, binds=binds)
         assert proc.returncode == 0, proc.stdout + proc.stderr
         assert 'start satori-1' in launcher.calls
+
+
+def test_install_stops_without_a_temporary_file(tmp_path):
+    (tmp_path / 'bin').mkdir()
+    (tmp_path / 'bin' / 'mktemp').write_text('#!/bin/bash\nexit 1\n')
+    (tmp_path / 'bin' / 'mktemp').chmod(0o755)
+    proc, home, ran = _install(tmp_path, names='satori\n')
+    _untouched(tmp_path, proc, ran)
+    assert not (home / '1').exists()
+
+
+def test_install_removes_its_temporary_file(tmp_path):
+    (tmp_path / 'tmp').mkdir()
+    (tmp_path / 'bin').mkdir()
+    fake = tmp_path / 'bin' / 'mktemp'
+    fake.write_text(f'#!/bin/bash\n: > {tmp_path}/tmp/err\necho {tmp_path}/tmp/err\n')
+    fake.chmod(0o755)
+    proc, _, _ = _install(tmp_path, names='satori\n')
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not (tmp_path / 'tmp' / 'err').exists()
+    assert 'satori-install-cp.err' not in (REPO / 'install.sh').read_text()
