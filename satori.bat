@@ -1,4 +1,10 @@
 @echo off
+rem How this script was started, for the commands it prints. Read before any
+rem shift, which moves %0 too, and with delayed expansion off, which keeps a !
+setlocal disabledelayedexpansion
+set "SELF=%~f0"
+set "SELF_DIR=%~dp0"
+set "SELF_NAME=%~nx0"
 setlocal enabledelayedexpansion
 
 rem Check if Docker is installed
@@ -65,7 +71,7 @@ if not defined SATORI_RELAY_PRIVATE_PORT set /a SATORI_RELAY_PRIVATE_PORT=%SATOR
 
 set PUBLIC_RELAY_PORT=%SATORI_RELAY_PUBLIC_PORT%
 set PRIVATE_RELAY_PORT=%SATORI_RELAY_PRIVATE_PORT%
-set DATA_DIR=%cd%\%INSTANCE%
+set "DATA_DIR=%cd%\%INSTANCE%"
 
 rem Help
 if "%CMD%"=="--help" goto :help
@@ -194,6 +200,164 @@ goto :unknown
     )
     exit /b 0
 
+:has_keys
+set "HAS_KEYS="
+if exist "!KEYDIR!\wallet.yaml" set HAS_KEYS=1
+if exist "!KEYDIR!\vault.yaml" set HAS_KEYS=1
+if exist "!KEYDIR!\alias.yaml" set HAS_KEYS=1
+exit /b 0
+
+:check_folder
+rem cmd drops a ! from a path it puts into a line, and the wallet would be
+rem looked for, and made, in another folder
+if "%cd%"=="!cd!" exit /b 0
+echo Error: this folder has an exclamation mark or a caret in its name, which satori.bat cannot handle:
+echo !cd!
+echo Nothing was changed. Rename the folder, then run restart from it.
+exit /b 1
+
+rem FOUND is set when the container exists. Fails when docker cannot say.
+rem Docker's lines end in LF only, which findstr cannot match to the end of.
+:find_container
+set "FOUND="
+set "OUT=!TEMP!\satori-!RANDOM!!RANDOM!.txt"
+docker ps -a --format "{{.Names}}" >"!OUT!" || goto :find_failed
+for /f "usebackq delims=" %%n in ("!OUT!") do if "%%n"=="!CONTAINER_NAME!" set FOUND=1
+del "!OUT!" >nul 2>&1
+exit /b 0
+:find_failed
+del "!OUT!" >nul 2>&1
+exit /b 1
+
+rem THERE is where the container's wallet bind comes from, or nothing when it
+rem has none, and WINPATH is set when that is a Windows path. Fails when docker
+rem cannot say.
+:wallet_of
+set "THERE="
+set "WINPATH="
+set "OUT=!TEMP!\satori-!RANDOM!!RANDOM!.txt"
+docker inspect -f "{{range .HostConfig.Binds}}{{println .}}{{end}}" !CONTAINER_NAME! >"!OUT!" || goto :find_failed
+rem A line is source:destination or source:destination:mode, and a Windows
+rem source has a colon after its drive letter
+setlocal disabledelayedexpansion
+set "SOURCE="
+for /f "usebackq tokens=1-3 delims=:" %%a in ("%OUT%") do (
+    if "%%b"=="/Satori/Neuron/wallet" set "SOURCE=%%a"
+    if "%%c"=="/Satori/Neuron/wallet" set "SOURCE=%%a:%%b"
+)
+endlocal & set "THERE=%SOURCE%"
+del "!OUT!" >nul 2>&1
+if not defined THERE exit /b 0
+if "!THERE:~1,2!"==":\" set WINPATH=1
+if "!THERE:~1,2!"==":/" set WINPATH=1
+if "!THERE:~0,2!"=="\\" set WINPATH=1
+if not defined WINPATH exit /b 0
+set "THERE=!THERE:/=\!"
+if "!THERE:~-1!"=="\" set "THERE=!THERE:~0,-1!"
+exit /b 0
+
+rem Print the commands that run satori.bat again from the folder TARGET, each
+rem valid in cmd and in PowerShell
+:print_again
+if /i not "!TARGET:~0,2!"=="!cd:~0,2!" echo   !TARGET:~0,2!
+echo   cd "!TARGET!"
+if /i "!SELF_DIR!!SELF_NAME!"=="!TARGET!\satori.bat" goto :print_here
+echo   cmd /c call "!SELF!" !AGAIN!
+exit /b 0
+:print_here
+echo   .\satori.bat !AGAIN!
+exit /b 0
+
+rem Before restart stops anything: go on only when the new container will have
+rem the wallet of the old one. Otherwise say what to do, with nothing changed.
+:check_wallet
+call :find_container
+if errorlevel 1 goto :cannot_look
+if not defined FOUND exit /b 0
+call :wallet_of
+if errorlevel 1 goto :cannot_look
+
+set "HERE=!DATA_DIR!\wallet"
+set "KEPT=!CONTAINER_NAME!-old-!RANDOM!!RANDOM!"
+set "AGAIN=restart"
+if not "!INSTANCE!"=="1" set "AGAIN=!INSTANCE! restart"
+if "!LOCAL_MODE!"=="true" set "AGAIN=local !AGAIN!"
+if not defined THERE goto :wallet_inside
+if /i "!THERE!"=="!HERE!" exit /b 0
+
+rem A moved folder: the old one is gone and this one has keys. A drive that is
+rem not connected or a network share may be back later, so that is not a move.
+set "KEYDIR=!HERE!"
+call :has_keys
+set "HERE_KEYS=!HAS_KEYS!"
+if not defined WINPATH goto :wallet_elsewhere
+if not defined HERE_KEYS goto :wallet_elsewhere
+if "!THERE:~0,2!"=="\\" goto :wallet_elsewhere
+if not exist "!THERE:~0,3!" goto :wallet_elsewhere
+if exist "!THERE!" goto :wallet_elsewhere
+echo The old container kept its wallet in !THERE!, which no longer exists. The new one uses !HERE!.
+exit /b 0
+
+:cannot_look
+echo Error: could not ask Docker about container !CONTAINER_NAME!, so nothing was changed.
+exit /b 1
+
+:wallet_elsewhere
+echo Error: container !CONTAINER_NAME! keeps its wallet in !THERE!, not in !HERE!.
+echo Restarting from this folder would start the neuron on a different wallet, so nothing was changed.
+rem The folder to run from is two up, when the wallet is in its N\wallet
+set "FROM="
+if "!THERE:~1,1!"==":" for %%p in ("!THERE!\..\..") do set "FROM=%%~fp"
+set "KEYDIR=!THERE!"
+call :has_keys
+if not defined FROM goto :elsewhere_unknown
+if not defined HAS_KEYS goto :elsewhere_unknown
+if /i not "!FROM!\!INSTANCE!\wallet"=="!THERE!" goto :elsewhere_unknown
+echo To restart with the same wallet, run restart from its folder:
+set "TARGET=!FROM!"
+call :print_again
+goto :elsewhere_on_purpose
+:elsewhere_unknown
+if defined WINPATH if not exist "!THERE!" echo That folder cannot be found. If you moved it, run restart from the folder that holds !INSTANCE!\ now.
+:elsewhere_on_purpose
+echo To go on from this folder on purpose and keep the old container, run these one at a time:
+echo   docker stop !CONTAINER_NAME!
+echo   docker rename !CONTAINER_NAME! !KEPT!
+set "TARGET=!cd!"
+call :print_again
+if defined HERE_KEYS echo That starts the neuron with the wallet in !HERE!.
+if not defined HERE_KEYS echo That makes a new, empty wallet, because !HERE! has no keys.
+exit /b 1
+
+:wallet_inside
+echo Error: the wallet of container !CONTAINER_NAME! is inside the container itself, not in a folder on this computer.
+echo Restart removes the container, and that wallet would be lost with it, so nothing was changed.
+if exist "!HERE!\*.yaml*" goto :inside_own_folder
+echo To copy the wallet out, keep the old container and restart, run these one at a time and stop if one fails:
+if not exist "!HERE!" echo   mkdir "!HERE!"
+echo   docker cp !CONTAINER_NAME!:/Satori/Neuron/wallet/. "!HERE!"
+echo   docker stop !CONTAINER_NAME!
+echo   docker rename !CONTAINER_NAME! !KEPT!
+set "TARGET=!cd!"
+call :print_again
+goto :inside_end
+:inside_own_folder
+set "FROM=!HERE!-from-!KEPT!"
+echo !HERE! already holds wallet files, so do not copy into it.
+echo To save the container's wallet to a folder of its own and keep the old container, run these one at a time and stop if one fails:
+echo   mkdir "!FROM!"
+echo   docker cp !CONTAINER_NAME!:/Satori/Neuron/wallet/. "!FROM!"
+echo   docker stop !CONTAINER_NAME!
+echo   docker rename !CONTAINER_NAME! !KEPT!
+echo After that, restart here uses !HERE!,
+echo not what was saved in !FROM!.
+set "KEYDIR=!HERE!"
+call :has_keys
+if not defined HAS_KEYS echo !HERE! has no keys, so restart would make a new, empty wallet there.
+:inside_end
+echo The old container is kept as !KEPT!. Do not remove it until your neuron runs with your wallet.
+exit /b 1
+
 :help
 echo Satori Neuron
 echo.
@@ -254,6 +418,10 @@ echo Satori neuron %INSTANCE% stopped and removed
 exit /b 0
 
 :restart
+call :check_folder
+if errorlevel 1 exit /b 1
+call :check_wallet
+if errorlevel 1 exit /b 1
 echo Restarting Satori neuron %INSTANCE%...
 docker stop %CONTAINER_NAME% 2>nul
 docker rm %CONTAINER_NAME% 2>nul

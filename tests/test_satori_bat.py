@@ -1,0 +1,307 @@
+"""satori.bat never loses or silently swaps a wallet.
+
+The real satori.bat runs in cmd with a fake docker.exe (fake_docker.c): on
+Windows as it is, or in Wine when SATORI_TEST_WINE=1. FAKE_DOCKER_EXE names a
+built fake, else gcc builds one. Elsewhere the tests are skipped."""
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+WINE = os.environ.get('SATORI_TEST_WINE') == '1'
+DRIVE_C = '/wp/drive_c'
+WALLET = '/Satori/Neuron/wallet'
+
+pytestmark = pytest.mark.skipif(not (WINE or os.name == 'nt'),
+                                reason='needs cmd: Windows or Wine')
+
+
+def win(path):
+    """The path as cmd knows it."""
+    if WINE:
+        return 'C:' + str(path)[len(DRIVE_C):].replace('/', '\\')
+    return str(path)
+
+
+@pytest.fixture(scope='session')
+def fake_exe(tmp_path_factory):
+    exe = os.environ.get('FAKE_DOCKER_EXE')
+    if exe:
+        return Path(exe)
+    if not shutil.which('gcc'):
+        pytest.skip('no FAKE_DOCKER_EXE and no gcc')
+    exe = tmp_path_factory.mktemp('fake') / 'docker.exe'
+    subprocess.run(['gcc', '-o', str(exe), str(REPO / 'tests' / 'fake_docker.c')],
+                   check=True)
+    return exe
+
+
+class Box:
+    """A user's machine: a folder to run satori.bat from, and a fake docker."""
+
+    def __init__(self, root, exe):
+        self.root = root
+        for name in ('bin', 'state', 'appdata'):
+            (root / name).mkdir()
+        shutil.copy(exe, root / 'bin' / 'docker.exe')
+        self.home = self.folder('my folder & co (1)')
+
+    def folder(self, name):
+        path = self.root / name
+        path.mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO / 'satori.bat', path / 'satori.bat')
+        return path
+
+    def keys(self, folder, name='wallet.yaml'):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text('keys of ' + str(folder))
+
+    def state(self, name, *lines):
+        # LF only, as docker prints
+        (self.root / 'state' / name).write_bytes(
+            ''.join(line + '\n' for line in lines).encode())
+
+    def container(self, wallet=None, name='satori-1'):
+        """A container; wallet is the source of its wallet bind."""
+        self.state('names', 'satori-10', name)
+        binds = [win(self.home / '1' / 'config') + ':/Satori/Neuron/config']
+        if wallet is not None:
+            source = win(wallet) if isinstance(wallet, Path) else wallet
+            binds.append(source + ':' + WALLET)
+        self.state('binds', *binds)
+
+    def _cmd(self, lines, cwd):
+        wrapper = self.root / 'wrapper.cmd'
+        head = ['@echo off',
+                'set "PATH=%s;%%PATH%%"' % win(self.root / 'bin'),
+                'set "FAKE_DOCKER=%s"' % win(self.root / 'state'),
+                'set "APPDATA=%s"' % win(self.root / 'appdata'),
+                'cd /d "%s"' % win(cwd)]
+        wrapper.write_bytes('\r\n'.join(head + lines + ['']).encode())
+        cmd = ['wine', 'cmd', '/c'] if WINE else ['cmd', '/c']
+        done = subprocess.run(cmd + [win(wrapper)], cwd=self.root,
+                              stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=60)
+        out = (done.stdout + done.stderr).decode('utf-8', 'replace')
+        return done.returncode, out.replace('\r\n', '\n')
+
+    def run(self, *args, cwd=None, script=None, env=()):
+        """satori.bat through `call`, so the code is what a caller sees."""
+        cwd = cwd or self.home
+        script = script or cwd / 'satori.bat'
+        lines = ['set "%s"' % pair for pair in env]
+        lines += ['call "%s" %s' % (win(script), ' '.join(args)),
+                  'exit /b %errorlevel%']
+        return self._cmd(lines, cwd)
+
+    def paste(self, out, cwd=None):
+        """Run the commands satori.bat printed, as a user would in cmd."""
+        return self._cmd(commands(out), cwd or self.home)
+
+    def calls(self):
+        log = self.root / 'state' / 'log'
+        return log.read_text().splitlines() if log.exists() else []
+
+    def clear(self):
+        (self.root / 'state' / 'log').unlink(missing_ok=True)
+
+    def assert_untouched(self):
+        """Nothing was stopped, removed, renamed, pulled or run."""
+        changed = [call for call in self.calls()
+                   if call.split()[0] not in ('info', 'ps', 'inspect', 'start')]
+        assert not changed, changed
+        assert 'start satori-1' not in self.calls()
+
+
+def commands(out):
+    return [line[2:] for line in out.splitlines() if line.startswith('  ')]
+
+
+def mounted(box):
+    """The docker run that made the neuron."""
+    return next(c for c in box.calls() if c.startswith('run -d --name satori-1 '))
+
+
+@pytest.fixture
+def box(tmp_path, fake_exe):
+    if not WINE:
+        yield Box(tmp_path, fake_exe)
+        return
+    root = Path(tempfile.mkdtemp(prefix='t', dir=DRIVE_C))
+    yield Box(root, fake_exe)
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def test_every_line_ends_with_crlf():
+    data = (REPO / 'satori.bat').read_bytes()
+    assert data.count(b'\n') == data.count(b'\r\n')
+
+
+# ---- restart: the wallet the new container gets ----
+
+def test_restart_with_the_wallet_here_goes_on(box):
+    box.keys(box.home / '1' / 'wallet')
+    box.container(box.home / '1' / 'wallet')
+    code, out = box.run('restart')
+    assert code == 0, out
+    assert 'rm satori-1' in box.calls()
+    assert '-v %s:%s' % (win(box.home / '1' / 'wallet'), WALLET) in mounted(box)
+
+
+def test_restart_ignores_case_slashes_and_mode(box):
+    box.keys(box.home / '1' / 'wallet')
+    there = win(box.home / '1' / 'wallet').upper().replace('\\', '/')
+    box.container(there)
+    box.state('binds', there + ':' + WALLET + ':rw')
+    code, out = box.run('restart')
+    assert code == 0, out
+    assert 'rm satori-1' in box.calls()
+
+
+def test_restart_without_a_container_goes_on(box):
+    box.state('names', 'satori-10', 'xsatori-1')
+    code, out = box.run('restart')
+    assert code == 0, out
+    assert not any(c.startswith('inspect -f {{range') for c in box.calls())
+    assert mounted(box)
+
+
+def test_restart_with_the_wallet_inside_the_container_refuses(box):
+    box.container(None)
+    code, out = box.run('restart')
+    assert code == 1, out
+    box.assert_untouched()
+    here = win(box.home / '1' / 'wallet')
+    lines = commands(out)
+    assert lines[0] == 'mkdir "%s"' % here
+    assert lines[1] == 'docker cp satori-1:%s/. "%s"' % (WALLET, here)
+    assert lines[2] == 'docker stop satori-1'
+    assert lines[3].startswith('docker rename satori-1 satori-1-old-')
+    assert lines[4:] == ['cd "%s"' % win(box.home), '.\\satori.bat restart']
+    assert not (box.home / '1').exists()
+    box.clear()
+    box.paste(out)
+    assert (box.home / '1' / 'wallet').is_dir()
+    assert any(c.startswith('cp satori-1:') and c.endswith(here) for c in box.calls())
+    assert 'rm satori-1' not in box.calls()
+
+
+def test_a_bind_of_a_longer_folder_is_not_the_wallet(box):
+    box.container(None)
+    box.state('binds', win(box.home) + ':' + WALLET + '-backup')
+    code, out = box.run('restart')
+    assert code == 1, out
+    assert 'inside the container' in out
+    box.assert_untouched()
+
+
+@pytest.mark.parametrize('name', ['wallet.yaml', 'wallet.yaml.bak'])
+def test_the_copy_never_goes_into_a_folder_with_wallet_files(box, name):
+    box.keys(box.home / '1' / 'wallet', name)
+    box.container(None)
+    code, out = box.run('restart')
+    assert code == 1, out
+    box.assert_untouched()
+    here = win(box.home / '1' / 'wallet')
+    lines = commands(out)
+    assert lines[1].startswith(
+        'docker cp satori-1:%s/. "%s-from-satori-1-old-' % (WALLET, here))
+    assert len(lines) == 4
+    assert 'restart here uses %s' % here in out
+
+
+@pytest.mark.parametrize('here_has_keys', [False, True])
+def test_restart_from_another_folder_names_the_right_one(box, here_has_keys):
+    other = box.folder('other & place (2)')
+    box.keys(box.home / '1' / 'wallet')
+    if here_has_keys:
+        box.keys(other / '1' / 'wallet')
+    box.container(box.home / '1' / 'wallet')
+    code, out = box.run('restart', cwd=other)
+    assert code == 1, out
+    box.assert_untouched()
+    lines = commands(out)
+    # this script, not whatever copy the other folder has
+    assert lines[:2] == ['cd "%s"' % win(box.home),
+                         'cmd /c call "%s" restart' % win(other / 'satori.bat')]
+    assert lines[2] == 'docker stop satori-1'
+    assert lines[3].startswith('docker rename satori-1 satori-1-old-')
+    assert lines[4:] == ['cd "%s"' % win(other), '.\\satori.bat restart']
+    assert ('new, empty wallet' in out) is not here_has_keys
+    # the first two lines, pasted, restart on the wallet the container had
+    box.clear()
+    box.paste('\n'.join('  ' + line for line in lines[:2]), cwd=other)
+    assert '-v %s:%s' % (win(box.home / '1' / 'wallet'), WALLET) in mounted(box)
+
+
+def test_a_script_kept_elsewhere_is_called_by_its_full_path(box):
+    tools = box.folder('tools (x86) & more')
+    box.container(None)
+    code, out = box.run('restart', script=tools / 'satori.bat')
+    assert code == 1, out
+    assert commands(out)[-1] == 'cmd /c call "%s" restart' % win(tools / 'satori.bat')
+    box.container(box.home / '1' / 'wallet')
+    box.clear()
+    box.paste('  ' + commands(out)[-1])
+    assert 'rm satori-1' in box.calls()
+
+
+def test_a_moved_folder_goes_on(box):
+    box.keys(box.home / '1' / 'wallet')
+    box.container(box.root / 'was here' / '1' / 'wallet')
+    code, out = box.run('restart')
+    assert code == 0, out
+    line = next(s for s in out.splitlines() if 'no longer exists' in s)
+    assert win(box.root / 'was here') in line and win(box.home) in line
+    assert 'rm satori-1' in box.calls()
+
+
+@pytest.mark.parametrize('there', [
+    'Q:\\satori\\1\\wallet',            # a drive that is not connected
+    '\\\\nas\\share\\satori\\1\\wallet',  # a share that cannot be reached
+    '/mnt/c/satori/1/wallet',           # made from WSL
+    'walletvolume',                     # a docker volume
+])
+def test_a_wallet_that_cannot_be_looked_at_is_not_a_moved_one(box, there):
+    box.keys(box.home / '1' / 'wallet')
+    box.container(there)
+    code, out = box.run('restart')
+    assert code == 1, out
+    assert there in out
+    box.assert_untouched()
+
+
+@pytest.mark.parametrize('command', ['ps', 'inspect'])
+def test_restart_refuses_when_docker_cannot_be_asked(box, command):
+    box.keys(box.home / '1' / 'wallet')
+    box.container(box.home / '1' / 'wallet')
+    box.state('fail-' + command)
+    code, out = box.run('restart')
+    assert code == 1, out
+    assert 'nothing was changed' in out
+    box.assert_untouched()
+
+
+def test_restart_refuses_a_folder_cmd_cannot_handle(box):
+    home = box.folder('wow! it works!')
+    box.state('names', 'satori-10')
+    code, out = box.run('restart', cwd=home)
+    assert code == 1, out
+    assert 'exclamation mark' in out and 'wow! it works!' in out
+    box.assert_untouched()
+    assert not (home / '1').exists()
+
+
+@pytest.mark.skipif(WINE, reason="Wine's findstr has no [0-9], so no instance number")
+def test_the_commands_name_the_instance(box):
+    box.state('names', 'satori-2')
+    box.state('binds')
+    code, out = box.run('2', 'restart')
+    assert code == 1, out
+    assert 'docker stop satori-2' in commands(out)
+    assert commands(out)[-1] == '.\\satori.bat 2 restart'
+    box.assert_untouched()
