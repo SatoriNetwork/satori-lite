@@ -268,6 +268,23 @@ EOF
     exit 1
 }
 
+# Before docker start: Docker makes a missing wallet folder again, empty, and
+# the neuron would start on a new wallet there
+check_start() {
+    local there again
+    there="$(wallet_of "$CONTAINER_NAME" 2> /dev/null)" || return 0
+    case "$there" in
+        /*) can_see "$there" && [ ! -e "$there" ] || return 0 ;;
+        *) return 0 ;;
+    esac
+    again="$(quote "$SELF") "
+    [ "$LOCAL_MODE" = true ] && again="${again}local "
+    echo "Error: container ${CONTAINER_NAME} keeps its wallet in ${there}, and that folder is gone, so nothing was started."
+    echo "If you moved it, run this from the folder that holds ${INSTANCE}/ now:"
+    echo "  ${again}${INSTANCE} restart"
+    exit 1
+}
+
 # Function to create and start container
 create_container() {
     # Create data directories
@@ -386,6 +403,7 @@ fi
 # Commands
 case "$1" in
     start)
+        check_start
         docker start $CONTAINER_NAME
         echo "Satori neuron ${INSTANCE} started (port ${PORT})"
         ;;
@@ -417,6 +435,7 @@ case "$1" in
     "")
         # Default: enter CLI
         if ! docker ps --format '{{.Names}}' | grep -q "^${CONTAINER_NAME}$"; then
+            check_start
             echo "Satori neuron ${INSTANCE} is not running. Starting on port ${PORT}..."
             # Try to start existing container, or create new one
             if ! docker start $CONTAINER_NAME 2>/dev/null; then

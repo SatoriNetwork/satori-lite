@@ -609,3 +609,36 @@ def test_install_only_lets_an_identical_old_container_go(tmp_path, here, there, 
     assert ('docker rm' in proc.stdout) == removable
     if not removable:
         assert proc.stdout.count('do not remove it') == 2
+
+
+# ---- start and the wallet ----
+
+def _satori(launcher, *args, binds=''):
+    (launcher.state / 'binds').write_text(binds)
+    launcher.log.write_text('')
+    proc = subprocess.run([str(REPO / 'satori'), '1', *args], cwd=launcher.dir,
+                          env=launcher.env, capture_output=True, text=True, timeout=30)
+    launcher.calls = launcher.log.read_text().splitlines()
+    return proc
+
+
+@pytest.mark.parametrize('args', [['start'], []])
+def test_start_does_not_bring_back_a_gone_wallet_folder(launcher, args):
+    gone = launcher.dir / 'old' / '1' / 'wallet'
+    proc = _satori(launcher, *args, binds=_bind(gone))
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert str(gone) in proc.stdout and 'is gone' in proc.stdout
+    assert '1 restart' in proc.stdout
+    assert not any(c.split()[0] in ('start', 'run', 'exec', 'pull', 'stop', 'rm')
+                   for c in launcher.calls), launcher.calls
+    assert not gone.exists()
+
+
+@pytest.mark.parametrize('args', [['start'], []])
+def test_start_goes_on_with_an_existing_folder(launcher, args):
+    empty = launcher.dir / 'old' / '1' / 'wallet'
+    empty.mkdir(parents=True)
+    for binds in (_bind(empty), _bind('satori-wallet'), ''):
+        proc = _satori(launcher, *args, binds=binds)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert 'start satori-1' in launcher.calls
