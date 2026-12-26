@@ -711,3 +711,14 @@ def test_install_saves_a_self_removing_satorineuron_before_stopping_it(tmp_path,
     assert (home / '1' / 'wallet' / 'wallet.yaml').read_text() == 'inside\n'
     (spare,) = (home / '1').glob('wallet-from-satorineuron-*')
     assert (spare / 'wallet.yaml').read_text() == 'inside\n'
+
+
+@pytest.mark.parametrize('set_home', [True, False])
+def test_install_new_wallet_command_keeps_a_set_home(tmp_path, set_home):
+    _keys(tmp_path / 'user' / '.satori' / 'wallet')
+    home = tmp_path / 'my home'
+    proc, _, ran = _install(tmp_path, SATORI_HOME=str(home) if set_home else '')
+    assert proc.returncode == 1 and ran == '', proc.stdout + proc.stderr
+    command = next(line for line in proc.stdout.splitlines() if line.startswith('  curl '))
+    assert command.endswith(f"| SATORI_HOME='{home}' SATORI_NEW_WALLET=1 bash" if set_home
+                            else 'install.sh | SATORI_NEW_WALLET=1 bash'), command

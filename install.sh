@@ -18,6 +18,7 @@
 # /usr/local/bin), SATORI_LEGACY_CONTAINER (default satori),
 # SATORI_WRAPPER_URL (default: the satori script on main).
 
+HOME_SET="${SATORI_HOME:-}"
 SATORI_HOME="${SATORI_HOME:-$HOME/satori}"
 INSTALL_DIR="${SATORI_INSTALL_DIR:-/usr/local/bin}"
 LEGACY="${SATORI_LEGACY_CONTAINER:-satori}"
@@ -272,7 +273,7 @@ if [ "${#FOUND[@]}" -gt 0 ]; then
     [ -z "$REMOVES" ] || echo "The container 'satorineuron' may remove itself when stopped, so its wallet is saved to $REMOVES first."
     echo "Then run this script again."
     echo "To start with a new, empty wallet instead, run:"
-    echo "  curl -fsSL https://raw.githubusercontent.com/SatoriNetwork/satori-lite/main/install.sh | SATORI_NEW_WALLET=1 bash"
+    echo "  curl -fsSL https://raw.githubusercontent.com/SatoriNetwork/satori-lite/main/install.sh | ${HOME_SET:+SATORI_HOME=$(quote "$HOME_SET") }SATORI_NEW_WALLET=1 bash"
     exit 1
 fi
 
