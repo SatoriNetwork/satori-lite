@@ -207,7 +207,7 @@ if [ "$SATORI_NEW_WALLET" != 1 ] && ! has_wallet "$DATA/wallet"; then
                     [ "$DIR" -ef "$OTHER" ] && continue 2
                 done
                 SEEN+=("$DIR")
-                found "$DIR" "cp -Rpn $(quote "$DIR/.") $(quote "$DATA/wallet/")"
+                found "$DIR" "cp -Rp $(quote "$DIR/.") $(quote "$DATA/wallet/")"
             fi
         done
         look_in_container satorineuron
