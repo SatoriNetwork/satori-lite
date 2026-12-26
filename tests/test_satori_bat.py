@@ -118,7 +118,7 @@ class Box:
 
 
 def commands(out):
-    return [line[2:] for line in out.splitlines() if line.startswith('  ')]
+    return [line[2:].rstrip() for line in out.splitlines() if line.startswith('  ')]
 
 
 def mounted(box):
@@ -351,3 +351,100 @@ def test_stop_keeps_the_container(box):
     assert code == 0, out
     assert 'Satori neuron 1 stopped' in out and 'removed' not in out
     assert box.calls()[1:] == ['stop satori-1']
+
+
+# ---- a new container with no keys here ----
+
+NOTE = 'so a new wallet will be made there'
+
+
+def old_install(box):
+    old = box.root / 'appdata' / 'Satori' / 'wallet'
+    box.keys(old)
+    return old
+
+
+def nothing_yet(box):
+    """No container: docker start fails, as it does for a missing one."""
+    box.state('names', 'satori-10')
+    box.state('fail-start')
+
+
+@pytest.mark.parametrize('args', [['restart'], []])
+def test_an_old_install_is_not_left_behind(box, args):
+    old = old_install(box)
+    nothing_yet(box)
+    code, out = box.run(*args)
+    assert code == 1, out
+    box.assert_untouched()
+    assert not (box.home / '1').exists()
+    here = win(box.home / '1' / 'wallet')
+    assert commands(out) == [
+        'docker stop satorineuron',
+        'mkdir "%s"' % here,
+        'copy "%s\\*" "%s"' % (win(old), here),
+        'cd "%s"' % win(box.home),
+        ' '.join(['.\\satori.bat'] + args)]
+    # pasted, they bring the wallet here and the neuron is made with it
+    box.clear()
+    code, out = box.paste(out)
+    assert (box.home / '1' / 'wallet' / 'wallet.yaml').read_text() == 'keys of %s' % old
+    assert mounted(box) and NOTE not in out
+
+
+def test_other_wallet_files_here_are_moved_aside_first(box):
+    old_install(box)
+    box.keys(box.home / '1' / 'wallet', 'wallet.yaml.bak')
+    nothing_yet(box)
+    code, out = box.run('restart')
+    assert code == 1, out
+    assert commands(out)[1].startswith(
+        'move "%s" ' % win(box.home / '1' / 'wallet'))
+    box.paste(out)
+    wallets = box.home / '1'
+    assert (wallets / 'wallet' / 'wallet.yaml').exists()
+    assert list(wallets.glob('wallet-aside-*/wallet.yaml.bak'))
+
+
+@pytest.mark.parametrize('args', [['restart'], []])
+def test_a_new_wallet_can_be_asked_for(box, args):
+    old_install(box)
+    nothing_yet(box)
+    code, out = box.run(*args, env=['SATORI_NEW_WALLET=1'])
+    assert code == 0, out
+    assert mounted(box) and NOTE in out
+
+
+@pytest.mark.parametrize('args', [['restart'], []])
+def test_a_first_install_is_told_its_wallet_is_new(box, args):
+    nothing_yet(box)
+    code, out = box.run(*args)
+    assert code == 0, out
+    assert NOTE in out and win(box.home / '1' / 'wallet') in out
+    assert mounted(box)
+
+
+def test_keys_here_need_no_note(box):
+    old_install(box)
+    box.keys(box.home / '1' / 'wallet', 'vault.yaml')
+    nothing_yet(box)
+    code, out = box.run('restart')
+    assert code == 0, out
+    assert NOTE not in out and mounted(box)
+
+
+def test_a_container_that_will_not_start_is_no_new_install(box):
+    old_install(box)
+    stopped(box, None)
+    box.state('fail-start')
+    code, out = box.run()
+    assert 'older Satori neuron' not in out
+
+
+def test_bare_makes_nothing_in_a_folder_cmd_cannot_handle(box):
+    home = box.folder('wow! it works!')
+    nothing_yet(box)
+    code, out = box.run(cwd=home)
+    assert code == 1, out
+    assert 'exclamation mark' in out
+    box.assert_untouched()

@@ -96,6 +96,9 @@ goto :unknown
 :create_container
     call :create_data_dirs
     call :resolve_auto_update
+    set "KEYDIR=!DATA_DIR!\wallet"
+    call :has_keys
+    if not defined HAS_KEYS echo Note: !DATA_DIR!\wallet has no keys, so a new wallet will be made there. If you had a neuron before, its keys are in the folder it ran from.
 
     if "%LOCAL_MODE%"=="false" (
         echo Pulling latest image...
@@ -266,6 +269,47 @@ echo   cmd /c call "!SELF!" !AGAIN!
 exit /b 0
 :print_here
 echo   .\satori.bat !AGAIN!
+exit /b 0
+
+rem Before a container is made here with no keys: an install older than this
+rem script kept its wallet in %APPDATA%\Satori\wallet (container satorineuron)
+:check_old_install
+set "HERE=!DATA_DIR!\wallet"
+set "KEYDIR=!HERE!"
+call :has_keys
+if defined HAS_KEYS exit /b 0
+if "!SATORI_NEW_WALLET!"=="1" exit /b 0
+if not defined APPDATA exit /b 0
+set "OLD=!APPDATA!\Satori\wallet"
+set "KEYDIR=!OLD!"
+call :has_keys
+if not defined HAS_KEYS exit /b 0
+set "AGAIN=!CMD!"
+if not "!INSTANCE!"=="1" set "AGAIN=!INSTANCE! !CMD!"
+if "!LOCAL_MODE!"=="true" set "AGAIN=local !AGAIN!"
+echo Error: !HERE! has no keys, but an older Satori neuron left a wallet in !OLD!.
+echo A neuron made here would start on a new, empty wallet, so nothing was changed.
+echo To use the old wallet, run these one at a time and stop if one fails.
+echo If Docker says there is no container satorineuron, go on.
+echo   docker stop satorineuron
+if exist "!HERE!\*.yaml*" echo   move "!HERE!" "!HERE!-aside-!RANDOM!!RANDOM!"
+if exist "!HERE!\*.yaml*" echo   mkdir "!HERE!"
+if not exist "!HERE!" echo   mkdir "!HERE!"
+echo   copy "!OLD!\*" "!HERE!"
+set "TARGET=!cd!"
+call :print_again
+echo To start with a new wallet instead, set SATORI_NEW_WALLET to 1 and run this again.
+exit /b 1
+
+rem The bare command makes a container only when there is none
+:check_create
+call :find_container
+if errorlevel 1 goto :cannot_look
+if defined FOUND exit /b 0
+call :check_folder
+if errorlevel 1 exit /b 1
+call :check_old_install
+if errorlevel 1 exit /b 1
 exit /b 0
 
 rem Before docker start: Docker makes a missing wallet folder again, empty, and
@@ -439,6 +483,8 @@ call :check_folder
 if errorlevel 1 exit /b 1
 call :check_wallet
 if errorlevel 1 exit /b 1
+call :check_old_install
+if errorlevel 1 exit /b 1
 echo Restarting Satori neuron %INSTANCE%...
 docker stop %CONTAINER_NAME% 2>nul
 docker rm %CONTAINER_NAME% 2>nul
@@ -466,6 +512,8 @@ docker ps --format "{{.Names}}" | findstr /r "^%CONTAINER_NAME%$" >nul 2>&1
 if %errorlevel% equ 0 goto :run_cli
 
 call :check_start
+if errorlevel 1 exit /b 1
+call :check_create
 if errorlevel 1 exit /b 1
 echo Satori neuron %INSTANCE% is not running. Starting on port %PORT%...
 
