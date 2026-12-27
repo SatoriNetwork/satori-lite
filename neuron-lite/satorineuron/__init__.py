@@ -22,5 +22,5 @@ logging.setup(
     stdoutAndFile=False
 )
 
-VERSION = 'v3.44-beta'
+VERSION = 'v3.43-beta'
 MOTTO = 'Let your workings remain a mystery, just show people the results.'
