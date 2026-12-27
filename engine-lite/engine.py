@@ -16,6 +16,7 @@ from satoriengine.veda.data import StreamForecast
 from satoriengine.veda.adapters import (
     ModelAdapter, StarterAdapter, XgbAdapter, XgbTreesAdapter, XgbChronosAdapter, ETSAdapter,
     TimesFmAdapter, ChronosAdapter, NeighboursAdapter, beatsLastValue)
+from satoriengine.veda.adapters.interface import CHECK_KEEP_ERROR
 from satoriengine.veda.adapters.ranges import changeRange, rangeAround
 from satoriengine.veda.priority import predicting
 from satoriengine.veda.storage import EngineStorageManager
@@ -237,8 +238,8 @@ class StreamModel:
     fallback: Union[XgbAdapter, None] = None
     # For a stream on Automatic: the adapter that beat the last value on its
     # past, one of AUTO_FIRST or, where the default model gives the last value,
-    # of AUTO_EXTRAS, and the horizon it did so at (_tryExtras). It forecasts
-    # then (_forecaster). Kept over a restart by its model file and its
+    # of AUTO_EXTRAS, and the horizon it did so at (_tryExtras), or one of those
+    # kept since (_mayStay). It forecasts then (_forecaster). Kept over a restart by its model file and its
     # _passedPath file.
     extra: Union[ModelAdapter, None] = None
     _extraHorizon: Union[int, None] = None
@@ -657,7 +658,7 @@ class StreamModel:
         return os.path.join(os.path.dirname(self.modelPath()), f'{adapter.__name__}.joblib')
 
     def _loadExtra(self) -> None:
-        """At a start: the extra that had passed at this stream's horizon,
+        """At a start: the extra in force at this stream's horizon,
         from its model file and its _passedPath file."""
         for adapter in (*AUTO_FIRST, *AUTO_EXTRAS):
             try:
@@ -710,10 +711,15 @@ class StreamModel:
         passes; it does not speak before its model is loaded (_usesExtra).
         False while one of AUTO_EXTRAS is still loading: the turn is tried
         again, and nothing is changed but the verdict of one of AUTO_FIRST
-        that just failed, which is dropped. One of AUTO_FIRST that takes other
-        streams is tried with inputs too (_withInputs), and its verdict with
-        inputs stands, unchecked, while it is fresh."""
-        found, tried = None, []
+        that just failed: what may stay of it takes its place, or none. One of
+        AUTO_FIRST that takes other streams is tried with inputs too
+        (_withInputs), and its verdict with inputs stands, unchecked, while it
+        is fresh and just after a start. Where
+        the turn would end with the last value, the extra in force is kept,
+        newly fitted, if it may stay (_mayStay)."""
+        found, tried, stay = None, [], None
+        # the extra in force, where it may stay: the default gives the last value
+        inForce = self.extra if lastValue and self._extraHorizon == horizon else None
         self._awaits, self._searchWaits = None, False
         for adapter in (*AUTO_FIRST, *(AUTO_EXTRAS if lastValue else ())):
             try:
@@ -724,19 +730,20 @@ class StreamModel:
                         self._awaits = adapter
                         continue
                     if type(self.extra) in AUTO_FIRST and type(self.extra).__name__ in tried:
-                        self._keepExtra(None, horizon)
+                        self._keepExtra(stay, horizon)
                     return False
                 tried.append(adapter.__name__)
                 kept = self.extra
                 if (adapter in AUTO_FIRST and type(kept) is adapter and getattr(kept, 'neighbours', None)
-                        and self._extraHorizon == horizon):
-                    fresh = self._fresh(kept.searched)
+                        and self._extraHorizon == horizon and (lastValue or not kept.stayed)):
+                    fresh = self._fresh(kept.searched) and not kept.stayed
                     if fresh or time.time() < self.inputsFrom:
                         self._searchWaits = not fresh
-                        found = kept
+                        found, stay = kept, kept if kept.stayed else None
                         break
                 model = adapter(uid=self.streamUuid)
                 model.fit(data=data, horizonSeconds=horizon)
+                candidate = None
                 if getattr(adapter, 'checksItself', False):
                     passed = model.model is not None and not model.belowFloor
                 else:
@@ -744,13 +751,18 @@ class StreamModel:
                     passed = beatsLastValue(checked, data, horizon)
                     model.missRange, model.checkError = checked.missRange, checked.checkError
                     if adapter in AUTO_FIRST and getattr(adapter, 'others', None) is not None:
-                        model, passed = self._withInputs(model, passed, data, horizon)
+                        model, passed, candidate = self._withInputs(model, passed, data, horizon, inForce)
+                    elif not passed and self._mayStay(model, inForce):
+                        candidate = model
             except Exception as e:
                 warning(f"{adapter.__name__} could not be tried for {self.streamUuid[:8]}: {e}")
                 continue
             if passed:
                 found = model
                 break
+            stay = stay or candidate
+        if found is None:
+            found = stay
         # With its model loaded it could be asked, so one that was not tried is
         # not for this stream any more (condition).
         notAsked = (
@@ -763,7 +775,10 @@ class StreamModel:
             info(
                 f"Stream {self.streamUuid[:8]}: "
                 + ("the default model gives the last value; " if lastValue else "")
-                + (f"{type(found).__name__} beat the last value on the stream's past and is used"
+                + ((f"{type(found).__name__} did not beat it clearly this time and is kept"
+                    f" (error {found.checkError:.2f} of the last value's)"
+                    if found is stay else
+                    f"{type(found).__name__} beat the last value on the stream's past and is used")
                    + (f", with {', '.join(u[:8] for u in found.neighbours)}" if getattr(found, 'neighbours', None) else "")
                    if found is not None else
                    (" and ".join(tried) or "no other model")
@@ -776,9 +791,27 @@ class StreamModel:
         """Whether a search for inputs at this time still counts."""
         return searched is not None and 0 <= time.time() - searched < CHRONOS_INPUTS_EVERY
 
-    def _withInputs(self, alone: ModelAdapter, passed: bool, data: pd.DataFrame, horizon: Union[int, None]) -> tuple:
+    @staticmethod
+    def _mayStay(model: ModelAdapter, inForce: Union[ModelAdapter, None]) -> bool:
+        """Whether a model that did not pass the check may be kept in place of
+        the last value: the adapter in force, its error now under
+        CHECK_KEEP_ERROR of the last value's. With inputs, the same ones;
+        without, where the one in force had none or had passed alone."""
+        if type(model) is not type(inForce) or model.checkError is None or not model.checkError < CHECK_KEEP_ERROR:
+            return False
+        names = set(getattr(model, 'neighbours', None) or ())
+        before = set(getattr(inForce, 'neighbours', None) or ())
+        if names:
+            return names == before
+        return not before or inForce.alone
+
+    def _withInputs(
+        self, alone: ModelAdapter, passed: bool, data: pd.DataFrame, horizon: Union[int, None],
+        inForce: Union[ModelAdapter, None],
+    ) -> tuple:
         """For one of AUTO_FIRST that takes other streams, just checked alone:
-        (the model, whether it passed). Once in CHRONOS_INPUTS_EVERY, a
+        (the model, whether it passed, what may stay where it did not or None:
+        of alone and with inputs, the lower error). Once in CHRONOS_INPUTS_EVERY, a
         NeighboursAdapter search says which streams to try, and the adapter
         with those is checked too: it is the model where it passed and either
         alone did not or its error is the lower one. Else alone is. Inputs
@@ -786,6 +819,7 @@ class StreamModel:
         with them is not the extra any more (another took its place while
         this one was loading, or it could not be asked for a turn)."""
         adapter, path = type(alone), self._extraPath(type(alone))
+        stay = None
         if self._searched is None:
             self._searched = {}
         searched, inputs = self._searched.get(horizon, (None, []))
@@ -812,19 +846,29 @@ class StreamModel:
                 joint = adapter(uid=self.streamUuid)
                 joint.neighbours = list(names)
                 checked = copy.deepcopy(joint)
-                if (beatsLastValue(checked, data, horizon)
-                        and (not passed or checked.checkError < alone.checkError)):
-                    joint.missRange, joint.checkError = checked.missRange, checked.checkError
-                    joint.aloneError, joint.alone = alone.checkError, passed
+                better = beatsLastValue(checked, data, horizon)
+                joint.missRange, joint.checkError = checked.missRange, checked.checkError
+                joint.aloneError = alone.checkError
+                if better and (not passed or joint.checkError < alone.checkError):
+                    joint.alone = passed
                     alone, passed, inputs = joint, True, joint.neighbours
+                elif not passed and self._mayStay(joint, inForce):
+                    joint.alone = inForce.alone     # whether alone had passed: one turn does not change it
+                    if not self._mayStay(alone, inForce) or joint.checkError < alone.checkError:
+                        stay, inputs = joint, joint.neighbours
         except Exception as e:
             warning(f"No inputs for {adapter.__name__} on {self.streamUuid[:8]}: {e}")
         if searched is not None:
             self._searched[horizon] = searched, inputs
         alone.searched, alone.horizon = searched, horizon
-        if not passed and searched is not None:
-            alone.save(path)        # no verdict: the file keeps when it was searched
-        return alone, passed
+        if not passed:
+            if stay is None and self._mayStay(alone, inForce):
+                stay = alone
+            if stay is not None:        # checked again at each turn (_tryExtras)
+                stay.stayed, stay.searched, stay.horizon = True, searched, horizon
+            if searched is not None:    # no verdict: the file keeps when it was searched
+                (alone if stay is None else stay).save(path)
+        return alone, passed, stay
 
     def _awaitedIsIn(self) -> bool:
         """Whether an adapter that was loading at the last check can be asked
@@ -841,7 +885,8 @@ class StreamModel:
 
     def _passedPath(self, adapter: type) -> str:
         """A file beside the model, there while the adapter passes the check
-        against the last value on this stream (_checkStable)."""
+        against the last value on this stream (_checkStable), or is kept as
+        the extra (_keepExtra)."""
         return os.path.join(os.path.dirname(self.modelPath()), f'{adapter.__name__}.passed')
 
     def _spansEnoughHorizons(self) -> bool:
@@ -1015,7 +1060,7 @@ class StreamModel:
         if isinstance(model, XgbAdapter):
             return type(model).__name__ if model.model is not None and not model.belowFloor else None
         if model is not None and model is self.extra:
-            return type(model).__name__      # it forecasts only while it passes (_usesExtra)
+            return type(model).__name__      # it forecasts only while it is the extra (_usesExtra)
         return None if getattr(model, 'checksItself', True) else type(model).__name__
 
     def _train(self):

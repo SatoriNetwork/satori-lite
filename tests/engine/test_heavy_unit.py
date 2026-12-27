@@ -18,6 +18,7 @@ from satoriengine.veda.adapters.xgboost import xgb as xgb_module
 from satoriengine.veda.adapters.xgboost.xgb import XgbAdapter, XgbTreesAdapter
 from satoriengine.veda.adapters.ets.ets_model import ETSAdapter
 from satoriengine.veda.adapters.interface import ModelAdapter, TrainingResult, stepsAhead, beatsLastValue
+from satoriengine.veda.adapters import interface as interface_module
 
 
 # ---------------------------------------------------------------------------
@@ -2080,6 +2081,130 @@ class TestAutomaticTriesTheExtras:
         assert free == [True, True] and type(m.extra) is self.First
 
 
+class TestAModelInForceIsKept:
+    """Where a turn would end with the last value (the default model gives it, and no adapter passed the check), the
+    model in force stays while its error is at most CHECK_KEEP_ERROR of the last value's."""
+
+    WALK = TestAutomaticTriesTheExtras.WALK
+    PATTERN = TestAutomaticTriesTheExtras.PATTERN
+    _model = TestAutomaticTriesTheExtras._model
+    _turned = TestAutomaticTriesTheExtras._turned
+    _restarted = TestAutomaticTriesTheExtras._restarted
+    _forecast = staticmethod(TestAutomaticTriesTheExtras._forecast)
+    _last = staticmethod(TestAutomaticTriesTheExtras._last)
+    MID = (interface_module.CHECK_MAX_ERROR + interface_module.CHECK_KEEP_ERROR) / 2
+    ABOVE = interface_module.CHECK_KEEP_ERROR + 0.02
+
+    @pytest.fixture(autouse=True)
+    def _two_extras(self, tmp_path, monkeypatch):
+        self.folder = tmp_path
+        self.First = type('First', (_Extra,), {'made': [], 'error': 0.5})
+        self.Second = type('Second', (_Extra,), {'made': [], 'gives': 8.0, 'error': self.ABOVE})
+        monkeypatch.setattr(StreamModel, 'modelPath', lambda m: str(tmp_path / f'{m.adapter.__name__}.joblib'))
+        monkeypatch.setattr(engine_module, 'AUTO_FIRST', [])
+        monkeypatch.setattr(engine_module, 'AUTO_EXTRAS', [self.First, self.Second])
+
+        def check(model, data, horizon):
+            model.checkError = type(model).error
+            return model.checkError <= interface_module.CHECK_MAX_ERROR
+        monkeypatch.setattr(engine_module, 'beatsLastValue', check)
+
+    @staticmethod
+    def _again(m):
+        m._turnDone = None
+        m._single_training_iteration()
+
+    @pytest.mark.parametrize('error', [MID, interface_module.CHECK_KEEP_ERROR - 0.001])
+    def test_it_is_kept_newly_fitted_and_the_log_says_so(self, monkeypatch, error):
+        m = self._turned()
+        first, said = m.extra, []
+        self.First.error = error
+        monkeypatch.setattr(engine_module, 'info', lambda text, **kwargs: said.append(text))
+        self._again(m)
+        assert m.extra is not first and m.extra.checkError == error
+        assert self._forecast(m) == 7.0 and len(self.Second.made) == 1
+        assert (self.folder / 'First.passed').read_text() == str(DAY)
+        line, = [text for text in said if 'the default model gives the last value' in text]
+        assert 'First did not beat it clearly this time and is kept' in line
+
+    @pytest.mark.parametrize('error', [interface_module.CHECK_KEEP_ERROR, ABOVE, float('nan'), None])
+    def test_above_the_limit_or_without_an_error_it_is_dropped(self, monkeypatch, error):
+        m = self._turned()
+        self.First.error = error
+        if error is None:           # no error to go by: the check could not be made
+            monkeypatch.setattr(engine_module, 'beatsLastValue', lambda model, data, horizon: False)
+        self._again(m)
+        assert m.extra is None and self._forecast(m) == self._last(m) and not list(self.folder.glob('*.passed'))
+
+    def test_one_that_was_not_in_force_is_not_taken(self):
+        self.First.error = self.MID
+        m = self._turned()
+        assert m.extra is None and self._forecast(m) == self._last(m)
+
+    def test_a_later_one_that_passes_takes_the_place(self):
+        m = self._turned()
+        self.First.error, self.Second.error = self.MID, 0.5
+        self._again(m)
+        assert self._forecast(m) == 8.0 and m.forecastsWith() == 'Second'
+        assert not (self.folder / 'First.passed').exists()
+
+    @pytest.mark.parametrize('error', [0.5, MID])
+    def test_an_earlier_one_takes_the_place_only_where_it_passes(self, error):
+        self.First.error, self.Second.error = self.ABOVE, 0.5
+        m = self._turned()
+        self.First.error, self.Second.error = error, self.MID
+        self._again(m)
+        assert m.forecastsWith() == ('First' if error == 0.5 else 'Second')
+
+    def test_at_another_horizon_it_is_not_kept(self):
+        m = self._turned()
+        self.First.error = self.MID
+        m.horizonSeconds = DAY // 2
+        self._again(m)
+        assert m.extra is None
+
+    def test_where_the_default_model_passed_it_is_dropped_as_before(self):
+        m = self._turned()
+        self.First.error = self.MID
+        m.data = _hourly(self.PATTERN)
+        self._again(m)
+        assert m.extra is None and m.forecastsWith() == 'XgbAdapter'
+
+    def test_after_a_restart_the_one_on_disk_is_kept(self):
+        m = self._turned()
+        self.First.error = self.MID
+        again = self._restarted(m)
+        self._again(again)
+        assert again.forecastsWith() == 'First' and self._forecast(again) == 7.0
+        assert (self.folder / 'First.passed').is_file()
+
+    def test_one_that_checks_itself_is_not_kept(self):
+        def fit(extra, data, horizonSeconds=None, **kwargs):
+            extra.model, extra.belowFloor, extra.checkError = object(), extra.below, extra.error
+            return TrainingResult(1, extra)
+        self.First.checksItself, self.First.below, self.First.fit = True, False, fit
+        m = self._turned()
+        assert m.forecastsWith() == 'First'
+        self.First.below, self.First.error = True, self.MID
+        self._again(m)
+        assert m.extra is None
+
+    def test_chronos_in_force_is_not_dropped_while_a_later_one_loads(self, monkeypatch):
+        monkeypatch.setattr(engine_module, 'AUTO_FIRST', [self.First])
+        monkeypatch.setattr(engine_module, 'AUTO_EXTRAS', [self.Second])
+        self.First.model = property(lambda extra: True, lambda extra, value: None)     # loaded
+        m = self._turned()
+        first = m.extra
+        self.First.error = self.MID
+        self.Second.readiness = classmethod(lambda cls: None)
+        self._again(m)
+        waits = m.extra
+        assert waits is not first and waits.checkError == self.MID and (self.folder / 'First.passed').is_file() and m._turnDone is None
+        self.Second.readiness = classmethod(lambda cls: True)
+        m._single_training_iteration()
+        assert m.extra is not waits and m.forecastsWith() == 'First' and m._turnDone is not None
+
+
 class TestChronosIsAskedFirst:
     """StreamModel on Automatic (chronos-first, 2026-12-26): the adapters of AUTO_FIRST are tried whatever the default
     model says, and one that beat the last value on the stream's past forecasts, over a default that passed too."""
@@ -2337,12 +2462,13 @@ class _Joint(_Extra):
     def __init__(self, **kwargs):
         super().__init__()
         self.neighbours, self.alone, self.searched, self.horizon, self.aloneError = [], True, None, None, None
+        self.stayed = False
 
     @classmethod
     def readiness(cls):
         return cls.ready
 
-    _KEPT = ('neighbours', 'alone', 'searched', 'horizon', 'aloneError', 'checkError')
+    _KEPT = ('neighbours', 'alone', 'searched', 'horizon', 'aloneError', 'checkError', 'stayed')
 
     def save(self, path, **kwargs):
         import joblib
@@ -2595,6 +2721,111 @@ class TestChronosWithInputs:
         m._keepExtra(None, DAY)                     # as a turn leaves it where chronos could not be tried
         self._again(m)
         assert self.checked == [(), ('b',)] and m.extra.neighbours == ['b'] and len(self.Search.made) == 1
+
+    # Where the turn would end with the last value, the model in force is kept while its error is at most the keep limit.
+    MID = property(lambda self: (interface_module.CHECK_MAX_ERROR + interface_module.CHECK_KEEP_ERROR) / 2)
+    ABOVE = property(lambda self: interface_module.CHECK_KEEP_ERROR + 0.02)
+
+    def test_the_same_inputs_are_kept_on_the_days_search(self):
+        m = self._turned()
+        first = m.extra
+        self.Chronos.errors = {(): self.ABOVE, ('b',): self.MID}
+        self._again(m, 24 * 3600)
+        assert self.checked == [(), ('b',)] and m.extra is not first and m.extra.neighbours == ['b']
+        assert m.forecastsWith() == 'Joint' and (self.folder / 'Joint.passed').is_file()
+        assert m.extra.checkError == self.MID and m.extra.searched == self.now[0]
+
+    def test_another_set_of_inputs_is_not_kept(self):
+        m = self._turned()
+        self.Chronos.others = staticmethod(lambda uid: {'b': None, 'c': None})
+        self.Chronos.errors = {(): self.ABOVE, ('c',): self.MID}
+        self.Search.found = ['c']
+        self._again(m, 24 * 3600)
+        assert self.checked == [(), ('c',)] and m.extra is None and not (self.folder / 'Joint.passed').exists()
+
+    @pytest.mark.parametrize('passedAlone', [True, False])
+    def test_alone_is_kept_in_place_of_inputs_only_where_it_had_passed_alone(self, passedAlone):
+        if not passedAlone:
+            self.Chronos.errors = {(): self.ABOVE, ('b',): 0.6}
+        m = self._turned()
+        assert m.extra.neighbours == ['b'] and m.extra.alone is passedAlone
+        self.Search.found = []
+        self.Chronos.errors = {(): self.MID}
+        self._again(m, 24 * 3600)
+        if passedAlone:
+            assert m.extra.neighbours == [] and m.forecastsWith() == 'Joint'
+        else:
+            assert m.extra is None
+
+    @pytest.mark.parametrize('lower', ['alone', 'inputs'])
+    def test_where_both_could_be_kept_the_lower_error_is(self, lower):
+        m = self._turned()
+        low, high = self.MID - 0.01, self.MID
+        self.Chronos.errors = {(): low, ('b',): high} if lower == 'alone' else {(): high, ('b',): low}
+        self._again(m, 24 * 3600)
+        assert m.extra.neighbours == ([] if lower == 'alone' else ['b']) and m.extra.checkError == low
+
+    def test_kept_inputs_are_checked_at_each_turn_that_day_over_a_restart_too(self):
+        m = self._turned()
+        self.Chronos.errors = {(): self.ABOVE, ('b',): self.MID}
+        self._again(m, 24 * 3600)
+        self._again(m)
+        assert self.checked == [(), ('b',)] and m.extra.neighbours == ['b']
+        again = self._restarted(m)
+        assert again.extra.neighbours == ['b'] and again.forecastsWith() == 'Joint'
+        self.Chronos.errors = {(): self.ABOVE, ('b',): self.ABOVE}
+        self._again(again)
+        assert self.checked == [(), ('b',)] and again.extra is None and len(self.Search.made) == 2
+
+    @pytest.mark.parametrize('passedAlone', [True, False])
+    def test_kept_inputs_wait_for_the_other_streams_after_a_restart(self, passedAlone):
+        """Just after a start its streams are not on hand yet: it stays, and has its turn when the wait is over."""
+        if not passedAlone:
+            self.Chronos.errors = {(): self.ABOVE, ('b',): 0.6}
+        m = self._turned()
+        self.Chronos.errors = {(): self.ABOVE, ('b',): self.MID}
+        self._again(m, 24 * 3600)
+        again = self._restarted(m)
+        others, self.Chronos.others = self.Chronos.others, staticmethod(lambda uid: {})
+        again.inputsFrom = self.now[0] + 1800
+        self._again(again, 60)
+        assert self.checked == [] and again.extra.neighbours == ['b'] and (self.folder / 'Joint.passed').is_file()
+        self.Chronos.others = others
+        self._again(again, 1800)
+        assert self.checked == [(), ('b',)] and again.extra.neighbours == ['b']
+
+    def test_kept_inputs_do_not_wait_over_a_default_model_that_passed(self):
+        m = self._turned()
+        self.Chronos.errors = {(): self.ABOVE, ('b',): self.MID}
+        self._again(m, 24 * 3600)
+        m.inputsFrom = self.now[0] + 1800
+        m._tryExtras(m.data, m.horizonSeconds, lastValue=False)
+        assert m.extra is None
+
+    def test_inputs_that_failed_do_not_forecast_while_a_later_one_loads(self, monkeypatch):
+        m = self._turned()
+        monkeypatch.setattr(engine_module, 'AUTO_EXTRAS', [type('Late', (_Extra,), {'readiness': classmethod(lambda cls: None)})])
+        self.Chronos.errors = {(): self.MID, ('b',): self.ABOVE}
+        self._again(m, 24 * 3600)
+        assert m._turnDone is None and m.extra.neighbours == [] and m.extra.checkError == self.MID
+
+    def test_one_bad_turn_alone_does_not_end_the_right_to_forecast_alone(self):
+        m = self._turned()
+        self.Chronos.errors = {(): self.ABOVE, ('b',): self.MID}
+        self._again(m, 24 * 3600)
+        assert m.extra.neighbours == ['b'] and m.extra.alone is True
+        self.Chronos.errors = {(): self.MID, ('b',): self.ABOVE}
+        self._again(m)
+        assert m.extra.neighbours == [] and m.forecastsWith() == 'Joint'
+
+    def test_kept_inputs_that_pass_again_stand_unchecked(self):
+        m = self._turned()
+        self.Chronos.errors = {(): self.ABOVE, ('b',): self.MID}
+        self._again(m, 24 * 3600)
+        self.Chronos.errors = {(): self.ABOVE, ('b',): 0.6}
+        self._again(m)
+        self._again(m)
+        assert self.checked == [] and m.extra.neighbours == ['b']
 
     def test_the_engine_hands_chronos_the_other_streams(self):
         chronos = pytest.importorskip('satoriengine.veda.adapters.chronos.chronos_adapter')

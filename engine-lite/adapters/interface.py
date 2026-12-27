@@ -19,13 +19,18 @@ def stepsAhead(data: pd.DataFrame, horizonSeconds: Optional[int]) -> int:
 
 
 # The check against the last value. A model's forecast is used on a stream
-# only if it beat repeating the last value on the stream's own past: over the
+# only if it beat repeating the last value on the stream's own past (or was in
+# force and is kept, CHECK_KEEP_ERROR): over the
 # newest half of its answered values, in CHECK_PERIODS parts, its error is at
 # most CHECK_MAX_ERROR of the last value's, and lower in CHECK_MIN_WINS of them.
 CHECK_MIN_ROWS = 400
 CHECK_PERIODS = 5
 CHECK_MAX_ERROR = 0.90           # 0.95 let lucky models through (tasks/todo.md, 2026-12-02)
 CHECK_MIN_WINS = 4
+# A model in force is kept, where the turn would end with the last value, while
+# its error is under this share of the last value's (StreamModel._mayStay): one
+# that only repeats the last value is not.
+CHECK_KEEP_ERROR = 1.00
 # For a model that does not check itself: the forecasts beatsLastValue makes,
 # and the most values one of them is made from (40 fits of ETS on 100,000
 # values took 14 s).

@@ -225,9 +225,12 @@ class ChronosAdapter(PretrainedAdapter):
         self.modelError: float = None
         # The uuids of the streams it reads beside its own, [] for none.
         self.neighbours: list = []
-        # Whether it beat the last value without them: with none of them left
+        # Whether it beat the last value without them when it passed: with none of them left
         # it forecasts alone only then.
         self.alone: bool = True
+        # Kept in force though it did not pass the check (StreamModel._mayStay):
+        # its inputs are then checked at each turn, however fresh the search.
+        self.stayed: bool = False
         # When inputs were last searched for (time.time()) and at what horizon.
         self.searched: Union[float, None] = None
         self.horizon: Union[int, None] = None
@@ -269,6 +272,7 @@ class ChronosAdapter(PretrainedAdapter):
         self.missRange = missRange or None
         if inputs:
             self.neighbours, self.alone = neighbours, bool(state.get('alone', True))
+            self.stayed = bool(state.get('stayed', False))
             self.searched, self.horizon = numbers['searched'], numbers['horizon']
             self.checkError, self.aloneError = numbers['error'], numbers['aloneError']
         return self
@@ -283,7 +287,7 @@ class ChronosAdapter(PretrainedAdapter):
             with open(modelpath, 'w') as kept:
                 json.dump({
                     'range': self.missRange, 'neighbours': self.neighbours, 'alone': self.alone,
-                    'searched': self.searched, 'horizon': self.horizon,
+                    'searched': self.searched, 'horizon': self.horizon, 'stayed': self.stayed,
                     'error': self.checkError, 'aloneError': self.aloneError}, kept)
             return True
         except OSError:

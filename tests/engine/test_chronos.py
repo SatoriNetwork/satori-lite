@@ -347,6 +347,16 @@ def test_the_inputs_of_a_verdict_are_saved_and_loaded_only_where_asked_for(chron
     assert chosen.neighbours == [] and chosen.alone is True and chosen.missRange == (-1.0, 2.0)
 
 
+def test_that_it_was_kept_without_passing_is_saved_and_none_is_so_from_an_older_file(chronos, tmp_path):
+    path = tmp_path / 'ChronosAdapter.joblib'
+    adapter = chronos.Adapter(uid='a')
+    adapter.neighbours, adapter.searched, adapter.horizon, adapter.stayed = ['b'], 1234.5, HOUR, True
+    assert adapter.save(str(path)) is True
+    assert chronos.Adapter(uid='a').load(str(path), inputs=True).stayed is True
+    path.write_text('{"range": [1, 2], "neighbours": ["b"], "searched": 5, "horizon": 3600}')
+    assert chronos.Adapter(uid='a').load(str(path), inputs=True).stayed is False
+
+
 def test_a_file_from_before_the_inputs_still_loads_and_a_bad_one_is_no_verdict(chronos, tmp_path):
     path = tmp_path / 'ChronosAdapter.joblib'
     for text, kept in (('[-1.0, 2.0]', (-1.0, 2.0)), ('', None)):

@@ -657,6 +657,7 @@
                                 <li>Asks a compact model trained beforehand on many other streams (Chronos) first, on a machine that can hold it, and uses it where it beats the last value on that stream's own history. Once a day it also tries giving Chronos up to 3 other streams this neuron holds, the ones that seem to go with this one, and keeps them where that does better on the same history</li>
                                 <li>Else learns a stream's daily pattern and uses it only where it has beaten the last value on that stream's own history</li>
                                 <li>Where the pattern has not, it tries in turn smoothing of this stream's own past values (ETS), the values of other streams as well as this one's (Related streams), and a model trained beforehand on many other streams (TimesFM, on a machine that can hold it), and uses the first that does</li>
+                                <li>A model in use is kept until it does no better than the last value or another one passes, so that a stream does not change models at every new value</li>
                                 <li>Light on CPU. Chronos loads only with 1 GB of memory free: a 150 MB download the first time, then about 350 MB of memory. TimesFM loads only with 4 GB of memory free: an 800 MB download the first time, then about 1.5 GB of memory</li>
                             </ul>
                             <div style="margin-top:0.6rem;padding-top:0.6rem;border-top:1px solid var(--border-color);font-size:0.74rem;color:var(--text-muted);">

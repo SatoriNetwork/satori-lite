@@ -324,7 +324,7 @@ looked up by the time it was observed:
 
 **The check against the last value.** At a day's distance many streams hold
 little to predict, and a model can lose to repeating the last value. So a
-model's forecast is used on a stream only where it beat the last value on that
+model's forecast comes into use on a stream only where it beat the last value on that
 stream's own past. One rule for every adapter (`adapters/interface.py`):
 
 - at least 400 values whose answer is known (`CHECK_MIN_ROWS`);
@@ -332,7 +332,7 @@ stream's own past. One rule for every adapter (`adapters/interface.py`):
   error is at most 0.90 of the last value's (`CHECK_MAX_ERROR`) and lower in at
   least 4 of the 5 (`CHECK_MIN_WINS`).
 
-Otherwise the forecast is the last value. The margin is there because answers
+Otherwise the forecast is the last value, or a model in force is kept (below). The margin is there because answers
 a day apart overlap, so a model can look better by luck. It is a safety check:
 it keeps a model from making a stream worse, it does not make a model better.
 
@@ -380,9 +380,24 @@ could not be asked (still loading, or too little memory) stays only while no
 other extra passes: one that does takes its place. It does not speak before the
 model is loaded. While one of `AUTO_EXTRAS` is loading the turn is tried again
 at the stream's next turn and nothing is changed, except that a Chronos verdict
-that just failed is dropped; the check of a chosen adapter waits the same way.
+that just failed is dropped, or what may stay of it (below) takes its place; the check of a chosen adapter waits the same way.
 An extra that raises while it forecasts gives way to the default model for that
 forecast.
+
+**A model in force is kept** (2026-12-27, `StreamModel._mayStay`). The check
+looks at 40 past forecasts, and each new value moves which 40, so the error of a
+model near 0.90 goes over and under it from turn to turn. Where a turn would end
+with the last value (the default model gives it and nothing passed), Chronos, ETS
+or TimesFM stays if it was in force at this horizon and its new error is under
+the last value's (`CHECK_KEEP_ERROR`, 1.00). To get in it must pass the check as
+before, and any model that passes takes its place. With inputs only the same
+inputs are kept, and they are then checked at each turn, not once a day.
+Measured with Chronos alone, on the later half of the values, beside the check
+alone: on 55 daily streams the error over the last value's went from 0.690 to
+0.670 and on 160 others from 0.685 to 0.658, with 80% and 64% fewer changes of
+model; on 96 random walks and 20 currencies it was level. With ETS on the newest
+220 values of the same streams, the check of a short stream: 0.975 to 0.951 and
+0.974 to 0.968, and level on the walks and currencies.
 
 **No choice of adapter.** Every stream is on "Automatic" (`auto`, the default model above and what it tries beside it).
 The page's choice was taken out on 2026-12-20: a chosen adapter left the neuron without the other models, the inputs
@@ -572,7 +587,8 @@ in 24 h (`CHRONOS_INPUTS_EVERY`), whatever the search gives; it was measured at
 once a week. Where the search is in use, Chronos is checked again with the up to
 3 streams it found in one group, and that is used where it beats the last value
 and its error is under that of Chronos alone (or Chronos alone did not pass).
-While such a verdict is fresh the turn does not check Chronos again; without one
+While such a verdict is fresh (and it passed: one that was only kept is checked
+at each turn) the turn does not check Chronos again; without one
 Chronos alone is checked each turn. Inputs that did better are checked again the
 same day, with no new search, where another model took Chronos' place meanwhile.
 For 30 minutes after a start (`CHRONOS_INPUTS_WAIT`) no search is made and a kept
