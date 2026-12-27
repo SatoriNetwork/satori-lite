@@ -343,6 +343,66 @@ it keeps a model from making a stream worse, it does not make a model better.
 | `StarterAdapter` | It is the last value |
 | Chronos, ETS, TimesFM, any other (`checksItself` is False) | By the engine after each training turn (`StreamModel._checkStable`, `beatsLastValue`): 40 forecasts from the past, each from only the values up to its own (the last 5000 of them). It runs on a copy and outside the stream's lock, so a prediction never waits for it. The verdict (`_passedCheck`) is kept over a restart by a file beside the model (`<Adapter>.passed`) |
 
+**Chronos is asked once more, by a record of its past forecasts**
+(`adapters/record.py`, `StreamModel._byRecord`). The check above comes first.
+Chronos is trained beforehand, so a forecast it made of the past never changes:
+each one is kept, and a check can rest on up to 400 of them instead of 40 made
+anew. It is asked on "Automatic" only, and only where the stream would be given
+the last value: the default model gives it, neither Chronos (with inputs or
+without) nor any of `AUTO_EXTRAS` passed, and no model in force is kept (below,
+which gives the order). While one of `AUTO_EXTRAS` is still loading it is not
+asked where a verdict in force at this horizon stands. The record
+reads the stream alone, with no inputs. It is made only where it is asked, so
+another stream makes no forecasts for it. A Chronos named by `SATORI_ADAPTER` is
+checked by the check above alone.
+
+- **Which rows.** Every row, where the horizon is at most 4 median gaps of the
+  stream's newest 200 values (how often it comes now) or there is none; else the first row of each quarter of the horizon,
+  by the clock (UTC), so the rows stay the same as values come. So there are
+  k = 1 to 4 rows a horizon. A row needs at least 200 values up to and with it
+  (`RECORD_MIN_VALUES`): a forecast from a handful says nothing of the live one,
+  made from 450 or more. Rows with fewer are neither made nor judged.
+- **Making.** A check makes every forecast the record lacks, up to 400, the
+  newest first, in one `predictMany`, each from the values up to its row (the
+  last 5000). One whose times or values have changed since (a late value, a
+  correction, older history that arrives) is made again. Times are whole
+  seconds, as the store keeps them, so an entry still fits after a restart.
+  Nothing is made while the model is not loaded.
+- **Verdict.** Judged are the newest max(200, 100 x k) answered rows. The error
+  there must be at most this share of the last value's:
+
+  | Forecasts | Horizons they cover | Error at most |
+  |---|---|---|
+  | 200 or more | 100 or more | 0.97 |
+  | 100 or more | 50 or more | 0.95 |
+  | 40 or more | 20 or more | 0.90 |
+
+  The horizons covered are forecasts / k, and no more than the time from the
+  first judged row to the last plus one horizon, in horizons (with no horizon,
+  the number of forecasts). Under the table's last line, or where the last
+  value made no error or a forecast is not a number, it is not used. No periods are counted. Horizons
+  count because answers that overlap let a model through by luck. The range and
+  `checkError` come from the same forecasts.
+- **Only while the stream moves** (`record.moves`). The record says nothing of
+  a stream that has come to stand still, so at every forecast a pass by it is
+  held against the data the forecast is made from. Of the rows judged (the same
+  ones as above), a row's change is its answer less its own value, without the
+  sign. The stream moves where the mean change of the newest 3 x k of them
+  (`STILL_HORIZONS`) is at least 0.5 (`STILL_SHARE`) of the mean change of them
+  all, and that mean is above 0. While it does not move, with no such rows, or
+  where this cannot be told, the last value is given. It takes a few
+  milliseconds on 5000 hourly rows. A pass by the check above is not held to it.
+- **The file.** `ChronosAdapter.record` beside the model, written whole or not
+  at all, with the horizon and the weights' hash inside: another of either
+  empties it, and so does a file that cannot be read. It also says whether
+  Chronos passed by it, and its range then.
+- **The pass** has its own place (`StreamModel.recordPass`), apart from the
+  extra in force and its files. It speaks only where the extra does not, the
+  default model gives the last value, at the horizon it passed at, and while
+  the stream moves (`_usesRecord`), after a restart too. A turn that finds
+  another model, or whose record does not pass, takes it away; one that could
+  not ask Chronos (still loading, or too little memory) leaves it.
+
 Where such an adapter has not passed, the stream's forecast is the default
 model's (`StreamModel.fallback`, `_forecaster`): an `XgbAdapter` trained in the
 same turn and saved as the stream's `XgbAdapter.joblib`. It gives the last value
@@ -368,7 +428,8 @@ last value on the stream's past (its own check, or `beatsLastValue` on a copy):
 The one that passes forecasts (`StreamModel.extra`, `_forecaster`), at the
 horizon it passed at only: one of `AUTO_FIRST` over a default model that passed
 too, once its model is loaded. With none, the default model's forecast stands
-(the last value where it did not pass). The order is fixed and it is the first
+(the last value where it did not pass, or Chronos where it passed by its record,
+above). The order is fixed and it is the first
 that passes, not the lowest error: the adapters' errors are measured on
 different forecasts. It is kept over a restart by its own model file and its
 `<Adapter>.passed` file, which holds the horizon. A stream with an adapter named
@@ -392,6 +453,10 @@ or TimesFM stays if it was in force at this horizon and its new error is under
 the last value's (`CHECK_KEEP_ERROR`, 1.00). To get in it must pass the check as
 before, and any model that passes takes its place. With inputs only the same
 inputs are kept, and they are then checked at each turn, not once a day.
+So a turn that would end with the last value takes, in this order: what passed
+the check, else what is kept, else Chronos by its record (above). A pass by the
+record is not a model in force, so it is never kept without its record. The
+record changes only forecasts that would have been the last value.
 Measured with Chronos alone, on the later half of the values, beside the check
 alone: on 55 daily streams the error over the last value's went from 0.690 to
 0.670 and on 160 others from 0.685 to 0.658, with 80% and 64% fewer changes of
@@ -578,7 +643,10 @@ asks `ChronosAdapter.readiness()`, after a random wait of up to 60 s, on a
 machine with 1 GB of free memory, counted as for TimesFM. A load adds about
 330 MB, 3 s on one core; a forecast takes 80 ms and a check (40 forecasts)
 2.4 s on one core. A trial check over 15 s turns it off until the next start,
-and a load that failed is not tried again for an hour.
+and a load that failed is not tried again for an hour. A record that is asked
+makes only what it lacks: the first time up to 400 forecasts (about 24 s on one
+core at the rate of the 40), after that one for each new record row. No lock is
+held meanwhile, and it steps aside for predictions between batches.
 
 **Chronos with other streams** (chronos-with-inputs, 2026-12-26,
 `StreamModel._withInputs`). On "Automatic", a stream with a horizon on a neuron

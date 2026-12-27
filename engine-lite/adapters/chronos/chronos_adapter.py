@@ -67,6 +67,9 @@ class ChronosAdapter(PretrainedAdapter):
     # The one loaded model: an onnxruntime session, which may be run by several
     # threads at once.
     _shared_model = None
+    # A record of its past forecasts, made by these weights, can be asked (record.py).
+    keepsRecord = True
+    weightsId = CHRONOS_SHA256
     # Loading: the thread, whether this machine proved too slow (until the
     # next start), and when a load may next be tried after one that failed.
     _stateLock = Lock()

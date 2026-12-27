@@ -18,6 +18,7 @@ from satoriengine.veda.adapters import (
     TimesFmAdapter, ChronosAdapter, NeighboursAdapter, beatsLastValue)
 from satoriengine.veda.adapters.interface import CHECK_KEEP_ERROR
 from satoriengine.veda.adapters.ranges import changeRange, rangeAround
+from satoriengine.veda.adapters.record import Record, moves, recordBeatsLastValue
 from satoriengine.veda.priority import predicting
 from satoriengine.veda.storage import EngineStorageManager
 
@@ -47,7 +48,9 @@ AUTO_ADAPTERS = [XgbAdapter, StarterAdapter]
 # a default model that passed too. Chronos (a model trained beforehand on many
 # other series) did better on the streams tried than the engine without it
 # (tasks/research-2026-12-24). It takes other streams as inputs where that
-# does better on the stream's past (StreamModel._withInputs).
+# does better on the stream's past (StreamModel._withInputs). Where a stream
+# would else be given the last value, it is asked once more, by the record of
+# its past forecasts (StreamModel._byRecord).
 AUTO_FIRST = [a for a in (ChronosAdapter,) if a is not None]
 
 # What a stream on Automatic tries next, in this order, where its default model
@@ -243,8 +246,14 @@ class StreamModel:
     # _passedPath file.
     extra: Union[ModelAdapter, None] = None
     _extraHorizon: Union[int, None] = None
-    # The extra raised at the last forecast, so the default model gave that one
-    # (_runForecast).
+    # The one of AUTO_FIRST that failed the check and passed by its longer
+    # record instead (_byRecord), and the horizon it did so at. It forecasts
+    # only where the extra does not, the default model gives the last value and
+    # the stream moves (_usesRecord). Kept over a restart in its record's file.
+    recordPass: Union[ModelAdapter, None] = None
+    _recordHorizon: Union[int, None] = None
+    # The extra, or the record's pass, raised at the last forecast, so the
+    # default model gave that one (_runForecast).
     _extraRaised: bool = False
     # The one of AUTO_FIRST that was still loading at the last check: the
     # stream has one more turn once it is in (_awaitedIsIn).
@@ -257,6 +266,9 @@ class StreamModel:
     # search waits for that: it has one more turn then (_awaitedIsIn).
     inputsFrom: float = 0.0
     _searchWaits: bool = False
+    # {(adapter, horizon): Record} of those asked by one (_byRecord), each
+    # loaded at its first use.
+    _records: Union[dict, None] = None
     # The range of the chosen adapter's misses in its check (_checkStable), for
     # one that does not check itself: each training makes it a new model.
     _checkedRange: Union[tuple, None] = None
@@ -476,7 +488,8 @@ class StreamModel:
             misses = None
             if self.forecastsWith() is not None:
                 model = self._forecaster(self.stable)
-                misses = model.missRange if model.checksItself or model is self.extra else self._checkedRange
+                misses = (model.missRange if model.checksItself or model is self.extra or model is self.recordPass
+                          else self._checkedRange)
                 if getattr(model, 'horizonSeconds', self.horizonSeconds) != self.horizonSeconds:
                     misses = None       # it gives the last value there
             low, high = rangeAround(forecast, misses or changeRange(self.data, self.horizonSeconds)) or (None, None)
@@ -556,7 +569,7 @@ class StreamModel:
             forecast = forecaster.predict(
                 data=self.data, horizonSeconds=self.horizonSeconds)
         except Exception as e:
-            if forecaster is not self.extra:
+            if forecaster is not self.extra and forecaster is not self.recordPass:
                 raise
             warning(f"{type(forecaster).__name__} could not forecast for {self.streamUuid[:8]}, the default model does: {e}")
             self._extraRaised = True
@@ -619,6 +632,8 @@ class StreamModel:
         value (_checkStable); until then the default model does (fallback)."""
         if self._usesExtra(model):
             return self.extra
+        if self._usesRecord(model):
+            return self.recordPass
         if getattr(model, 'checksItself', False) or self._passedCheck is type(model):
             return model
         return self.fallback or StarterAdapter()
@@ -652,6 +667,30 @@ class StreamModel:
             return self.extra.model is not None
         return self._givesLastValue(model)
 
+    def _usesRecord(self, model: ModelAdapter) -> bool:
+        """Whether the record's pass forecasts in place of a default model the
+        extra did not take the place of: on Automatic, where the default gives
+        the last value, at the horizon it passed at, once its model is loaded
+        and while the stream moves (_moves)."""
+        return (
+            self.recordPass is not None
+            and not self._extraRaised
+            and self._recordHorizon == self.horizonSeconds
+            and type(model) is XgbAdapter
+            and self._automatic()
+            and self._givesLastValue(model)
+            and self.recordPass.model is not None
+            and self._moves())
+
+    def _moves(self) -> bool:
+        """Whether the stream moves at this horizon, by the values the forecast
+        is made from (record.moves). Where that cannot be told, no."""
+        try:
+            return moves(self.data, self.horizonSeconds)
+        except Exception as e:
+            warning(f"Could not tell whether {self.streamUuid[:8]} moves: {e}")
+            return False
+
     def _extraPath(self, adapter: type) -> str:
         """The model file of an extra for this stream, the one
         modelPath gives when it is the stream's adapter."""
@@ -659,7 +698,9 @@ class StreamModel:
 
     def _loadExtra(self) -> None:
         """At a start: the extra in force at this stream's horizon,
-        from its model file and its _passedPath file."""
+        from its model file and its _passedPath file. And the record's pass,
+        from its record's file."""
+        self._loadRecordPass()
         for adapter in (*AUTO_FIRST, *AUTO_EXTRAS):
             try:
                 with open(self._passedPath(adapter)) as passed:
@@ -716,8 +757,10 @@ class StreamModel:
         (_withInputs), and its verdict with inputs stands, unchecked, while it
         is fresh and just after a start. Where
         the turn would end with the last value, the extra in force is kept,
-        newly fitted, if it may stay (_mayStay)."""
-        found, tried, stay = None, [], None
+        newly fitted, if it may stay (_mayStay). Only where nothing passed and
+        nothing stays is the record of the one of AUTO_FIRST that failed asked
+        (_byRecord): its pass is not the extra and changes nothing about it."""
+        found, tried, stay, failed = None, [], None, None
         # the extra in force, where it may stay: the default gives the last value
         inForce = self.extra if lastValue and self._extraHorizon == horizon else None
         self._awaits, self._searchWaits = None, False
@@ -731,6 +774,9 @@ class StreamModel:
                         continue
                     if type(self.extra) in AUTO_FIRST and type(self.extra).__name__ in tried:
                         self._keepExtra(stay, horizon)
+                    if any(a.__name__ in tried for a in AUTO_FIRST):
+                        inForce = self.extra is not None and self._extraHorizon == horizon
+                        self._byRecord(None if inForce else failed, data, horizon)
                     return False
                 tried.append(adapter.__name__)
                 kept = self.extra
@@ -761,6 +807,8 @@ class StreamModel:
                 found = model
                 break
             stay = stay or candidate
+            if adapter in AUTO_FIRST:
+                failed = model
         if found is None:
             found = stay
         # With its model loaded it could be asked, so one that was not tried is
@@ -771,7 +819,13 @@ class StreamModel:
             and (self.extra.model is None or self._awaits is type(self.extra)))
         if found is not None or not notAsked:
             self._keepExtra(found, horizon)
-        if found is not None or lastValue:
+        # the same for the record's pass: left where it could not be asked
+        unasked = (
+            self.recordPass is not None and type(self.recordPass).__name__ not in tried
+            and (self.recordPass.model is None or self._awaits is type(self.recordPass)))
+        passed = (found is not None or not unasked) and self._byRecord(
+            failed if found is None and lastValue else None, data, horizon)
+        if found is not None or lastValue and not passed:
             info(
                 f"Stream {self.streamUuid[:8]}: "
                 + ("the default model gives the last value; " if lastValue else "")
@@ -785,6 +839,79 @@ class StreamModel:
                    + " did not beat it on the stream's past, the last value is used"),
                 color='green')
         return True
+
+    def _recordOf(self, adapter: type, horizon: Union[int, None]) -> tuple:
+        """(the record of the adapter at this horizon, loaded at its first use,
+        and its file beside the model)."""
+        if self._records is None:
+            self._records = {}
+        path = os.path.join(os.path.dirname(self.modelPath()), f'{adapter.__name__}.record')
+        record = self._records.get((adapter, horizon))
+        if record is None:
+            record = self._records[(adapter, horizon)] = Record.load(path, horizon, adapter.weightsId)
+        return record, path
+
+    def _byRecord(self, model: Union[ModelAdapter, None], data: pd.DataFrame, horizon: Union[int, None]) -> bool:
+        """A turn's say on the record's pass. The record of its past forecasts
+        is asked of a model that failed today's check (recordBeatsLastValue),
+        for one that keeps a record (keepsRecord), which is then left with the
+        record's missRange and checkError: it is the pass where it passes, and
+        the record's file says so. With None, or no pass, there is none. The
+        file is written only here and in _dropRecordPass. Outside the lock, as
+        the check is."""
+        if horizon != self._recordHorizon:
+            self._dropRecordPass()      # first: a file holds one horizon
+        passed, adapter = False, type(model)
+        if getattr(adapter, 'keepsRecord', False):
+            try:
+                record, path = self._recordOf(adapter, horizon)
+                passed = recordBeatsLastValue(model, data, horizon, record)
+                if record.changed or passed or record.passed is not None:
+                    record.passed = list(model.missRange or ()) if passed else None
+                    if not record.save(path):
+                        warning(f"Could not keep the record of {adapter.__name__} for {self.streamUuid[:8]}")
+            except Exception as e:
+                warning(f"No record of {adapter.__name__} for {self.streamUuid[:8]}: {e}")
+                passed = False
+        if not passed:
+            self._dropRecordPass()
+            return False
+        with self._modelLock:
+            self.recordPass, self._recordHorizon, self._extraRaised = model, horizon, False
+        info(
+            f"Stream {self.streamUuid[:8]}: {adapter.__name__} passed by its longer record, used while the stream moves",
+            color='green')
+        return True
+
+    def _dropRecordPass(self) -> None:
+        """There is no pass by the record any more, in its file either."""
+        if self.recordPass is None:
+            return
+        with self._modelLock:
+            adapter, self.recordPass = type(self.recordPass), None
+        try:
+            record, path = self._recordOf(adapter, self._recordHorizon)
+            if record.passed is not None:
+                record.passed = None
+                record.save(path)
+        except Exception as e:
+            warning(f"Could not keep the record of {adapter.__name__} for {self.streamUuid[:8]}: {e}")
+
+    def _loadRecordPass(self) -> None:
+        """At a start: the pass its record's file holds at this stream's horizon."""
+        for adapter in AUTO_FIRST:
+            if not getattr(adapter, 'keepsRecord', False):
+                continue
+            try:
+                record, _ = self._recordOf(adapter, self.horizonSeconds)
+                if record.passed is None:
+                    continue
+                model = adapter(uid=self.streamUuid)
+                model.missRange = tuple(record.passed) or None
+            except Exception:
+                continue
+            self.recordPass, self._recordHorizon = model, self.horizonSeconds
+            adapter.readiness()     # as the extra's: it starts to load now
 
     @staticmethod
     def _fresh(searched: Union[float, None]) -> bool:
@@ -1059,8 +1186,8 @@ class StreamModel:
         model = None if stable is None else self._forecaster(stable)
         if isinstance(model, XgbAdapter):
             return type(model).__name__ if model.model is not None and not model.belowFloor else None
-        if model is not None and model is self.extra:
-            return type(model).__name__      # it forecasts only while it is the extra (_usesExtra)
+        if model is not None and (model is self.extra or model is self.recordPass):
+            return type(model).__name__      # it forecasts only while it is one of them (_forecaster)
         return None if getattr(model, 'checksItself', True) else type(model).__name__
 
     def _train(self):

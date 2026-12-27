@@ -147,6 +147,13 @@ class ModelAdapter:
     # (zero-shot): its forecasts are the same asked in one call, which the
     # check of a short stream then does (beatsLastValue).
     fitsAnew: bool = True
+    # Its forecasts of the past never change (a model trained beforehand), so
+    # where it failed beatsLastValue and the stream would be given the last
+    # value, the engine asks a record of them (record.recordBeatsLastValue); a
+    # pass by it speaks only while the stream moves (record.moves).
+    # weightsId says which weights made them: a record of others is empty.
+    keepsRecord: bool = False
+    weightsId: str = ''
     # How far its forecasts missed in its check, as the 10% and 90% point
     # (ranges.py). None before a check. Saved with the model: a stream with a
     # value a day is forecast after a restart before it is checked again.

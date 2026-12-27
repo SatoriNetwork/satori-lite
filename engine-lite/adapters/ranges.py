@@ -3,8 +3,8 @@
 It is made of misses: how far forecasts like this one were from the truth on
 the stream's own past, each made from only the values before it. The range is
 the forecast plus the 10% and the 90% point of them. A model's misses are
-those of its check against the last value (beatsLastValue, XgbAdapter._check,
-NeighboursAdapter's _checked). The last value's are the stream's changes over
+those of its check against the last value (beatsLastValue,
+recordBeatsLastValue, XgbAdapter._check, NeighboursAdapter's _checked). The last value's are the stream's changes over
 the horizon, so a stream no model forecasts has an honest range too.
 """
 from typing import Optional
