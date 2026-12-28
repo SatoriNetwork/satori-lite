@@ -49,11 +49,77 @@ class DummyWalletManager:
     wallet = DummyWallet()
 
 
-def test_public_strfry_conf_has_open_write():
+def test_public_strfry_conf_listens_on_the_public_port():
     manager = LocalRelayManager(DummyStartup())
     conf = manager._render_strfry_conf('public', 'Relay', 'Desc')
-    assert 'plugin = ""' in conf
     assert 'port = 7777' in conf
+
+
+# ── The public relay stores Satori's events only ─────────────────────
+
+# What Satori's programs write to a relay. 34600-34610 and 25050: satorilib's satori_nostr.models; 10002: a neuron's
+# relay list; 34620-34624: Satori GO's notes.
+SATORI_KINDS = (10002, 25050, 34600, 34601, 34602, 34603, 34609, 34610, 34620, 34621, 34622, 34623, 34624)
+
+
+def _public_relay(tmp_path, monkeypatch):
+    """The plugin the public relay's conf names, as the manager writes it, and a way to feed it lines as strfry does:
+    one process, a line a request. Returns its answers."""
+    monkeypatch.setattr(LocalRelayManager, '_mode_dir', lambda self, mode: tmp_path / mode)
+    LocalRelayManager(DummyStartup())._write_mode_assets('public')
+    conf = (tmp_path / 'public' / 'strfry.conf').read_text()
+    plugin = re.search(r'plugin = "(.+)"', conf).group(1)
+    assert plugin == str(tmp_path / 'public' / 'write-policy.py')
+    assert os.access(plugin, os.X_OK)
+
+    def feed(*lines):
+        ran = subprocess.run([plugin], input=''.join(line + '\n' for line in lines),
+                             capture_output=True, text=True, timeout=30)
+        assert ran.returncode == 0, ran.stderr
+        return [json.loads(answer) for answer in ran.stdout.splitlines()]
+    return feed
+
+
+def _new(event_id, kind, source='IP4', pubkey='0' * 64):
+    event = {'id': event_id, 'pubkey': pubkey, 'kind': kind, 'tags': [['d', 'a-stream']]}
+    return json.dumps({'type': 'new', 'event': event, 'sourceType': source})
+
+
+def test_the_public_relay_takes_a_strangers_event_of_each_satori_kind(tmp_path, monkeypatch):
+    feed = _public_relay(tmp_path, monkeypatch)
+    answers = feed(*(_new(str(kind), kind) for kind in SATORI_KINDS))
+    assert answers == [{'id': str(kind), 'action': 'accept'} for kind in SATORI_KINDS]
+
+
+def test_every_kind_satorilib_names_is_one_the_public_relay_takes(tmp_path, monkeypatch):
+    """A kind added to satorilib and not to the policy would be refused on every public relay."""
+    from satorilib.satori_nostr import models
+    named = {value for name, value in vars(models).items() if name.startswith('KIND_')}
+    assert named and named <= set(SATORI_KINDS)
+
+
+def test_the_public_relay_refuses_every_other_kind_and_says_why(tmp_path, monkeypatch):
+    feed = _public_relay(tmp_path, monkeypatch)
+    kinds = (0, 1, 3, 4, 5, 6, 7, 1059, 27235, 30023, 30078, 34599, 34604, 34625)
+    answers = feed(*(_new(str(kind), kind) for kind in kinds))
+    assert answers == [{'id': str(kind), 'action': 'reject',
+                        'msg': f'blocked: this relay stores only Satori Network events, not kind {kind}'}
+                       for kind in kinds]
+
+
+def test_no_key_and_no_source_gets_another_kind_into_the_public_relay(tmp_path, monkeypatch):
+    feed = _public_relay(tmp_path, monkeypatch)
+    answers = feed(*(_new(source, 1, source=source) for source in ('IP6', 'Stream', 'Import', 'Sync')),
+                   _new('owner', 1, pubkey=DummyStartup.nostrPubkey))
+    assert [answer['action'] for answer in answers] == ['reject'] * 5
+
+
+def test_a_line_the_public_policy_cannot_read_lets_nothing_in_and_stops_nothing(tmp_path, monkeypatch):
+    feed = _public_relay(tmp_path, monkeypatch)
+    answers = feed('not json', '[1, 2]', '{"type": "new"}', '{"type": "new", "event": {"kind": 34601}}',
+                   _new('no-kind', None), _new('text', '34601'), _new('list', [34601]), _new('next', 34601))
+    assert [(answer['id'], answer['action']) for answer in answers] == [
+        ('no-kind', 'reject'), ('text', 'reject'), ('list', 'reject'), ('next', 'accept')]
 
 
 def test_private_relay_runs_the_policy_written_beside_its_conf(tmp_path, monkeypatch):
