@@ -385,6 +385,7 @@ def loop_of(neuron, calls):
     neuron._networkConnectedRelays = note('_networkConnectedRelays', [])
     neuron._networkCreateMarket = lambda: None
     neuron._dataSourceTasks = {}
+    neuron.localRelay = SimpleNamespace(public_url=lambda: None)  # no relay of its own
 
 
 async def one_pass(neuron, calls):

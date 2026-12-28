@@ -438,14 +438,17 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 if fetch_task is None or fetch_task.done():
                     fetch_task = asyncio.create_task(
                         self._networkDataSourceManager())
-                # Daily, and whenever the relays that answer change: a relay
+                # Daily, and whenever the relays listed change: a relay
                 # added since the last list is how central finds it.
-                connected = await self._networkConnectedRelays()
+                listed = await self._networkConnectedRelays()
+                own = self.localRelay.public_url()  # not dialed
+                if own and own not in listed:
+                    listed.append(own)
                 if (time.monotonic() >= next_relay_publish_at
-                        or set(connected) != published_relays):
+                        or set(listed) != published_relays):
                     try:
-                        await self._networkPublishRelayList(connected)
-                        published_relays = set(connected)
+                        await self._networkPublishRelayList(listed)
+                        published_relays = set(listed)
                     except Exception as e:
                         logging.error(f'NIP-65 relay list publish error: {e}')
                     next_relay_publish_at = time.monotonic() + 86400

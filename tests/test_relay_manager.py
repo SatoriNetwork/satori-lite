@@ -1,14 +1,19 @@
 """The neuron's local relay: the files its embedded strfry runs on, and the
 settings page that shows its state."""
+import asyncio
 import json
 import os
 import re
 import subprocess
 import urllib.request
 import pytest
+from unittest import mock
 from unittest.mock import patch
 
 from satorineuron.relay_manager import LocalRelayManager
+from tests.test_direct_links import end, keys, loop_of, neuron  # noqa: F401  (keys and neuron are fixtures)
+from tests.test_direct_links_page import needs_node, run
+from tests.test_network_pipeline import harness  # noqa: F401  (a fixture)
 from web import routes
 from web.app import create_app
 
@@ -395,3 +400,192 @@ def test_delete_events_that_fails_says_so(tmp_path, monkeypatch):
     monkeypatch.setattr('satorineuron.relay_manager.DEFAULT_STRFRY_BIN', str(tmp_path / 'none'))
     with pytest.raises(RuntimeError, match='strfry'):
         manager.delete_events({'aa'})
+
+
+# ── Its own public relay is in the neuron's list without being dialled ──
+# Behind a host firewall or NAT a neuron cannot open its own published port while everyone else can: listing only what it
+# had connected to, it left its own relay out, and nothing looked wrong.
+
+HOST = '203.0.113.10'
+OWN = f'ws://{HOST}:7777'
+OTHER = 'ws://relay.example:7777'
+
+
+@pytest.fixture
+def relay_of(tmp_path, monkeypatch):
+    """A manager with this config, and a real process standing in for each relay that runs (`dead`: one that has exited)."""
+    started = []
+
+    def make(mode='public', host=HOST, alive=('public',), dead=()):
+        monkeypatch.setattr('satorineuron.relay_manager.config.get', lambda *a, **k: {
+            'nostr relay mode': mode, 'nostr relay enabled': mode != 'off', 'nostr relay public host': host})
+        manager, children = _alive_pid(tmp_path, monkeypatch, *alive, dead=dead)
+        started.extend(children)
+        return manager
+    yield make
+    for child in started:
+        child.kill()
+        child.wait()
+
+
+def test_a_public_relay_with_a_host_that_runs_has_a_public_url(relay_of):
+    assert relay_of().public_url() == OWN
+
+
+def test_the_public_url_has_the_port_this_container_publishes(relay_of, monkeypatch):
+    monkeypatch.setenv('SATORI_RELAY_PUBLIC_PORT', '7801')
+    assert relay_of(host='relay.example.org').public_url() == 'ws://relay.example.org:7801'
+
+
+@pytest.mark.parametrize('how', [
+    {'mode': 'off'},
+    {'mode': 'private', 'alive': ('private', 'public')},
+    {'host': ''},
+    {'alive': (), 'dead': ('public',)},
+    {'alive': ('private',)},        # public is wanted and only the private one still runs
+], ids=['off', 'private', 'no-host', 'dead', 'only-private-runs'])
+def test_no_public_url_otherwise(relay_of, how):
+    assert relay_of(**how).public_url() is None
+
+
+@pytest.mark.parametrize('typed, url', [
+    ('2001:db8::1', 'ws://[2001:db8::1]:7777'),
+    ('[2001:db8::1]', 'ws://[2001:db8::1]:7777'),
+    ('wss://[2001:db8::1]:7777', 'ws://[2001:db8::1]:7777'),
+    ('ws://203.0.113.10:7777', OWN),            # as the box next door takes it
+    ('203.0.113.10:7777', OWN),
+    ('HTTPS://relay.example.org/', 'ws://relay.example.org:7777'),
+    ('relay.example.org/nostr', 'ws://relay.example.org:7777'),
+])
+def test_the_public_url_is_made_of_the_host_in_what_was_typed(relay_of, typed, url):
+    assert relay_of(host=typed).public_url() == url
+
+
+NO_HOSTS = ['my relay', 'ws:/203.0.113.10', 'me@203.0.113.10', '2001:db8::zz', '[relay.example.org]', 'ws://']
+
+
+@pytest.mark.parametrize('typed', NO_HOSTS)
+def test_an_entry_with_no_host_in_it_has_no_public_url(relay_of, typed):
+    assert relay_of(host=typed).public_url() is None
+
+
+def _saving(monkeypatch, **hosts):
+    """What a save from the Settings page with these hosts writes to the config."""
+    held = {}
+    monkeypatch.setattr('satorineuron.relay_manager.config.add', lambda data=None, **k: held.update(data))
+    LocalRelayManager(DummyStartup()).persist_mode('public', **{'public_host': '', 'private_host': '', **hosts})
+    return held
+
+
+@pytest.mark.parametrize('field', ['public_host', 'private_host'])
+def test_saving_an_entry_with_no_host_in_it_is_refused_and_says_why(monkeypatch, field):
+    with pytest.raises(ValueError) as refused:
+        _saving(monkeypatch, **{field: 'my relay'})
+    assert str(refused.value) == ('"my relay" is not an IP address or a domain name. Enter only that in Advertised host / '
+                                  'domain.')
+
+
+def test_saving_a_blank_host_is_still_taken(monkeypatch):
+    assert _saving(monkeypatch, public_host='  ')['nostr relay public host'] == ''
+
+
+def test_the_host_alone_is_what_is_saved_and_so_what_the_page_shows(monkeypatch):
+    assert _saving(monkeypatch, public_host=' ws://203.0.113.10:7777 ')['nostr relay public host'] == '203.0.113.10'
+
+
+async def _published(neuron, manager, *answering):
+    """One pass of the network loop with the relays `answering` connected: the list it sent them, and whom it dialled."""
+    calls = []
+    loop_of(neuron, calls)
+    del neuron._networkConnectedRelays, neuron._networkPublishRelayList  # the real ones
+    neuron.localRelay = manager
+    neuron._networkConnect = mock.AsyncMock()
+    clients = {url: mock.Mock(is_connected=mock.AsyncMock(return_value=True), publish_relay_list=mock.AsyncMock())
+               for url in answering}
+
+    async def connect(*a, **k):  # the loop clears the clients at its start
+        neuron._networkClients = dict(clients)
+    neuron._networkEnsurePublisherConnections = connect
+    task = asyncio.ensure_future(neuron._networkReconcileLoop())
+    try:
+        first = clients[answering[0]]
+        for _ in range(500):
+            if first.publish_relay_list.await_count:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        await end(task)
+    assert list(neuron._networkClients) == list(answering)
+    neuron._networkConnect.assert_not_awaited()
+    return first.publish_relay_list.await_args.args[0]
+
+
+async def test_the_neuron_lists_its_own_public_relay_and_does_not_dial_it(neuron, relay_of):
+    assert await _published(neuron, relay_of(), OTHER) == [OTHER, OWN]
+
+
+async def test_its_own_relay_connected_as_well_is_listed_once(neuron, relay_of):
+    assert await _published(neuron, relay_of(), OTHER, OWN) == [OTHER, OWN]
+
+
+async def test_with_no_public_url_the_list_is_the_connected_relays(neuron, relay_of):
+    assert await _published(neuron, relay_of(host=''), OTHER) == [OTHER]
+
+
+# ── The Settings page says so when a public relay has no advertised host ──
+
+NO_HOST = ('Advertised host / domain is blank, so this neuron does not list your relay by itself. The network may never '
+           'find it, and a relay it never finds earns nothing. Enter the public IP address or domain of this machine '
+           'there, then press Apply relay mode.')
+
+
+def _settings_page():
+    client = create_app(testing=True).test_client()
+    with client.session_transaction() as sess:
+        sess['session_id'] = 'test-session'
+        sess['wallet_open'] = True
+    with patch.dict(routes._session_wallets, {'test-session': DummyWalletManager()}), \
+            patch.object(routes, 'get_startup', return_value=DummyStartup()):
+        return client.get('/settings').get_data(as_text=True)
+
+
+def _warning_box(*statuses):
+    """The page's own `renderRelayStatus` for each status in turn: the card's warning box after each, None while hidden."""
+    return run(_settings_page(), ['renderRelayStatus', 'describeRelayStatus', 'relayDirectLine'], '''
+        const els = {};
+        const el = (id) => (els[id] ||= {textContent: '', innerHTML: '', hidden: false,
+            classList: {add(c) { if (c === 'd-none') els[id].hidden = true; }, remove(c) { if (c === 'd-none') els[id].hidden = false; },
+                toggle() {}},
+            appendChild() {}});
+        const document = {getElementById: el, createElement: () => ({})};
+        let currentRelayStatus = null;
+        function updateModeCards() {}
+        function updateHeroPill() {}
+        const out = [];
+        for (const s of %s) {
+            renderRelayStatus(s);
+            const box = els.relayWarningBox;
+            out.push(box.hidden ? null : box.innerHTML.replace(/<i [^>]*>[^<]*<\/i>|<\/?div>/g, ''));
+        }
+        console.log(JSON.stringify(out));
+    ''' % json.dumps(list(statuses)))
+
+
+@needs_node
+def test_a_public_relay_with_no_advertised_host_is_told_it_is_not_listed():
+    blank = {'desired_mode': 'public', 'public_host': ''}
+    assert _warning_box(blank) == [NO_HOST]
+    assert _warning_box(blank, {'desired_mode': 'public', 'public_host': HOST}) == [NO_HOST, None]
+
+
+@needs_node
+def test_no_other_relay_setting_gets_that_warning():
+    assert _warning_box({'desired_mode': 'off', 'public_host': ''},
+                        {'desired_mode': 'private', 'public_host': ''}) == [None, None]
+
+
+def test_the_public_host_field_says_what_leaving_it_blank_does():
+    page = _settings_page()
+    field = page[page.index('id="relayPublicHostInput"'):page.index('id="relayModeCardPrivate"')]
+    assert 'Left blank, this neuron does not list your relay by itself.' in field
+    assert 'Optional' not in field

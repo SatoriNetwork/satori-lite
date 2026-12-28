@@ -1,5 +1,7 @@
+import ipaddress
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -59,10 +61,21 @@ class LocalRelayManager:
 
     @staticmethod
     def _coerce_host(value: Any) -> str:
-        if value is None:
+        """The host in what was typed, as a URL takes it (an IPv6 address in brackets), or '' when there is none. A scheme,
+        a port or a path typed with it is dropped: the relay's address is made of the host and the relay's own port."""
+        typed = re.sub(r'^(wss?|https?)://', '', str(value or '').strip(), flags=re.IGNORECASE).split('/', 1)[0]
+        if typed.count(':') > 1 and not typed.startswith('['):
+            typed = f'[{typed}]'        # a bare IPv6 address
+        found = re.fullmatch(r'(\[[^\]]+\]|[\w.-]+)(:\d+)?', typed)
+        if found is None:
             return ''
-        host = str(value).strip()
-        return host.strip('/')
+        host = found.group(1)
+        if host.startswith('['):
+            try:
+                ipaddress.IPv6Address(host[1:-1])
+            except ValueError:
+                return ''
+        return host
 
     def desired_mode(self) -> str:
         self._refresh_ports()
@@ -95,6 +108,10 @@ class LocalRelayManager:
             raise ValueError(
                 f'embedded private relay currently requires container restart to use port {private_port}; '
                 f'this container publishes {self.default_private_port}')
+        for typed in (public_host, private_host):
+            if str(typed or '').strip() and not self._coerce_host(typed):
+                raise ValueError(f'"{str(typed).strip()}" is not an IP address or a domain name. '
+                                 'Enter only that in Advertised host / domain.')
         public_host = self._coerce_host(
             public_host if public_host is not None else self.public_host)
         private_host = self._coerce_host(
@@ -208,6 +225,16 @@ class LocalRelayManager:
             if self._is_process_alive(self._read_pid(mode)):
                 return f'ws://127.0.0.1:{self._runtime_port(mode)}'
         return None
+
+    def public_url(self) -> str | None:
+        """The address this neuron lists its own public relay at without dialing it, or None: public mode, an advertised host
+        given and the relay's process alive. Behind a host firewall or NAT a neuron cannot open its own published port while
+        others can, so it cannot wait to have connected."""
+        if self.desired_mode() != 'public' or not self.public_host:
+            return None
+        if not self._is_process_alive(self._read_pid('public')):
+            return None
+        return f'ws://{self.public_host}:{self._runtime_port("public")}'
 
     def _ensure_state_locked(self) -> dict[str, Any]:
         self._refresh_ports()
