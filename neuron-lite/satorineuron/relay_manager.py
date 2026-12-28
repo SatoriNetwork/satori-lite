@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import signal
@@ -133,6 +134,31 @@ class LocalRelayManager:
     def stop_all(self) -> dict[str, Any]:
         with self._lock:
             return self._stop_all_locked()
+
+    def delete_events(self, pubkeys) -> None:
+        """Delete every event these keys signed from this neuron's own relay: from each mode's database that holds
+        any, running or not. With no key or no database there is nothing to do; RuntimeError when strfry cannot."""
+        if not pubkeys:
+            return              # an empty author list is left to nobody's reading of it
+        with self._lock:
+            for mode in ('public', 'private'):
+                if not (self._db_dir(mode) / 'data.mdb').exists():
+                    continue
+                done = subprocess.run(
+                    [self._strfry_bin(), f'--config={self._conf_path(mode)}', 'delete',
+                     '--filter=' + json.dumps({'authors': sorted(pubkeys)})],
+                    cwd=str(self._mode_dir(mode)), capture_output=True, text=True, timeout=120)
+                if done.returncode:
+                    said = (done.stderr.strip().splitlines() or [f'exit {done.returncode}'])[-1]
+                    raise RuntimeError(f"the {mode} relay's events could not be deleted: {said}")
+
+    @staticmethod
+    def _strfry_bin() -> str:
+        found = shutil.which('strfry') or (
+            DEFAULT_STRFRY_BIN if Path(DEFAULT_STRFRY_BIN).exists() else None)
+        if found is None:
+            raise RuntimeError('embedded strfry binary is missing from the neuron image')
+        return found
 
     def status(self) -> dict[str, Any]:
         self._refresh_ports()
@@ -333,11 +359,7 @@ class LocalRelayManager:
         return True
 
     def _start_mode_process(self, mode: str) -> None:
-        strfry_bin = shutil.which('strfry') or (
-            DEFAULT_STRFRY_BIN if Path(DEFAULT_STRFRY_BIN).exists() else None
-        )
-        if strfry_bin is None:
-            raise RuntimeError('embedded strfry binary is missing from the neuron image')
+        strfry_bin = self._strfry_bin()
         self._ensure_mode_dir(mode)
         port = self._runtime_port(mode)
         if not self._can_bind_port(port):

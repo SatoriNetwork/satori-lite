@@ -4,15 +4,19 @@ past predictions have scored. Behind the usual login (the agent's token is no lo
 The numbers are not computed here. The pairing of a prediction with its answer (the next value, or the one its horizon aimed at), and the track
 record over the pairs (skill against repeating the last value), are web/own.py's: `own.prediction_record`, the code
 /api/own/predictions answers from. This file only puts them in words (`accuracy_words`) and a value in the way a person
-reads it (`readable`); the template places them.
+reads it (`readable`); the template places them. A phone's location stream has its places instead (satorineuron.places):
+where the person is, where they will be today and tomorrow, and how those forecasts did.
 """
 import logging
 import math
+import time
+from collections import Counter
 
-from flask import Blueprint, jsonify, render_template
+from flask import Blueprint, Response, jsonify, render_template, request
 
-from satorineuron import derived
+from satorineuron import derived, ingest, places
 from satorineuron.network_db import stored_value
+from satorineuron.places import holding
 from web import own, routes
 
 my_life = Blueprint('my_life', __name__)
@@ -54,12 +58,17 @@ def _piece(value):
     return None
 
 
+def coordinates(lat, lon):
+    """'51.5000 N, 0.1000 W', as every place on the page reads."""
+    return f'{abs(lat):.4f} {"N" if lat >= 0 else "S"}, {abs(lon):.4f} {"E" if lon >= 0 else "W"}'
+
+
 def _place(point):
     """A location as words: '51.5000 N, 0.1000 W · battery 81%, charging · wifi', or None when it has no place."""
     lat, lon = point.get('lat'), point.get('lon')
     if not (own.is_number(lat) and own.is_number(lon)):
         return None
-    parts = [f'{abs(lat):.4f} {"N" if lat >= 0 else "S"}, {abs(lon):.4f} {"E" if lon >= 0 else "W"}']
+    parts = [coordinates(lat, lon)]
     battery = []
     if own.is_number(point.get('batt')):
         battery.append(f'battery {figure(point["batt"], 3)}%')
@@ -133,6 +142,20 @@ def accuracy_words(record, predicting, numeric):
     return {'state': state, 'headline': headline, 'detail': f'{detail} ({n} predictions)', 'track_record': record}
 
 
+def places_accuracy_words(skill):
+    """How the forecasts of where the person would be did (places.life's `skill`), in the same shape."""
+    if skill is None:
+        return {'state': 'too_few', 'headline': 'No forecast is scored yet',
+                'detail': 'The first is after two whole days of places', 'track_record': None}
+    right, before, week = (v if v is None else int(v * 100 + 0.5) for v in map(skill.get, ('right', 'yesterday', 'week')))
+    best = before if week is None else max(before, week)  # the forecast is held to the better of the two simple guesses
+    return {'state': 'closer' if right > best else 'further' if right < best else 'as_close',
+            'headline': f'{right}% of hours right',
+            'detail': f'Guessing the place of a day before: {before}% ({skill["hours"]} hours, up to 28 days)'
+                      + ('' if week is None else f', of a week before: {week}%'),
+            'track_record': skill}
+
+
 # ── What made the next prediction, in words ─────────────────────────
 
 # What each adapter forecasts from, for 'Made with {this}: it beat repeating the last value on this stream's past'. True of
@@ -194,6 +217,45 @@ def waiting_words(rules):
     return f"The first number is for the first whole {unit}. It comes {_span(rules['grace'])} after that {unit} ends."
 
 
+# ── What a card is headed with ──────────────────────────────────────
+
+PHONE_HEADINGS = {'location': 'Where you are', 'transition': 'Places entered and left'}     # by Ingest's kinds of point
+KM_HEADING = 'Kilometres a day'
+# The ways a km_moved stream's name says no more than its heading: `<input>-km-moved` is what the neuron calls one
+# made with no name (/api/network/derived), and the others are km a day in other words.
+KM_NAMES = ('km-moved', 'km-a-day', 'km-per-day')
+
+
+def _plain_heading(stream):
+    """(heading, phone or None) in plain words for a stream (own.stream_entries') the neuron named itself; else None:
+    the person or their agent named it, and it is headed with that."""
+    name = stream['stream']
+    if stream['kind'] == 'raw':                                     # Ingest's: a phone's
+        found = ingest.phone_of(name)
+        return (PHONE_HEADINGS[found[1]], found[0]) if found and found[1] in PHONE_HEADINGS else None
+    derived_from = stream.get('derived_from')
+    if not derived_from or derived_from['transform'] != 'km_moved':
+        return None
+    source = derived_from['inputs'][0]['stream']
+    found = ingest.phone_of(source)
+    before = ('', f'{source}-') + ((f'owntracks-{found[0]}-',) if found else ())
+    if name not in {start + words for start in before for words in KM_NAMES}:
+        return None
+    return KM_HEADING, found[0] if found else None
+
+
+def headings(streams):
+    """What the card of each of `streams` is headed with, in their order: plain words for one the neuron named, with
+    the phone's name when there are two phones', else its own name. No two cards are headed alike: two that would be
+    keep their names."""
+    plain = [_plain_heading(s) for s in streams]
+    phones = {found[1] for found in plain if found and found[1]}
+    words = [s['stream'] if not found else f'{found[0]} ({found[1]})' if found[1] and len(phones) > 1 else found[0]
+             for s, found in zip(streams, plain)]
+    times = Counter(words)
+    return [w if times[w] == 1 else s['stream'] for s, w in zip(streams, words)]
+
+
 # ── The streams ─────────────────────────────────────────────────────
 
 def _entry(startup, stream):
@@ -211,20 +273,30 @@ def _entry(startup, stream):
     rules = derived.rules(db, name)                       # a derived stream's value is stamped at its window's end
     if latest and rules:
         latest['day'] = derived.day_of(latest['at'], rules['tz'])
+    where = None
+    if places.is_location(name, provider, ingest.ingest_pubkey(db)):
+        now = int(time.time())
+        where = places.life(db, name, provider, now)
+        del where['visits']                               # the page says each place's last, the agent's route has them all
+        for place in where['places']:
+            place['where'] = coordinates(place['lat'], place['lon'])
+        if not places.left_today(now, where['tz']):
+            where['today'] = None                         # none of today is left to say anything of
     pairs, record = own.prediction_record(startup, name, provider) if predicted else ([], None)
     open_one = pairs[0] if pairs and pairs[0]['actual'] is None else None
     return {'stream': name, 'provider': provider, 'predicted': predicted, 'latest': latest,
             'waiting': waiting_words(rules) if rules and not latest else None,
             'next': {'text': readable(open_one['value']), 'made_at': open_one['made_at']} if open_one else None,
-            'made_with': made_with,
-            'accuracy': accuracy_words(record, predicted, numeric)}
+            'made_with': made_with, 'places': where,
+            'accuracy': places_accuracy_words(where['skill']) if where else accuracy_words(record, predicted, numeric)}
 
 
 def private_streams(startup):
     """Each private stream of the person's, by name: not a stream's own predictions, nor a public stream, nor the Satori
     Network's."""
-    mine = [s for s in own.stream_entries(startup) if s['private'] and s['kind'] != 'prediction']
-    return [_entry(startup, s) for s in sorted(mine, key=lambda s: s['stream'].lower())]
+    mine = sorted((s for s in own.stream_entries(startup) if s['private'] and s['kind'] != 'prediction'),
+                  key=lambda s: s['stream'].lower())
+    return [{**_entry(startup, s), 'heading': heading} for s, heading in zip(mine, headings(mine))]
 
 
 @my_life.route('/my-life')
@@ -241,7 +313,59 @@ def data():
     if startup is None:
         return jsonify({'error': 'The neuron has not started yet; try again in a minute.'}), 503
     try:
-        return jsonify({'streams': private_streams(startup)})
+        return jsonify({'streams': private_streams(startup), 'phone': holding.holds(startup.networkDB)})
     except Exception:
         logger.exception('My life could not read the streams')
         return jsonify({'error': "Your streams could not be read. The neuron's log says why."}), 500
+
+
+@my_life.route('/api/my-life/place', methods=['POST'])
+@routes.login_required
+def name_place():
+    """The person's name for the place at `lat`, `lon`; an empty `name` takes it away."""
+    startup = routes.get_startup()
+    if startup is None:
+        return jsonify({'error': 'The neuron has not started yet; try again in a minute.'}), 503
+    body = request.get_json(silent=True)
+    lat, lon, name = (body.get(k) if isinstance(body, dict) else None for k in ('lat', 'lon', 'name'))
+    if not (own.is_number(lat) and own.is_number(lon) and abs(lat) <= 90 and abs(lon) <= 180 and isinstance(name, str)):
+        return jsonify({'error': 'lat, lon and name are needed: a place and what to call it'}), 400
+    try:
+        places.name_place(startup.networkDB, lat, lon, name)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    return jsonify({'success': True})
+
+
+# ── Your phone's location: Download and Wipe (satorineuron.places.holding) ──
+
+@my_life.route('/api/my-life/location')
+@routes.login_required
+def location_file():
+    """Every point held here from the person's phones, their places' names and daily kilometres, as one JSON file."""
+    startup = routes.get_startup()
+    if startup is None:
+        return jsonify({'error': 'The neuron has not started yet; try again in a minute.'}), 503
+    response = Response(holding.export(startup.networkDB, startup.nostrPubkey), mimetype='application/json')
+    day = time.strftime('%Y-%m-%d', time.gmtime())
+    response.headers['Content-Disposition'] = f'attachment; filename="phone-location-{day}.json"'
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+@my_life.route('/api/my-life/location/wipe', methods=['POST'])
+@routes.login_required
+def location_wipe():
+    """Delete it all, here and on the relay; `relay_replaced` False says the relay's copy is still there. A JSON body,
+    which a form on another site cannot send."""
+    if not isinstance(request.get_json(silent=True), dict):
+        return jsonify({'error': 'A JSON body is needed'}), 400
+    startup = routes.get_startup()
+    if startup is None:
+        return jsonify({'error': 'The neuron has not started yet; try again in a minute.'}), 503
+    try:
+        replaced = holding.wipe(startup)
+    except holding.NotWiped as e:
+        logger.exception('The phone location was not wiped')
+        return jsonify({'error': f'Not wiped: {e}. Press Wipe again.'}), 500
+    return jsonify({'success': True, 'relay_replaced': replaced})

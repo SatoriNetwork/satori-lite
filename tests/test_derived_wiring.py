@@ -1,14 +1,11 @@
 """Derived streams, sitting 3: the wiring. The publish path's three new parameters, the cadence pin (ten daily values
-through the real `_relayPredict`), `derived.next_due`, `derived.ensure` (the auto-creation for Ingest), and the loop
-(`_networkDerivedOnce`, `_networkDerivedLoop`).
+through the real `_relayPredict`), `derived.next_due`, and the loop (`_networkDerivedOnce`, `_networkDerivedLoop`).
 
 The runner itself is tests/test_derived_runner.py's; here it runs over the neuron's own methods (start.py's StartupDag
 as the pipeline tests build it) with a probe transform, and `_relayPredict` replaced by a recorder where the engine is
-not the point. The rules are in docs/derived-streams.md ("The loop", "Timing and numbering", "Auto-creation for
-Ingest", "Wiring").
+not the point. The rules are in docs/derived-streams.md ("The loop", "Timing and numbering", "Wiring").
 """
 import asyncio
-import importlib
 import json
 import threading
 import time
@@ -20,13 +17,11 @@ import pytest
 from satorilib.satori_nostr import SatoriNostrConfig
 from satorilib.satori_nostr.models import DatastreamObservation, InboundObservation
 
-from satorineuron import derived, ingest, network_db
+from satorineuron import derived
 from satorineuron.derived import GRACE, WAIT, next_due
 from satorineuron.network_db import NetworkDB
 from tests.neuron_start import start
 from tests.test_derived_runner import D, D0, DAY, INGEST, KM, LOC, LOC2, RELAY, Probe, inp
-from tests.test_ingest import BASE, FakeIngest, theirs  # noqa: F401  (theirs is a fixture)
-from tests.test_ingest_e2e import code, ingest_keys, keys, neuron, server, stream_of  # noqa: F401  (fixtures)
 from tests.test_network_pipeline import harness, make_observation  # noqa: F401  (harness is a fixture)
 from tests.test_relay_path import make_fake
 
@@ -276,229 +271,6 @@ class TestNextDue:
 
         assert derived.run_pass(db, KM, due - 1, publish, 'me-pubkey') == 0
         assert derived.run_pass(db, KM, due, publish, 'me-pubkey') == 1
-
-
-# ── derived.ensure ───────────────────────────────────────────────────────────
-
-ME = 'me-pubkey'
-
-
-def subscribe(db, name, key=INGEST, privacy='private'):
-    db.subscribe({'stream_name': name, 'nostr_pubkey': key, 'privacy': privacy}, RELAY)
-
-
-class TestEnsure:
-
-    def test_a_location_stream_of_ingest_gets_a_km_per_day_stream_private_with_its_pred(self, db):
-        subscribe(db, 'owntracks-ab-location')
-        assert derived.ensure(db, INGEST, ME, 100) == ['owntracks-ab-km-per-day']
-        row = db.get_derived('owntracks-ab-km-per-day')
-        assert row['transform'] == 'km_moved' and row['active']
-        assert row['inputs'] == [{'stream_name': 'owntracks-ab-location', 'provider_pubkey': INGEST}]
-        assert row['provider_pubkey'] == ME
-        pubs = {p['stream_name']: p for p in db.get_active_publications()}
-        assert pubs['owntracks-ab-km-per-day']['privacy'] == 'private'
-        assert pubs['owntracks-ab-km-per-day_pred']['privacy'] == 'private'
-        assert pubs['owntracks-ab-km-per-day_pred']['source_stream_name'] == 'owntracks-ab-km-per-day'
-        assert pubs['owntracks-ab-km-per-day_pred']['source_provider_pubkey'] == ME
-
-    def test_a_device_name_with_hyphens_keeps_them(self, db):
-        subscribe(db, 'owntracks-my-pixel-8-location')
-        assert derived.ensure(db, INGEST, ME, 100) == ['owntracks-my-pixel-8-km-per-day']
-
-    def test_it_is_made_once_per_input(self, db):
-        subscribe(db, 'owntracks-ab-location')
-        derived.ensure(db, INGEST, ME, 100)
-        assert derived.ensure(db, INGEST, ME, 100) == []
-        assert len(db.get_all_derived()) == 1
-
-    def test_a_cursor_it_has_is_left_alone(self, db):
-        subscribe(db, 'owntracks-ab-location')
-        derived.ensure(db, INGEST, ME, 100)
-        db.set_derived_cursor('owntracks-ab-km-per-day', D(5))
-        derived.ensure(db, INGEST, ME, 100)
-        assert db.get_derived('owntracks-ab-km-per-day')['cursor'] == D(5)
-
-    def test_a_deleted_one_is_never_made_again(self, db):
-        subscribe(db, 'owntracks-ab-location')
-        derived.ensure(db, INGEST, ME, 100)
-        db.remove_derived('owntracks-ab-km-per-day')
-        assert derived.ensure(db, INGEST, ME, 100) == []
-        assert not db.get_derived('owntracks-ab-km-per-day')['active']
-
-    def test_a_deleted_one_stays_deleted_when_its_input_is_subscribed_again(self, db):
-        subscribe(db, 'owntracks-ab-location')
-        derived.ensure(db, INGEST, ME, 100)
-        db.remove_derived('owntracks-ab-km-per-day')
-        db.unsubscribe('owntracks-ab-location', INGEST)
-        subscribe(db, 'owntracks-ab-location')
-        assert derived.ensure(db, INGEST, ME, 100) == []
-
-    def test_each_phone_gets_its_own(self, db):
-        subscribe(db, 'owntracks-ab-location')
-        subscribe(db, 'owntracks-cd-location')
-        assert sorted(derived.ensure(db, INGEST, ME, 100)) == ['owntracks-ab-km-per-day', 'owntracks-cd-km-per-day']
-
-    def test_only_a_location_stream_of_ingests_key_counts(self, db):
-        subscribe(db, 'owntracks-ab-transition')
-        subscribe(db, 'owntracks-ab-location', key='someone-else')
-        subscribe(db, 'owntracks-location')
-        subscribe(db, 'temp_canberra')
-        assert derived.ensure(db, INGEST, ME, 100) == []
-        assert db.get_all_derived() == []
-
-    def test_a_stream_the_person_unsubscribed_gets_none(self, db):
-        subscribe(db, 'owntracks-ab-location')
-        db.unsubscribe('owntracks-ab-location', INGEST)
-        assert derived.ensure(db, INGEST, ME, 100) == []
-
-    def test_no_key_for_ingest_makes_none(self, db):
-        subscribe(db, 'owntracks-ab-location')
-        assert derived.ensure(db, None, ME, 100) == []
-
-    def test_it_takes_the_owners_zone_when_it_is_known(self, db):
-        derived.set_owner_tz(db, 'Asia/Kolkata')
-        subscribe(db, 'owntracks-ab-location')
-        derived.ensure(db, INGEST, ME, 100)
-        row = db.get_derived('owntracks-ab-km-per-day')
-        assert row['params'] == {'tz': 'Asia/Kolkata'} and row['tz_from'] == 'set'
-
-    def test_with_no_zone_known_it_is_utc_and_says_so(self, db):
-        subscribe(db, 'owntracks-ab-location')
-        derived.ensure(db, INGEST, ME, 100)
-        assert db.get_derived('owntracks-ab-km-per-day')['tz_from'] == 'default'
-
-    # The cap: active user publications (no `_pred`) + the person's own active subscriptions, as the routes count it.
-
-    def _used(self, db):
-        return db.count_active_user_publications() + db.count_active_subscriptions()
-
-    def test_with_no_room_none_is_made(self, db):
-        subscribe(db, 'owntracks-ab-location')
-        assert derived.ensure(db, INGEST, ME, self._used(db)) == []
-        assert db.get_all_derived() == []
-        assert [p['stream_name'] for p in db.get_all_publications()] == []
-
-    def test_with_room_for_one_of_two_one_is_made_and_the_other_waits_for_room(self, db):
-        subscribe(db, 'owntracks-ab-location')
-        subscribe(db, 'owntracks-cd-location')
-        assert len(derived.ensure(db, INGEST, ME, self._used(db) + 1)) == 1
-        assert len(db.get_all_derived()) == 1
-        assert len(derived.ensure(db, INGEST, ME, self._used(db) + 1)) == 1   # room again: the other
-        assert len(db.get_all_derived()) == 2
-
-    def test_a_derived_stream_counts_against_the_cap_it_is_made_under(self, db):
-        for d in ('ab', 'cd', 'ef'):
-            subscribe(db, f'owntracks-{d}-location')
-        cap = self._used(db) + 2
-        assert len(derived.ensure(db, INGEST, ME, cap)) == 2
-        assert self._used(db) == cap
-
-    def test_a_deleted_one_makes_room_and_is_still_not_made_again(self, db):
-        subscribe(db, 'owntracks-ab-location')
-        derived.ensure(db, INGEST, ME, 100)
-        db.remove_derived('owntracks-ab-km-per-day')
-        db.remove_publication('owntracks-ab-km-per-day')
-        assert derived.ensure(db, INGEST, ME, 100) == []
-
-    def test_a_name_a_person_made_by_hand_is_not_taken_over(self, db):
-        subscribe(db, 'owntracks-ab-location')
-        db.add_publication('owntracks-ab-km-per-day', name='mine', description='my own')
-        assert derived.ensure(db, INGEST, ME, 100) == []
-        assert db.get_derived('owntracks-ab-km-per-day') is None
-        assert [p['description'] for p in db.get_all_publications()] == ['my own']
-
-    def test_one_that_cannot_be_made_does_not_stop_the_others(self, db, monkeypatch):
-        subscribe(db, 'owntracks-ab-location')
-        subscribe(db, 'owntracks-cd-location')
-        real = derived.create
-
-        def create(db_, transform, inputs, pubkey, stream_name, **kw):
-            if 'ab' in stream_name:
-                raise ValueError('boom')
-            return real(db_, transform, inputs, pubkey, stream_name, **kw)
-        monkeypatch.setattr(importlib.import_module('satorineuron.derived.create'), 'create', create)
-        assert derived.ensure(db, INGEST, ME, 100) == ['owntracks-cd-km-per-day']
-
-
-# ── _networkIngestAsk makes them ─────────────────────────────────────────────
-
-KMNAME = 'owntracks-ab-km-per-day'
-
-
-class TestIngestAsk:
-
-    def _ask(self, neuron, server, name='owntracks-ab-location'):
-        code(neuron)
-        stream_of(server, neuron, name)
-        neuron._networkConnect = mock.AsyncMock()
-        neuron._networkRefreshFollowed = mock.AsyncMock()
-        return run(neuron._networkIngestAsk(SatoriNostrConfig))
-
-    def test_the_stream_it_subscribes_gets_its_km_per_day_stream_private(self, neuron, server):
-        assert self._ask(neuron, server) is True
-        db = neuron.networkDB
-        assert db.get_derived(KMNAME)['inputs'] == [
-            {'stream_name': 'owntracks-ab-location', 'provider_pubkey': server.public}]
-        assert db.is_private_publication(KMNAME) and db.is_private_publication(KMNAME + '_pred')
-
-    def test_the_second_ask_makes_nothing_more(self, neuron, server):
-        self._ask(neuron, server)
-        run(neuron._networkIngestAsk(SatoriNostrConfig))
-        assert len(neuron.networkDB.get_all_derived()) == 1
-
-    def test_a_stream_the_person_deleted_stays_deleted_through_later_asks(self, neuron, server):
-        self._ask(neuron, server)
-        neuron.networkDB.remove_derived(KMNAME)
-        run(neuron._networkIngestAsk(SatoriNostrConfig))
-        assert not neuron.networkDB.get_derived(KMNAME)['active']
-
-    def test_a_crash_between_subscribing_and_deriving_is_repaired_on_the_next_ask(self, neuron, server):
-        """Subscribed with no derived stream (the ask that subscribed died before it): the next ask, which finds
-        nothing new, makes it."""
-        self._ask(neuron, server)
-        db = neuron.networkDB
-        db._get_conn().execute('DELETE FROM derived_inputs')
-        db._get_conn().execute('DELETE FROM derived_streams')
-        db._get_conn().execute("DELETE FROM publications WHERE stream_name LIKE 'owntracks-ab-km%'")
-        db._get_conn().commit()
-        assert run(neuron._networkIngestAsk(SatoriNostrConfig)) is False
-        assert db.get_derived(KMNAME)['active']
-
-    def test_a_relay_that_cannot_be_reached_does_not_stop_it(self, neuron, server):
-        code(neuron)
-        stream_of(server, neuron)
-        neuron._networkConnect = mock.AsyncMock(side_effect=RuntimeError('no relay'))
-        neuron._networkRefreshFollowed = mock.AsyncMock()
-        with pytest.raises(RuntimeError):
-            run(neuron._networkIngestAsk(SatoriNostrConfig))
-        assert neuron.networkDB.get_derived(KMNAME)['active']
-
-    def test_a_failure_of_the_derivation_does_not_fail_the_ask(self, neuron, server, monkeypatch):
-        monkeypatch.setattr(derived, 'ensure', mock.Mock(side_effect=RuntimeError('boom')))
-        assert self._ask(neuron, server) is True
-
-    def test_the_cap_is_the_networks(self, neuron, server, monkeypatch):
-        monkeypatch.setattr(network_db, '_max_total_streams_override', 1)
-        self._ask(neuron, server)      # the subscription alone fills it
-        assert neuron.networkDB.get_all_derived() == []
-
-    def test_making_one_wakes_the_loop(self, neuron, server):
-        async def body():
-            neuron._networkLoop = asyncio.get_running_loop()
-            neuron._derivedWake = asyncio.Event()
-            code(neuron)
-            stream_of(server, neuron)
-            neuron._networkConnect = mock.AsyncMock()
-            neuron._networkRefreshFollowed = mock.AsyncMock()
-            await neuron._networkIngestAsk(SatoriNostrConfig)
-            await asyncio.sleep(0.05)
-            assert neuron._derivedWake.is_set()
-            neuron._derivedWake.clear()
-            await neuron._networkIngestAsk(SatoriNostrConfig)   # nothing made: no wake
-            await asyncio.sleep(0.05)
-            assert not neuron._derivedWake.is_set()
-        run(body())
 
 
 # ── The loop ─────────────────────────────────────────────────────────────────

@@ -1,6 +1,6 @@
 """Direct links between neurons: a WebRTC data channel, speaking the NIP-01 the app speaks to relays. A port of the app's
-src/neuron/direct.js, with its names and its numbers (docs/plans/market.md, "Direct links between neurons"; the Lite side:
-/tmp/owner-satori/lite-direct-design.md, section 4). This is the core: no aiortc and no nostr-sdk is imported here, both
+src/neuron/direct.js, with its names and its numbers (the app's docs/plans/market.md, "Direct links between neurons").
+This is the core: no aiortc and no nostr-sdk is imported here, both
 are handed in (the peer connection, the four crypto functions) and the defaults reach nostr-sdk only when they are called.
 
     d = Direct(key=Key(secret, pubkey), central=..., RTCPeerConnection=..., publish=..., now=..., onChange=...,

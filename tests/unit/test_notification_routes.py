@@ -74,3 +74,27 @@ def test_needs_login():
     client = create_app(testing=True).test_client()
     r = client.get('/api/notifications')
     assert r.status_code in (302, 401)
+
+
+def test_old_launcher_gets_the_install_note(web):
+    client, _, _ = web
+    import web.routes as routes
+    with mock.patch.dict(routes.os.environ, {'SATORI_ENV': 'prod'}), \
+            mock.patch.object(routes.os.path, 'exists', return_value=True):
+        routes.os.environ.pop('SATORI_UPDATER', None)
+        ids = [n['id'] for n in client.get('/api/notifications').get_json()['notifications']]
+        assert ids[-1] == 2_000_000_000
+        assert 'install.sh again' in client.get('/api/notifications').get_json()['notifications'][-1]['message']
+        routes.os.environ['SATORI_UPDATER'] = '1'
+        ids = [n['id'] for n in client.get('/api/notifications').get_json()['notifications']]
+        assert 2_000_000_000 not in ids
+
+
+def test_no_install_note_outside_a_pulled_docker_image(web):
+    client, _, _ = web
+    import web.routes as routes
+    with mock.patch.dict(routes.os.environ, {'SATORI_ENV': 'dev'}), \
+            mock.patch.object(routes.os.path, 'exists', return_value=True):
+        routes.os.environ.pop('SATORI_UPDATER', None)
+        ids = [n['id'] for n in client.get('/api/notifications').get_json()['notifications']]
+        assert 2_000_000_000 not in ids

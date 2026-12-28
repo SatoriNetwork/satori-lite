@@ -1,0 +1,25 @@
+# Runs satori.bat in a real Windows cmd, with a fake docker.exe.
+name: satori.bat
+on:
+  push:
+    paths: [satori.bat, tests/test_satori_bat.py, tests/fake_docker.c, .github/workflows/satori-bat.yml]
+  pull_request:
+    paths: [satori.bat, tests/test_satori_bat.py, tests/fake_docker.c, .github/workflows/satori-bat.yml]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -q pytest
+      - run: gcc -O1 -o "$env:RUNNER_TEMP\docker.exe" tests/fake_docker.c
+      - run: python -m pytest tests/test_satori_bat.py -v -rs -p no:cacheprovider
+        env:
+          FAKE_DOCKER_EXE: ${{ runner.temp }}\docker.exe

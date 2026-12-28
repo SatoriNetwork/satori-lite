@@ -1,5 +1,5 @@
-"""Direct links, the core (satorineuron/direct.py, a port of the app's src/neuron/direct.js with the same names and numbers;
-docs: /tmp/owner-satori/lite-direct-design.md, section 4). The model for the cases is the app's src/neuron/direct.test.js.
+"""Direct links, the core (satorineuron/direct.py, a port of the app's src/neuron/direct.js with the same names and numbers).
+The model for the cases is the app's src/neuron/direct.test.js.
 
 What the core is: the filter (matches, select), the relay half a publisher runs over a link (record, serve), the setup
 messages through the relays (kind 25050, NIP-04: build, validate, rate limits, maxIn), and the peer connection it is given

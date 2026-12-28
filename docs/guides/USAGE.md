@@ -10,7 +10,7 @@
 |---------|-------------|
 | `./satori` | Enter interactive CLI (starts container if needed) |
 | `./satori start` | Start the neuron in background |
-| `./satori stop` | Stop and remove the container |
+| `./satori stop` | Stop the container (it is kept, `start` runs it again) |
 | `./satori restart` | Restart the neuron |
 | `./satori logs` | View live logs |
 | `./satori status` | Check if neuron is running |

@@ -35,11 +35,58 @@ fi
 IMAGE_TAG="${SATORI_IMAGE_TAG:-latest}"
 IMAGE="satorinet/satori-lite:${IMAGE_TAG}"
 
+# Automatic updates: one Watchtower container (satori-updater) serves every
+# instance. It checks when it starts and then daily, and recreates only
+# containers labeled com.centurylinklabs.watchtower.enable=true in the scope
+# "satori", which this script sets on the neuron container. Whether an instance
+# is updated is kept per instance in ${DATA_DIR}/auto-update (on or off):
+# SATORI_AUTO_UPDATE=0 or 1 on a run writes it, with neither the file decides,
+# and with no file it is on. The shared updater is never removed.
+# The image is the maintained fork of containrrr/watchtower (archived 2025-12),
+# pinned by its multi-arch index digest.
+UPDATER_NAME="satori-updater"
+UPDATER_IMAGE="nickfedor/watchtower:1.25.1@sha256:9d46211c4dcdb089b8a7e5245feb4be86e5c7c8ea099c13366cbd73db46106b6"
+# --update-on-start checks at once (machines that reboot daily would never
+# reach a 24 h timer), --interval 86400 repeats daily, --scope keeps it off
+# other people's labelled containers, --cooldown-delay 6h leaves a window to
+# pull back a bad image before neurons take it.
+UPDATER_ARGS=(--label-enable --scope satori --cleanup --update-on-start --cooldown-delay 6h --interval 86400)
+
 CONTAINER_NAME="satori-${INSTANCE}"
 PORT=$((BASE_PORT + INSTANCE - 1))
 PUBLIC_RELAY_PORT="${SATORI_RELAY_PUBLIC_PORT:-$((PUBLIC_RELAY_BASE_PORT + INSTANCE - 1))}"
 PRIVATE_RELAY_PORT="${SATORI_RELAY_PRIVATE_PORT:-$((PRIVATE_RELAY_BASE_PORT + INSTANCE - 1))}"
 DATA_DIR="$(pwd)/${INSTANCE}"
+
+# The socket the docker client uses: SATORI_DOCKER_SOCKET, else a unix://
+# DOCKER_HOST, else the default.
+docker_socket() {
+    if [ -n "${SATORI_DOCKER_SOCKET:-}" ]; then
+        echo "$SATORI_DOCKER_SOCKET"
+    elif [[ "${DOCKER_HOST:-}" == unix://* ]]; then
+        echo "${DOCKER_HOST#unix://}"
+    else
+        echo /var/run/docker.sock
+    fi
+}
+
+# Decide whether this instance is auto-updated (see the note above)
+resolve_auto_update() {
+    local file="${DATA_DIR}/auto-update"
+    if [ -n "${SATORI_AUTO_UPDATE:-}" ]; then
+        if [ "$SATORI_AUTO_UPDATE" = "0" ]; then
+            AUTO_UPDATE=0
+            echo off > "$file"
+        else
+            AUTO_UPDATE=1
+            echo on > "$file"
+        fi
+    elif [ "$(cat "$file" 2>/dev/null)" = "off" ]; then
+        AUTO_UPDATE=0
+    else
+        AUTO_UPDATE=1
+    fi
+}
 
 # Function to create data directories
 create_data_dirs() {
@@ -49,10 +96,207 @@ create_data_dirs() {
     mkdir -p "${DATA_DIR}/data"
 }
 
+# Function to make sure the updater container runs (never fails the caller).
+# It is shared by every instance, so it is never removed for an instance that
+# has updates off: with nothing labelled it does nothing.
+ensure_updater() {
+    # A locally built image has nothing to pull
+    [ "$LOCAL_MODE" = true ] && return 0
+    [ "$AUTO_UPDATE" = "0" ] && return 0
+
+    local sock config
+    sock="$(docker_socket)"
+    if [ ! -S "$sock" ]; then
+        echo "Warning: no Docker socket at ${sock} (set SATORI_DOCKER_SOCKET); the updater ${UPDATER_NAME} was not started, run 'satori restart' to update by hand."
+        return 0
+    fi
+    config="${UPDATER_IMAGE} ${UPDATER_ARGS[*]} ${sock}"
+
+    if docker inspect "$UPDATER_NAME" >/dev/null 2>&1; then
+        if [ "$(docker inspect -f '{{ index .Config.Labels "satori.updater.config" }}' "$UPDATER_NAME" 2>/dev/null)" = "$config" ]; then
+            # Current: just make sure it is running
+            docker start "$UPDATER_NAME" >/dev/null 2>&1
+            return 0
+        fi
+        # Made by an older launcher: replace it with the current config
+        docker rm -f "$UPDATER_NAME" >/dev/null 2>&1
+    fi
+
+    if docker run -d --name "$UPDATER_NAME" \
+        --restart unless-stopped \
+        --label "satori.updater.config=${config}" \
+        -v "${sock}:/var/run/docker.sock" \
+        "$UPDATER_IMAGE" "${UPDATER_ARGS[@]}" >/dev/null; then
+        echo "Automatic updates on: ${UPDATER_NAME} checks at start and daily (SATORI_AUTO_UPDATE=0 turns it off for this instance)"
+    else
+        echo "Warning: could not start the updater ${UPDATER_NAME}; run 'satori restart' to update by hand."
+    fi
+    return 0
+}
+
+# This script as a full path, so a printed command works from any folder
+SELF="$0"
+[ -f "$SELF" ] && SELF="$(cd "$(dirname "$SELF")" && pwd)/$(basename "$SELF")"
+
+# A word as it can be pasted into a shell
+quote() {
+    case "$1" in
+        *[!A-Za-z0-9_./-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+has_keys() {
+    [ -f "$1/wallet.yaml" ] || [ -f "$1/vault.yaml" ] || [ -f "$1/alias.yaml" ]
+}
+
+# True when nothing can be overwritten by copying into $1
+is_free() {
+    [ ! -e "$1" ] || { [ -r "$1" ] && [ -x "$1" ] && ! ls "$1"/*.yaml* > /dev/null 2>&1; }
+}
+
+# True when we can tell what is at $1, even that nothing is
+can_see() {
+    local up="$1"
+    while [ ! -e "$up" ]; do up="$(dirname "$up")"; done
+    [ -r "$up" ] && [ -x "$up" ]
+}
+
+# Where the container's wallet is: the folder or volume as the launcher gave it
+# (HostConfig.Binds), or nothing when it is inside the container. A --mount or a
+# mounted parent folder shows only under .Mounts.
+wallet_of() {
+    local wallet=/Satori/Neuron/wallet binds mounts there at line name src
+    binds="$(docker inspect -f '{{range .HostConfig.Binds}}{{println .}}{{end}}' "$1")" || return 1
+    there="$(printf '%s\n' "$binds" | grep ":${wallet}" | head -n 1)"
+    there="${there%%:${wallet}*}"
+    if [ -z "$there" ]; then
+        mounts="$(docker inspect -f '{{range .Mounts}}{{printf "%s|%s|%s\n" .Destination .Name .Source}}{{end}}' "$1")" || return 1
+        for at in "$wallet" /Satori/Neuron /Satori; do
+            line="$(printf '%s\n' "$mounts" | grep "^${at}|" | head -n 1)"
+            [ -n "$line" ] || continue
+            line="${line#*|}"
+            name="${line%%|*}"
+            src="${line#*|}${wallet#$at}"
+            # Docker Desktop may put /host_mnt before the computer's own path
+            [ -e "$src" ] || src="${src#/host_mnt}"
+            there="${name:-$src}"
+            break
+        done
+    fi
+    printf '%s' "$there"
+}
+
+# Before restart removes the container: go on only when the new one will have
+# the same wallet. Otherwise say what to do, with nothing changed.
+check_wallet() {
+    local here="${DATA_DIR}/wallet" names there kept from again aside stamp
+    names="$(docker ps -a --format '{{.Names}}')" || {
+        echo "Error: could not list the containers, so nothing was changed."
+        exit 1
+    }
+    printf '%s\n' "$names" | grep -qx "$CONTAINER_NAME" || return 0
+    there="$(wallet_of "$CONTAINER_NAME")" || {
+        echo "Error: could not look at container ${CONTAINER_NAME}, so nothing was changed."
+        exit 1
+    }
+
+    stamp="$(date +%Y%m%d%H%M%S)"
+    kept="${CONTAINER_NAME}-old-${stamp}"
+    again="$(quote "$SELF") "
+    [ "$LOCAL_MODE" = true ] && again="${again}local "
+    again="${again}${INSTANCE} restart"
+    aside="docker stop ${CONTAINER_NAME} && \\
+  docker rename ${CONTAINER_NAME} ${kept}"
+
+    if [ -z "$there" ]; then
+        echo "Error: the wallet of container ${CONTAINER_NAME} is inside the container itself, not in ${here}."
+        echo "Restart removes the container, and that wallet would be lost with it, so nothing was changed."
+        if is_free "$here"; then
+            cat <<EOF
+To copy the wallet out, keep the old container and restart, run:
+  mkdir -p $(quote "$here") && \\
+  docker cp ${CONTAINER_NAME}:/Satori/Neuron/wallet/. $(quote "$here/") && \\
+  ${aside} && \\
+  cd $(quote "$(pwd)") && ${again}
+EOF
+        else
+            from="${here}-from-${kept}"
+            cat <<EOF
+${here} already holds other wallet files, so do not copy into it.
+To save the container's wallet to a folder of its own and keep the old container, run:
+  mkdir -p $(quote "$from") && \\
+  docker cp ${CONTAINER_NAME}:/Satori/Neuron/wallet/. $(quote "$from/") && \\
+  ${aside}
+After that, restart here uses ${here},
+not what was saved in ${from}.
+EOF
+        fi
+        echo "The old container is kept as ${kept}. Do not remove it until your neuron runs with your wallet."
+        exit 1
+    fi
+
+    [ "$there" = "$here" ] && return 0
+    case "$there" in
+        # A name without a slash is a Docker volume, not a folder
+        */*|*\\*) [ "$there" -ef "$here" ] && return 0 ;;
+    esac
+    # Its folder is gone or has no keys, and this one has them (a moved folder)
+    case "$there" in
+        /*)
+            if can_see "$there" && ! has_keys "$there" && has_keys "$here"; then
+                echo "The old container kept its wallet in ${there}; the new one uses ${here}."
+                return 0
+            fi ;;
+    esac
+
+    echo "Error: container ${CONTAINER_NAME} keeps its wallet in ${there}, not in ${here}."
+    echo "Restarting from this folder would start the neuron on a different wallet, so nothing was changed."
+    from="${there%/${INSTANCE}/wallet}"
+    if [ "$from" != "$there" ] && has_keys "$there"; then
+        echo "To restart with the same wallet, run restart from its folder:"
+        echo "  cd $(quote "$from") && ${again}"
+    elif [[ "$there" == /* ]] && [ ! -e "$there" ]; then
+        echo "That folder cannot be found. If you moved it, run restart from the folder that holds ${INSTANCE}/ now."
+    fi
+    cat <<EOF
+To go on from this folder on purpose and keep the old container, run:
+  ${aside} && \\
+  cd $(quote "$(pwd)") && ${again}
+EOF
+    if has_keys "$here"; then
+        echo "That starts the neuron with the wallet in ${here}."
+    else
+        echo "That makes a new, empty wallet, because ${here} has no keys."
+    fi
+    exit 1
+}
+
+# Before docker start: Docker makes a missing wallet folder again, empty, and
+# the neuron would start on a new wallet there
+check_start() {
+    local there again
+    there="$(wallet_of "$CONTAINER_NAME" 2> /dev/null)" || return 0
+    case "$there" in
+        /*) can_see "$there" && [ ! -e "$there" ] || return 0 ;;
+        *) return 0 ;;
+    esac
+    again="$(quote "$SELF") "
+    [ "$LOCAL_MODE" = true ] && again="${again}local "
+    echo "Error: container ${CONTAINER_NAME} keeps its wallet in ${there}, and that folder is gone, so nothing was started."
+    echo "If you moved it, run this from the folder that holds ${INSTANCE}/ now:"
+    echo "  ${again}${INSTANCE} restart"
+    exit 1
+}
+
 # Function to create and start container
 create_container() {
     # Create data directories
     create_data_dirs
+    resolve_auto_update
+    if ! has_keys "${DATA_DIR}/wallet"; then
+        echo "Note: ${DATA_DIR}/wallet has no keys, so a new wallet will be made there. If you had a neuron before, its keys are in the folder it ran from."
+    fi
 
     # Pull image only when not in local mode
     if [ "$LOCAL_MODE" = false ]; then
@@ -75,12 +319,21 @@ create_container() {
         satori-local-relay-${PORT}-private-nginx satori-local-relay-${PORT}-private-strfry >/dev/null 2>&1
     docker network rm satori-local-relay-${PORT}-public-net satori-local-relay-${PORT}-private-net >/dev/null 2>&1
 
+    # Only a pulled image is updated by the updater, and only when it is on
+    UPDATE_LABELS=()
+    if [ "$LOCAL_MODE" = false ] && [ "$AUTO_UPDATE" != "0" ]; then
+        UPDATE_LABELS=(--label com.centurylinklabs.watchtower.enable=true
+                       --label com.centurylinklabs.watchtower.scope=satori)
+    fi
+
     # Production mode: mount data only
     docker run -d --name $CONTAINER_NAME \
         --restart unless-stopped \
+        "${UPDATE_LABELS[@]}" \
         -p ${SATORI_UI_BIND:+${SATORI_UI_BIND}:}${PORT}:${PORT} \
         -p ${PUBLIC_RELAY_PORT}:${PUBLIC_RELAY_PORT} \
         -p ${PRIVATE_RELAY_PORT}:${PRIVATE_RELAY_PORT} \
+        -e SATORI_UPDATER=1 \
         -e SATORI_ENV=${SATORI_ENV} \
         -e SATORI_UI_PORT=${PORT} \
         -e SATORI_RELAY_PUBLIC_PORT=${PUBLIC_RELAY_PORT} \
@@ -95,6 +348,8 @@ create_container() {
         echo "Error: Failed to create container. Is Docker running?"
         exit 1
     }
+
+    ensure_updater
 }
 
 # Help
@@ -110,6 +365,11 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "  SATORI_FORCE_ENV   Force container SATORI_ENV (e.g. prod)"
     echo "  SATORI_CENTRAL_URL Override central URL"
     echo "  SATORI_API_URL     Alias override for central URL"
+    echo "  SATORI_AUTO_UPDATE 0 or 1: turn automatic updates off or on for this instance."
+    echo "                     Remembered in ./<instance>/auto-update; without it the file"
+    echo "                     decides, and with no file updates are on"
+    echo "  SATORI_DOCKER_SOCKET Docker socket the updater uses (default: DOCKER_HOST or"
+    echo "                     /var/run/docker.sock)"
     echo "  SATORI_UI_BIND     Address the web UI port opens on (127.0.0.1: only this"
     echo "                     machine and SSH tunnels reach it)"
     echo ""
@@ -124,7 +384,7 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "  (none)      Enter interactive CLI"
     echo "  start       Start the neuron container"
     echo "  stop        Stop the neuron container"
-    echo "  restart     Restart the neuron container"
+    echo "  restart     Pull the latest image and recreate the neuron container"
     echo "  logs        Show container logs"
     echo "  status      Show container status"
     echo "  --help      Show this help"
@@ -147,15 +407,16 @@ fi
 # Commands
 case "$1" in
     start)
+        check_start
         docker start $CONTAINER_NAME
         echo "Satori neuron ${INSTANCE} started (port ${PORT})"
         ;;
     stop)
         docker stop $CONTAINER_NAME 2>/dev/null
-        docker rm $CONTAINER_NAME 2>/dev/null
-        echo "Satori neuron ${INSTANCE} stopped and removed"
+        echo "Satori neuron ${INSTANCE} stopped"
         ;;
     restart)
+        check_wallet
         echo "Restarting Satori neuron ${INSTANCE}..."
         # Stop and remove container
         docker stop $CONTAINER_NAME 2>/dev/null
@@ -178,6 +439,7 @@ case "$1" in
     "")
         # Default: enter CLI
         if ! docker ps --format '{{.Names}}' | grep -q "^${CONTAINER_NAME}$"; then
+            check_start
             echo "Satori neuron ${INSTANCE} is not running. Starting on port ${PORT}..."
             # Try to start existing container, or create new one
             if ! docker start $CONTAINER_NAME 2>/dev/null; then

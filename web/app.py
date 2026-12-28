@@ -70,7 +70,8 @@ def create_app(testing=False):
         """Many routes answer {'error': str(e)}, and some failures have no
         text (a timeout, mostly): the pages test the text and took an empty
         one for success."""
-        if response.is_json:
+        # Never a streamed one: reading it here would hold it whole (the Download of a phone's location).
+        if response.is_json and not response.is_streamed:
             data = response.get_json(silent=True)
             if isinstance(data, dict) and data.get('error') == '':
                 data['error'] = (

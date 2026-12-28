@@ -1,5 +1,5 @@
-"""What an agent is shown (the five tools and their arguments) and the wall the server itself is: no tool takes a
-path, a method, an address or a file, so nothing an agent passes can reach a route but the four fixed ones."""
+"""What an agent is shown (the six tools and their arguments) and the wall the server itself is: no tool takes a
+path, a method, an address or a file, so nothing an agent passes can reach a route but the five fixed ones."""
 import asyncio
 
 import pytest
@@ -11,15 +11,16 @@ ARGUMENTS = {
     'list_streams': {'kind'},
     'stream_history': {'stream', 'provider', 'limit', 'before'},
     'stream_predictions': {'stream', 'provider', 'limit'},
+    'places': {'stream', 'limit', 'before'},
     'log_value': {'stream', 'value', 'at'},
 }
 REQUIRED = {
     'change_neuron_code': set(), 'list_streams': set(), 'stream_history': {'stream'},
-    'stream_predictions': {'stream'}, 'log_value': {'stream', 'value'},
+    'stream_predictions': {'stream'}, 'places': set(), 'log_value': {'stream', 'value'},
 }
-ROUTE_TOOLS = ('list_streams', 'stream_history', 'stream_predictions', 'log_value')
-THE_FOUR = {('GET', '/api/own/streams'), ('GET', '/api/own/history'), ('GET', '/api/own/predictions'),
-            ('POST', '/api/own/log')}
+ROUTE_TOOLS = ('list_streams', 'stream_history', 'stream_predictions', 'places', 'log_value')
+THE_ROUTES = {('GET', '/api/own/streams'), ('GET', '/api/own/history'), ('GET', '/api/own/predictions'),
+              ('GET', '/api/own/places'), ('POST', '/api/own/log')}
 # a name that says where to go rather than what to ask
 WAYS_IN = ('path', 'url', 'uri', 'method', 'route', 'endpoint', 'file', 'host', 'port', 'header', 'body', 'cookie',
            'command', 'cmd', 'shell')
@@ -31,7 +32,7 @@ def tools():
     return {t.name: t for t in asyncio.run(satori_mcp_server.mcp.list_tools())}
 
 
-def test_the_server_has_these_five_tools_and_no_more(tools):
+def test_the_server_has_these_six_tools_and_no_more(tools):
     assert set(tools) == set(ARGUMENTS)
 
 
@@ -56,7 +57,7 @@ def test_every_tool_and_every_argument_says_what_it_is_for(tools):
             assert (spec.get('description') or '').strip(), (name, argument)
 
 
-def test_the_four_that_read_and_write_say_what_they_hold_back_or_leave_to_the_neuron(tools):
+def test_those_that_read_and_write_say_what_they_hold_back_or_leave_to_the_neuron(tools):
     assert 'network' in tools['list_streams'].description.lower()
     assert 'private' in tools['log_value'].description.lower()
     assert 'confidence' in tools['stream_predictions'].description.lower()
@@ -70,7 +71,7 @@ def test_log_value_takes_a_number_or_text_and_at_a_number(tools):
     assert {option['type'] for option in at['anyOf']} == {'integer', 'number', 'null'}
 
 
-# ── The wall: whatever the agent passes, the request is one of the four ──
+# ── The wall: whatever the agent passes, the request is one of the five ──
 
 HOSTILE = ['../wallet/download', '/api/wallet/download', 'lunch?x=1&stream=other', 'lunch#frag', 'a b/../../c',
            'lunch\r\nX-Injected: 1', '%2e%2e/api', 'http://evil.example/', '\\\\host\\share']
@@ -80,7 +81,7 @@ HOSTILE = ['../wallet/download', '/api/wallet/download', 'lunch?x=1&stream=other
 def test_a_stream_name_that_looks_like_a_path_stays_a_query_value(stub, neuron, stream):
     for tool, extra in (('stream_history', {}), ('stream_predictions', {}), ('log_value', {'value': 'x'})):
         call(tool, stream=stream, **extra)
-    assert set(stub.paths) <= THE_FOUR
+    assert set(stub.paths) <= THE_ROUTES
     assert [r.path for r in stub.requests] == ['/api/own/history', '/api/own/predictions', '/api/own/log']
     assert stub.requests[0].query['stream'] == stream          # arrived whole, as a value
     assert stub.requests[1].query['stream'] == stream
@@ -92,7 +93,7 @@ def test_a_stream_name_that_looks_like_a_path_stays_a_query_value(stub, neuron, 
 def test_a_provider_that_looks_like_a_path_stays_a_query_value(stub, neuron, provider):
     call('stream_history', stream='x', provider=provider)
     call('stream_predictions', stream='x', provider=provider)
-    assert set(stub.paths) <= THE_FOUR
+    assert set(stub.paths) <= THE_ROUTES
     assert [r.query['provider'] for r in stub.requests] == [provider, provider]
 
 
@@ -104,22 +105,22 @@ def test_a_kind_that_looks_like_a_path_stays_a_query_value(stub, neuron, kind):
 
 
 CALLS = {'list_streams': {}, 'stream_history': {'stream': 'x'}, 'stream_predictions': {'stream': 'x'},
-         'log_value': {'stream': 'x', 'value': 1}}
+         'places': {}, 'log_value': {'stream': 'x', 'value': 1}}
 
 
 @pytest.mark.parametrize('tool', ROUTE_TOOLS)
 def test_an_argument_the_tool_does_not_have_is_ignored_not_obeyed(stub, neuron, tool):
     call(tool, **CALLS[tool], path='/api/wallet/download', url='http://evil.example/', method='DELETE',
          endpoint='/api/wallet')
-    assert set(stub.paths) <= THE_FOUR and stub.requests
+    assert set(stub.paths) <= THE_ROUTES and stub.requests
     assert all(r.method in ('GET', 'POST') for r in stub.requests)
     assert all('evil' not in str(r.query) and 'evil' not in str(r.body) for r in stub.requests)
 
 
-def test_the_server_calls_no_route_but_the_four(stub, neuron):
+def test_the_server_calls_no_route_but_the_five(stub, neuron):
     for tool in ROUTE_TOOLS:
         call(tool, **CALLS[tool])
-    assert set(stub.paths) == THE_FOUR
+    assert set(stub.paths) == THE_ROUTES
 
 
 def test_the_source_has_no_way_to_reach_a_route_by_name():

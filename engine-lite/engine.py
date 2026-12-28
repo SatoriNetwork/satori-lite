@@ -5,7 +5,9 @@ import copy
 import warnings
 import threading
 import hashlib
+import shutil
 import numpy as np
+import joblib
 import pandas as pd
 from satorilib.concepts import Stream
 from satorilib.logging import INFO, setup, debug, info, warning, error
@@ -88,6 +90,9 @@ CENTRAL_HORIZON_SECONDS = 24 * 3600
 
 # A model with a horizon trains only once its history spans this many of them.
 MIN_HORIZONS_FOR_TRAINED_MODEL = 3
+
+# Where each stream's model files are, in a folder named by its prediction stream's uuid.
+MODELS = '/Satori/Neuron/models/veda'
 
 # How many of its newest values a stream held as an input alone keeps on hand
 # (Engine.holdInput): what a model reads of a stream (interface.CHECK_HISTORY).
@@ -183,6 +188,38 @@ class Engine:
             uuid: model.data for uuid, model in list(self.streamModels.items())
             if uuid != streamUuid and len(getattr(model, 'data', ())) > 0})
         return held
+
+    def forget(self, streamUuid: str, predictionStreamUuid: str) -> None:
+        """Takes one stream out whole (a Wipe of the phone's location): its model in memory, its files and its place
+        in the training queue, its stored values and forecasts, and every other model that took it as an input, which
+        is made again without it. A stream already gone is nothing to do."""
+        self.inputs.pop(streamUuid, None)
+        model = self.streamModels.pop(streamUuid, None)
+        if model is not None:
+            with model._modelLock:      # after what it is doing now; nothing it does later writes
+                model.retired = True
+        for other in list(self.streamModels.values()):
+            other.forgetInput(streamUuid)
+        folder = os.path.join(MODELS, predictionStreamUuid)
+        if os.path.isdir(folder):
+            shutil.rmtree(folder)
+        # Models on disk that took it, of streams not heard from since the start.
+        for name in os.listdir(MODELS) if os.path.isdir(MODELS) else ():
+            for adapter in (NeighboursAdapter, *AUTO_FIRST):
+                path = os.path.join(MODELS, name, f'{adapter.__name__}.joblib')
+                try:
+                    if adapter is NeighboursAdapter:
+                        taken = joblib.load(path).get('neighbours', ())
+                    else:
+                        taken = adapter().load(path, inputs=True).neighbours
+                except Exception:
+                    continue            # no file, or one no model loads
+                if streamUuid in taken:
+                    os.remove(path)
+                    passed = os.path.join(MODELS, name, f'{adapter.__name__}.passed')
+                    if os.path.isfile(passed):
+                        os.remove(passed)
+        self.storage.forget(streamUuid, predictionStreamUuid)
 
     def queuePrediction(self, stream_uuid: str, stream_name: str, value: str, observed_at: str, hash_val: str, t1_value: str = None):
         """Add a prediction to the queue for batch submission."""
@@ -283,6 +320,23 @@ class StreamModel:
     # the newest one's time, the horizon and the pilot
     # (_single_training_iteration).
     _turnDone: Union[tuple, None] = None
+    # Forgotten (Engine.forget): it stores, trains and saves nothing more.
+    retired: bool = False
+    # How many streams have been forgotten beside it: a search under way at
+    # one of them read that stream, so what it found is dropped (_tryExtras).
+    _forgot: int = 0
+
+    def forgetInput(self, streamUuid: str) -> None:
+        """Drops every use of a forgotten stream: a model that takes it as an input is unmade, and trains again."""
+        with self._modelLock:
+            self._forgot += 1
+            for name in ('pilot', 'stable', 'extra'):
+                model = getattr(self, name, None)
+                if streamUuid in getattr(model, 'neighbours', ()):
+                    setattr(self, name, None if name == 'extra' else type(model)(uid=self.streamUuid))
+                    self._turnDone = None
+            self.inputsProfile = tuple(e for e in self.inputsProfile if e['uuid'] != streamUuid)
+            self._searched = {h: s for h, s in (self._searched or {}).items() if streamUuid not in s[1]}
 
     @classmethod
     def createFromServer(
@@ -389,7 +443,7 @@ class StreamModel:
             data: DataFrame with columns [date_time (datetime64 UTC), value, id]
         """
         data = self._finite(data)
-        if data.empty:
+        if data.empty or self.retired:
             return 0
 
         # Build storage frame [epoch, value, id] from the datetime64 column.
@@ -561,7 +615,7 @@ class StreamModel:
         the stream no forecast: the default model gives that one, and
         forecastsWith and _rangeAround say so till the next.
         """
-        if model is None:
+        if model is None or self.retired:
             return None
         self._extraRaised = False
         forecaster = self._forecaster(model)
@@ -622,7 +676,7 @@ class StreamModel:
 
     def modelPath(self) -> str:
         return (
-            '/Satori/Neuron/models/veda/'
+            f'{MODELS}/'
             f'{self.predictionStreamUuid}/'
             f'{self.adapter.__name__}.joblib')
 
@@ -723,19 +777,21 @@ class StreamModel:
         restart: the horizon it passed at in its _passedPath file, and no
         such file for the other extras."""
         with self._modelLock:
+            if self.retired:
+                return
             self.extra, self._extraHorizon = model, horizon
             self._extraRaised = False
-        for adapter in (*AUTO_FIRST, *AUTO_EXTRAS):
-            path = self._passedPath(adapter)
-            try:
-                if type(model) is adapter:
-                    model.save(self._extraPath(adapter))
-                    with open(path, 'w') as passed:
-                        passed.write(str(horizon))
-                elif os.path.isfile(path):
-                    os.remove(path)
-            except OSError as e:
-                warning(f"Could not keep the check's verdict for {self.streamUuid[:8]}: {e}")
+            for adapter in (*AUTO_FIRST, *AUTO_EXTRAS):
+                path = self._passedPath(adapter)
+                try:
+                    if type(model) is adapter:
+                        model.save(self._extraPath(adapter))
+                        with open(path, 'w') as passed:
+                            passed.write(str(horizon))
+                    elif os.path.isfile(path):
+                        os.remove(path)
+                except OSError as e:
+                    warning(f"Could not keep the check's verdict for {self.streamUuid[:8]}: {e}")
 
     def _tryExtras(self, data: pd.DataFrame, horizon: Union[int, None], lastValue: bool = True) -> bool:
         """For a stream on Automatic: each of AUTO_FIRST and then, where the
@@ -760,7 +816,7 @@ class StreamModel:
         newly fitted, if it may stay (_mayStay). Only where nothing passed and
         nothing stays is the record of the one of AUTO_FIRST that failed asked
         (_byRecord): its pass is not the extra and changes nothing about it."""
-        found, tried, stay, failed = None, [], None, None
+        found, tried, stay, failed, forgot = None, [], None, None, self._forgot
         # the extra in force, where it may stay: the default gives the last value
         inForce = self.extra if lastValue and self._extraHorizon == horizon else None
         self._awaits, self._searchWaits = None, False
@@ -772,8 +828,11 @@ class StreamModel:
                     if adapter in AUTO_FIRST:
                         self._awaits = adapter
                         continue
-                    if type(self.extra) in AUTO_FIRST and type(self.extra).__name__ in tried:
-                        self._keepExtra(stay, horizon)
+                    with self._modelLock:
+                        if forgot != self._forgot:
+                            return False
+                        if type(self.extra) in AUTO_FIRST and type(self.extra).__name__ in tried:
+                            self._keepExtra(stay, horizon)
                     if any(a.__name__ in tried for a in AUTO_FIRST):
                         inForce = self.extra is not None and self._extraHorizon == horizon
                         self._byRecord(None if inForce else failed, data, horizon)
@@ -817,8 +876,11 @@ class StreamModel:
             type(self.extra) in AUTO_FIRST and self._extraHorizon == horizon
             and type(self.extra).__name__ not in tried
             and (self.extra.model is None or self._awaits is type(self.extra)))
-        if found is not None or not notAsked:
-            self._keepExtra(found, horizon)
+        with self._modelLock:
+            if forgot != self._forgot:
+                return False        # a stream it may have read is gone: the turn is tried again
+            if found is not None or not notAsked:
+                self._keepExtra(found, horizon)
         # the same for the record's pass: left where it could not be asked
         unasked = (
             self.recordPass is not None and type(self.recordPass).__name__ not in tried
@@ -866,10 +928,13 @@ class StreamModel:
             try:
                 record, path = self._recordOf(adapter, horizon)
                 passed = recordBeatsLastValue(model, data, horizon, record)
-                if record.changed or passed or record.passed is not None:
-                    record.passed = list(model.missRange or ()) if passed else None
-                    if not record.save(path):
-                        warning(f"Could not keep the record of {adapter.__name__} for {self.streamUuid[:8]}")
+                with self._modelLock:
+                    if self.retired:
+                        return False
+                    if record.changed or passed or record.passed is not None:
+                        record.passed = list(model.missRange or ()) if passed else None
+                        if not record.save(path):
+                            warning(f"Could not keep the record of {adapter.__name__} for {self.streamUuid[:8]}")
             except Exception as e:
                 warning(f"No record of {adapter.__name__} for {self.streamUuid[:8]}: {e}")
                 passed = False
@@ -877,6 +942,8 @@ class StreamModel:
             self._dropRecordPass()
             return False
         with self._modelLock:
+            if self.retired:
+                return False
             self.recordPass, self._recordHorizon, self._extraRaised = model, horizon, False
         info(
             f"Stream {self.streamUuid[:8]}: {adapter.__name__} passed by its longer record, used while the stream moves",
@@ -889,13 +956,15 @@ class StreamModel:
             return
         with self._modelLock:
             adapter, self.recordPass = type(self.recordPass), None
-        try:
-            record, path = self._recordOf(adapter, self._recordHorizon)
-            if record.passed is not None:
-                record.passed = None
-                record.save(path)
-        except Exception as e:
-            warning(f"Could not keep the record of {adapter.__name__} for {self.streamUuid[:8]}: {e}")
+            if self.retired:
+                return
+            try:
+                record, path = self._recordOf(adapter, self._recordHorizon)
+                if record.passed is not None:
+                    record.passed = None
+                    record.save(path)
+            except Exception as e:
+                warning(f"Could not keep the record of {adapter.__name__} for {self.streamUuid[:8]}: {e}")
 
     def _loadRecordPass(self) -> None:
         """At a start: the pass its record's file holds at this stream's horizon."""
@@ -946,7 +1015,7 @@ class StreamModel:
         with them is not the extra any more (another took its place while
         this one was loading, or it could not be asked for a turn)."""
         adapter, path = type(alone), self._extraPath(type(alone))
-        stay = None
+        stay, forgot = None, self._forgot
         if self._searched is None:
             self._searched = {}
         searched, inputs = self._searched.get(horizon, (None, []))
@@ -985,16 +1054,19 @@ class StreamModel:
                         stay, inputs = joint, joint.neighbours
         except Exception as e:
             warning(f"No inputs for {adapter.__name__} on {self.streamUuid[:8]}: {e}")
-        if searched is not None:
-            self._searched[horizon] = searched, inputs
-        alone.searched, alone.horizon = searched, horizon
-        if not passed:
-            if stay is None and self._mayStay(alone, inForce):
-                stay = alone
-            if stay is not None:        # checked again at each turn (_tryExtras)
-                stay.stayed, stay.searched, stay.horizon = True, searched, horizon
-            if searched is not None:    # no verdict: the file keeps when it was searched
-                (alone if stay is None else stay).save(path)
+        with self._modelLock:
+            if self.retired or forgot != self._forgot:
+                return alone, passed, stay      # a stream it may have read is gone: nothing is kept (_tryExtras)
+            if searched is not None:
+                self._searched[horizon] = searched, inputs
+            alone.searched, alone.horizon = searched, horizon
+            if not passed:
+                if stay is None and self._mayStay(alone, inForce):
+                    stay = alone
+                if stay is not None:        # checked again at each turn (_tryExtras)
+                    stay.stayed, stay.searched, stay.horizon = True, searched, horizon
+                if searched is not None:    # no verdict: the file keeps when it was searched
+                    (alone if stay is None else stay).save(path)
         return alone, passed, stay
 
     def _awaitedIsIn(self) -> bool:
@@ -1084,7 +1156,7 @@ class StreamModel:
         a stream trains once for each new value, and once more when a model it
         could not yet ask is loaded (_awaitedIsIn)."""
         with self._modelLock:
-            if len(self.data) == 0:
+            if len(self.data) == 0 or self.retired:
                 return
             # First: a choice made in Settings gives another pilot, so a turn.
             self.chooseAdapter(inplace=True)
@@ -1155,24 +1227,29 @@ class StreamModel:
         fallback = XgbAdapter(uid=self.streamUuid)
         try:
             fallback.fit(data=data, horizonSeconds=self.horizonSeconds)
-            if fallback.model is not None:
-                fallback.save(self._fallbackPath())
+            with self._modelLock:
+                if self.retired:
+                    return
+                if fallback.model is not None:
+                    fallback.save(self._fallbackPath())
         except Exception as e:
             warning(f"The default model did not train for {self.streamUuid[:8]}: {e}")
             fallback = None
         with self._modelLock:
+            if self.retired:
+                return
             self._passedCheck = type(model) if passed else None
             self._checkedRange = model.missRange if passed else None
             self.fallback = fallback or self.fallback
-        try:
-            path = self._passedPath(type(model))
-            if passed:
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                open(path, 'w').close()
-            elif os.path.isfile(path):
-                os.remove(path)
-        except OSError as e:
-            warning(f"Could not keep the check's verdict for {self.streamUuid[:8]}: {e}")
+            try:
+                path = self._passedPath(type(model))
+                if passed:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    open(path, 'w').close()
+                elif os.path.isfile(path):
+                    os.remove(path)
+            except OSError as e:
+                warning(f"Could not keep the check's verdict for {self.streamUuid[:8]}: {e}")
         info(
             f"Stream {self.streamUuid[:8]}: {type(model).__name__} "
             + ("beat the last value on the stream's past and is used" if passed
@@ -1204,7 +1281,8 @@ class StreamModel:
         or raised, the model was not saved) is tried again at the next turn.
         """
         with self._modelLock:
-            if len(self.data) == 0:
+            # A Wipe may have come since the turn's own look, and took this lock to say so.
+            if len(self.data) == 0 or self.retired:
                 return True
 
             self.chooseAdapter(inplace=True)

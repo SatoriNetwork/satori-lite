@@ -42,6 +42,8 @@ NEVER = {
 ALLOW = [
     # The names of OwnTracks' own fields, which a person types the code into (the Pub/Sub page's 'Show my code').
     ('dashboard.html', 'OwnTracks password'),
+    # Ingest, which reads a phone's points on their way in: who else can read what a relay keeps (My life's Wipe).
+    ('my_life.html', 'only this neuron and our server can read it'),
 ]
 
 

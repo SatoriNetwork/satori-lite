@@ -1,4 +1,4 @@
-"""Direct links, the bridge (satorineuron/direct_bridge.py; design /tmp/owner-satori/lite-direct-design.md, sections 6 and 7, test 6).
+"""Direct links, the bridge (satorineuron/direct_bridge.py).
 
 What the bridge is: a link dressed as a loopback websocket, `ws://127.0.0.1:<port>/webrtc/<peer>`, the app's peerSocket (src/nostr/peer.js)
 for nostr-sdk, which takes it for a relay and redials it about 13 s after it drops. It knows nothing of nostr: every socket that

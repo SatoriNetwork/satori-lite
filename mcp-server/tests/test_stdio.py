@@ -33,7 +33,7 @@ def child_env(stub, docker):
     return {'PATH': os.environ['PATH'], 'SATORI_NEURON_URL': stub.url(), 'SATORI_AGENT_TOKEN': TOKEN}
 
 
-def test_the_server_starts_lists_five_tools_and_answers_calls_over_stdio(stub, child_env):
+def test_the_server_starts_lists_six_tools_and_answers_calls_over_stdio(stub, child_env):
     async def session_work(session):
         tools = await session.list_tools()
         names = sorted(t.name for t in tools.tools)
@@ -47,7 +47,7 @@ def test_the_server_starts_lists_five_tools_and_answers_calls_over_stdio(stub, c
     print('list_streams ->', streams.structuredContent)
     print('log_value ->', logged.structuredContent)
     print('change_neuron_code ->', code.structuredContent['facts'])
-    assert names == ['change_neuron_code', 'list_streams', 'log_value', 'stream_history', 'stream_predictions']
+    assert names == ['change_neuron_code', 'list_streams', 'log_value', 'places', 'stream_history', 'stream_predictions']
     assert not streams.isError and streams.structuredContent['streams'][0]['stream'] == 'km moved'
     assert json.loads(streams.content[0].text) == streams.structuredContent
     assert not logged.isError and logged.structuredContent['private'] is True

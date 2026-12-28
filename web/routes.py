@@ -1718,6 +1718,22 @@ def register_routes(app):
         _notifications_cache.update(at=time.time(), items=items)
         return items
 
+    # A neuron started by an old launcher (no SATORI_UPDATER) has no updater:
+    # tell it once, in the bell, how to get one. The id is far above central's.
+    UPDATER_NOTE_ID = 2_000_000_000
+    UPDATER_NOTE = {
+        'id': UPDATER_NOTE_ID,
+        'message': 'Run install.sh again to get automatic updates: '
+                   'curl -fsSL https://raw.githubusercontent.com/SatoriNetwork/satori-lite/main/install.sh | bash',
+        'level': 'info', 'link_url': None, 'link_label': None,
+        'starts_at': None, 'expires_at': None,
+    }
+
+    def _needs_updater_note() -> bool:
+        return (not os.environ.get('SATORI_UPDATER')
+                and os.environ.get('SATORI_ENV') == 'prod'
+                and os.path.exists('/.dockerenv'))
+
     def _read_notification_ids() -> set:
         from satorineuron import config
         return set(config.get().get('notifications read', []) or [])
@@ -1726,7 +1742,10 @@ def register_routes(app):
     @login_required
     def api_get_notifications():
         read = _read_notification_ids()
-        items = [dict(n, read=n.get('id') in read) for n in _central_notifications()]
+        notes = list(_central_notifications())
+        if _needs_updater_note():
+            notes.append(UPDATER_NOTE)
+        items = [dict(n, read=n.get('id') in read) for n in notes]
         return jsonify({'notifications': items})
 
     @app.route('/api/notifications/read', methods=['POST'])
@@ -2939,6 +2958,13 @@ def register_routes(app):
             username, password = getattr(startup, method)()
         except RuntimeError as e:
             return jsonify({'error': str(e)}), 503
+        if method == 'ingestMakeCode':   # Ingest retires the older codes only once it has heard of the new one
+            try:
+                ingest.ask_directory(startup.networkDB, startup._networkSecretHex, startup.ingestUrl)
+                more = {'cut_off': True}
+            except Exception as e:
+                logger.warning(f'New code: Ingest has not taken it, so older codes still work there: {e}')
+                more = {'cut_off': False}
         config = ingest.owntracks_config(startup.ingestUrl, username, password)
         link = ingest.owntracks_link(config)
         return jsonify({'username': username, 'password': password, 'config': config,
@@ -2976,7 +3002,8 @@ def register_routes(app):
     @app.route('/api/ingest/code/new', methods=['POST'])
     @login_required
     def api_ingest_code_new():
-        """A new code, for a lost phone: it retires every older one, so every phone set up before is cut off."""
+        """A new code, for a lost phone: it retires every older one, so every phone set up before is cut off. Ingest is
+        told at once; `cut_off` False says it has not taken it yet (the asks after a new code go on telling it)."""
         return _ingest_code_answer('ingestMakeCode')
 
     @app.route('/api/ingest/phones', methods=['GET'])
@@ -2985,6 +3012,7 @@ def register_routes(app):
         """The neuron's phone streams (subscriptions of Ingest's key): each one's name, a short phone name (the
         <phone> of owntracks-<phone>-<type>, else the whole name), how many points it holds and the time of the
         newest (None with no point). The Show my code panel polls it for a sign that a phone's first point came."""
+        from satorineuron import ingest
         startup = get_startup()
         if not startup:
             return jsonify({'error': 'Startup not initialized'}), 503
@@ -2993,8 +3021,8 @@ def register_routes(app):
             if not _is_ingest_stream(startup, sub['provider_pubkey']):
                 continue
             name, key = sub['stream_name'], sub['provider_pubkey']
-            found = re.fullmatch(r'owntracks-(.+)-[^-]+', name)
-            phones.append({'stream_name': name, 'phone': found.group(1) if found else name,
+            found = ingest.phone_of(name)
+            phones.append({'stream_name': name, 'phone': found[0] if found else name,
                            'points': startup.networkDB.observation_count(name, key),
                            'newest': startup.networkDB.last_observation_time(name, key)})
         return jsonify({'phones': phones})

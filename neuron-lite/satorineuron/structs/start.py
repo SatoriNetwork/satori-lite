@@ -62,7 +62,6 @@ class StartupDagStruct(object):
         runMode: RunMode = False,
         sendToUI: Callable = None,
         urlServer: str = None,
-        urlMundo: str = None,
         urlPubsubs: list[str] = None,
         *args
     ):
@@ -73,7 +72,6 @@ class StartupDagStruct(object):
         self.latestConnectionStatus: dict = None
         self.env: str = None
         self.urlServer: str = None
-        self.urlMundo: str = None
         self.urlPubsubs: [str] = None
         self.paused: bool = None
         self.pauseThread: Union[threading.Thread, None] = None

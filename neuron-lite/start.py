@@ -25,7 +25,7 @@ from satorineuron import config
 from satorineuron import derived
 from satorineuron import ingest
 from satorineuron import VERSION
-from satorineuron.network_db import PUBLIC, is_private, getMaxTotalStreams
+from satorineuron.network_db import PUBLIC, is_private
 from satorineuron.relay_manager import LocalRelayManager
 from satorineuron.relay_watch import RelayWatch
 from satorineuron.init.wallet import WalletManager, readWalletLink
@@ -545,7 +545,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
     def _networkChooseStreams(self, listed, mine: dict, count) -> list:
         """Which of central's listed streams this neuron predicts: `count` of
         them (`streams_a_day`: central counts a peer's first that many a
-        day, prime 11-30), all when central gives no count. Not one the user
+        day), all when central gives no count. Not one the user
         unsubscribed from or stopped predicting; first those the user
         subscribed to by hand, then the rest in this neuron's own order, its
         key's (rendezvous hashing: sha256 of key and name), so the network
@@ -577,8 +577,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
 
         Central lists every stream it rewards (`streams` in
         /peer/relay-config) and how many a neuron predicts (`streams_a_day`);
-        which of them is the neuron's own choice (prime, 11-29;
-        _networkChooseStreams). Each chosen is subscribed with its
+        which of them is the neuron's own choice
+        (_networkChooseStreams). Each chosen is subscribed with its
         prediction stream. One the user unsubscribed from stays so (its row
         is kept, no longer central's) and is not taken up again here; one
         the user stopped predicting stays subscribed and unpredicted; either
@@ -1336,16 +1336,6 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             # The private relay lets Ingest's events in by its key, and
             # strfry reads its write policy only at start.
             self.localRelay.ensure_state_async()
-        try:
-            # The streams made of a phone's points (docs/derived-streams.md):
-            # on every ask, so a crash between subscribing and deriving is
-            # repaired, in the thread the database work belongs in.
-            if await asyncio.to_thread(
-                    derived.ensure, db, key, self.nostrPubkey,
-                    getMaxTotalStreams()):
-                self.derivedWakeSync()
-        except Exception as e:
-            logging.warning(f'Derived: streams of the phone not made: {e}')
         rows = [s for s in await asyncio.to_thread(db.get_all)
                 if key and s['provider_pubkey'] == key]
         relays = sorted({s['relay_url'] for s in rows if s['active']})

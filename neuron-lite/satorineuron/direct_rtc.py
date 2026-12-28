@@ -10,6 +10,8 @@ wrapper changes of aiortc's:
     - a description given to setRemoteDescription may be any object with .type and .sdp;
     - close() is synchronous (aiortc's is a coroutine): it starts that one on the loop the connection was made in and returns
       at once, from that loop's thread or another;
+    - gathering, which aiortc does inside setLocalDescription, is never cut short: a caller that is cancelled leaves it running,
+      and close() waits for its end (cut short, it leaves its TURN allocation refreshed until the process ends);
     - events through .on(name, fn) and .remove_listener(name, fn), as aiortc's pyee does; data channels are aiortc's own.
 
 TURN over tcp, first. aioice (aiortc's ICE) uses one TURN server and takes the first TURN url it is given, and Central lists
@@ -92,6 +94,7 @@ class RtcPeerConnection:
         self._loop = asyncio.get_running_loop()
         self._relayOnly = relayOnly
         self._closed = False
+        self._gathering = None  # setLocalDescription's task, in which aiortc gathers
 
     # -- what the core reads ------------------------------------------------------------------------------------------------
 
@@ -138,7 +141,11 @@ class RtcPeerConnection:
         return await self._pc.createAnswer()
 
     async def setLocalDescription(self, description):
-        await self._pc.setLocalDescription(description)
+        """aiortc gathers in this. A gathering cancelled, or closed under, leaves the TURN allocation it was making refreshed for as
+        long as the process runs (aioice 0.10 and 0.15): so it is a task of its own, which the caller's cancel does not reach."""
+        self._gathering = self._loop.create_task(self._pc.setLocalDescription(description))
+        self._gathering.add_done_callback(lambda t: t.cancelled() or t.exception())  # a caller that gave up reads no error
+        await asyncio.shield(self._gathering)
 
     async def setRemoteDescription(self, description):
         await self._pc.setRemoteDescription(RTCSessionDescription(sdp=description.sdp, type=description.type))
@@ -166,6 +173,8 @@ class RtcPeerConnection:
 
     async def _close(self):
         try:
+            if self._gathering is not None:
+                await asyncio.wait([self._gathering])  # its end, however it ends
             await self._pc.close()
         except Exception as err:
             log.info('direct link: closing a peer connection failed: %s', err)
