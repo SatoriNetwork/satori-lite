@@ -18,6 +18,7 @@ from .life import NAMES, _names
 logger = logging.getLogger(__name__)
 
 PAGE = 5000        # how many points a Download reads and sends at once
+RELAY_RETRY_SECONDS = 3     # a Wipe that restarted the own relay waits this before asking Ingest again
 
 
 class NotWiped(Exception):
@@ -108,7 +109,7 @@ def wipe(startup) -> bool:
             with startup._engineLock:           # no model of one is half made
                 for name, provider in streams:
                     engine.forget(*(i.uuid for i in relay_stream_ids(name, provider)))
-        startup.localRelay.delete_events(keys)
+        restarted = startup.localRelay.delete_events(keys)
     except NotWiped:
         raise
     except sqlite3.OperationalError as e:
@@ -118,7 +119,14 @@ def wipe(startup) -> bool:
     except Exception as e:
         raise NotWiped(str(e) or type(e).__name__) from e
     try:
-        ingest.wipe_relay(db, startup._networkSecretHex, startup.ingestUrl)
+        try:
+            ingest.wipe_relay(db, startup._networkSecretHex, startup.ingestUrl)
+        except Exception:
+            if not restarted:
+                raise
+            # The restart dropped Ingest's connection to the own relay: its first publish can time out meanwhile.
+            time.sleep(RELAY_RETRY_SECONDS)
+            ingest.wipe_relay(db, startup._networkSecretHex, startup.ingestUrl)
     except Exception as e:
         logger.warning("The relay's copy of the phone location was not replaced: %s", e)
         return False

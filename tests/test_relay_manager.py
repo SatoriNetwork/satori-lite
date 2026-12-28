@@ -112,6 +112,9 @@ def test_settings_page_shows_the_local_relay_as_its_manager_reports_it():
             'id="relayLastHealth">2026-03-24T11:01:00Z<'):
         assert shown in page
     assert 'Docker' not in page
+    public_card = page[page.index('id="relayModeCardPublic"'):page.index('id="relayModeCardPrivate"')]
+    assert ('For the Satori Service to find and reward this relay, add its public URL under '
+            'External Relay Connections.') in ' '.join(public_card.split())
 
 
 def test_status_names_no_docker(tmp_path, monkeypatch):
@@ -329,3 +332,69 @@ def test_delete_events_that_fails_says_so(tmp_path, monkeypatch):
     monkeypatch.setattr('satorineuron.relay_manager.DEFAULT_STRFRY_BIN', str(tmp_path / 'none'))
     with pytest.raises(RuntimeError, match='strfry'):
         manager.delete_events({'aa'})
+
+
+# The running relay is stopped for the delete: two processes must not have
+# the database open at once (MDB_BAD_RSLOT kills the relay on a bind mount).
+
+def _running_relay(tmp_path, monkeypatch, exit_code=0, start_error=None):
+    """A manager whose private relay runs, and what was done to it, in the order done."""
+    manager, said = _strfry(tmp_path, monkeypatch, exit_code=exit_code)
+    _database(tmp_path, 'private')
+
+    def note(step):
+        with said.open('a') as out:     # the fake strfry writes its arguments here too
+            out.write(step + '\n')
+
+    def start(mode):
+        note(f'start {mode}')
+        if start_error:
+            raise start_error
+    monkeypatch.setattr(manager, '_stop_mode_process', lambda mode: note(f'stop {mode}') or True)
+    monkeypatch.setattr(manager, '_start_mode_process', start)
+    return manager, lambda: [line for line in said.read_text().splitlines() if not line.startswith('--')]
+
+
+def test_delete_events_stops_the_running_relay_for_the_delete_and_starts_it_again(tmp_path, monkeypatch):
+    manager, done = _running_relay(tmp_path, monkeypatch)
+    assert manager.delete_events({'aa'}) is True        # a running relay was stopped for it
+    assert done() == ['stop private', 'delete', 'start private']
+
+
+def test_delete_events_leaves_a_relay_that_was_not_running_off(tmp_path, monkeypatch):
+    manager, _ = _strfry(tmp_path, monkeypatch)
+    _database(tmp_path, 'private')
+    started = []
+    monkeypatch.setattr(manager, '_start_mode_process', started.append)
+    assert manager.delete_events({'aa'}) is False
+    assert manager.delete_events(set()) is False
+    assert started == []
+
+
+@pytest.mark.parametrize('failure', ['exit', 'timeout'])
+def test_delete_events_that_fails_starts_the_relay_again_and_says_so(tmp_path, monkeypatch, failure):
+    manager, done = _running_relay(tmp_path, monkeypatch, exit_code=1)
+    error, said = RuntimeError, 'strfry error: no'
+    if failure == 'timeout':
+        error, said = subprocess.TimeoutExpired, 'timed out'
+
+        def time_out(args, **kwargs):
+            raise subprocess.TimeoutExpired(args, kwargs['timeout'])
+        monkeypatch.setattr('satorineuron.relay_manager.subprocess.run', time_out)
+    with pytest.raises(error, match=said):
+        manager.delete_events({'aa'})
+    assert done()[-1] == 'start private'
+
+
+def test_delete_events_with_a_relay_that_does_not_start_again_keeps_the_error_for_settings(tmp_path, monkeypatch):
+    manager, done = _running_relay(tmp_path, monkeypatch, start_error=RuntimeError('cannot bind to port 7171'))
+    assert manager.delete_events({'aa'}) is True        # the events are deleted: no raise
+    assert done() == ['stop private', 'delete', 'start private']
+    assert 'cannot bind to port 7171' in manager.status()['last_error']
+
+
+def test_a_relay_that_does_not_start_again_does_not_hide_why_the_delete_failed(tmp_path, monkeypatch):
+    manager, _ = _running_relay(tmp_path, monkeypatch, exit_code=1, start_error=RuntimeError('cannot bind'))
+    with pytest.raises(RuntimeError, match='strfry error: no'):
+        manager.delete_events({'aa'})
+    assert 'cannot bind' in manager._last_error

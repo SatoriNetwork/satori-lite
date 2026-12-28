@@ -135,22 +135,39 @@ class LocalRelayManager:
         with self._lock:
             return self._stop_all_locked()
 
-    def delete_events(self, pubkeys) -> None:
+    def delete_events(self, pubkeys) -> bool:
         """Delete every event these keys signed from this neuron's own relay: from each mode's database that holds
-        any, running or not. With no key or no database there is nothing to do; RuntimeError when strfry cannot."""
+        any, running or not. A running relay is stopped for the delete and started again after it, the delete failed
+        or not: beside a running relay strfry delete can kill it (MDB_BAD_RSLOT). One that does not start again is
+        logged and left in `_last_error` for Settings, not raised, the events being deleted. With no key or no
+        database there is nothing to do; RuntimeError when strfry cannot, TimeoutExpired when it takes too long. True
+        when a running relay was stopped for the delete, which drops the connections to it, else False."""
         if not pubkeys:
-            return              # an empty author list is left to nobody's reading of it
+            return False        # an empty author list is left to nobody's reading of it
+        stopped = False
         with self._lock:
             for mode in ('public', 'private'):
                 if not (self._db_dir(mode) / 'data.mdb').exists():
                     continue
-                done = subprocess.run(
-                    [self._strfry_bin(), f'--config={self._conf_path(mode)}', 'delete',
-                     '--filter=' + json.dumps({'authors': sorted(pubkeys)})],
-                    cwd=str(self._mode_dir(mode)), capture_output=True, text=True, timeout=120)
-                if done.returncode:
-                    said = (done.stderr.strip().splitlines() or [f'exit {done.returncode}'])[-1]
-                    raise RuntimeError(f"the {mode} relay's events could not be deleted: {said}")
+                was_running = self._stop_mode_process(mode)
+                stopped = stopped or was_running
+                try:
+                    done = subprocess.run(
+                        [self._strfry_bin(), f'--config={self._conf_path(mode)}', 'delete',
+                         '--filter=' + json.dumps({'authors': sorted(pubkeys)})],
+                        cwd=str(self._mode_dir(mode)), capture_output=True, text=True, timeout=120)
+                    if done.returncode:
+                        said = (done.stderr.strip().splitlines() or [f'exit {done.returncode}'])[-1]
+                        raise RuntimeError(f"the {mode} relay's events could not be deleted: {said}")
+                finally:
+                    if was_running:
+                        try:
+                            self._start_mode_process(mode)
+                        except Exception as exc:
+                            self._last_error = f'the {mode} relay did not start again: {exc}'
+                            self._last_status = 'error'
+                            logging.error(f'Relay: {self._last_error}')
+        return stopped
 
     @staticmethod
     def _strfry_bin() -> str:

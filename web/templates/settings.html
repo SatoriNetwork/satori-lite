@@ -948,6 +948,7 @@
                                 <label class="form-label" for="relayPublicHostInput">Advertised host / domain</label>
                                 <input type="text" class="form-control" id="relayPublicHostInput" value="{{ relay_status.public_host or '' }}" placeholder="yourdomain.example" onclick="event.stopPropagation()">
                                 <div class="mode-port-help">Optional. Use your public domain if peers should connect through DNS instead of the current IP.</div>
+                                <div class="mode-port-help">For the Satori Service to find and reward this relay, add its public URL under External Relay Connections.</div>
                             </div>
                         </div>
 

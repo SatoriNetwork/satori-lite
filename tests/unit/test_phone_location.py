@@ -621,6 +621,29 @@ def test_nothing_is_asked_of_ingest_when_the_wipe_here_did_not_finish(neuron, pa
     assert wipe(browser).status_code == 500 and server.asked == []
 
 
+# The own relay's restart drops Ingest's connection to it, and the first
+# publish after that can time out while Ingest reconnects.
+
+@pytest.mark.parametrize('restarted, back, replaced, asks, waits', [
+    (True, True, True, 2, [3]),         # the second ask gets through
+    (True, False, False, 2, [3]),       # two asks and no more
+    (False, True, False, 1, []),        # no relay restarted: one ask, no wait
+])
+def test_ingest_is_asked_once_more_when_the_own_relay_was_restarted(
+        neuron, parts, server, browser, monkeypatch, restarted, back, replaced, asks, waits):
+    world(neuron.networkDB)
+    server.raises, waited = requests.Timeout('slow'), []
+
+    def sleep(seconds):
+        waited.append(seconds)
+        if back:
+            server.raises = None
+    monkeypatch.setattr(holding, 'time', SimpleNamespace(time=lambda: NOW, sleep=sleep))
+    monkeypatch.setattr(parts, 'delete_events', lambda keys: restarted)
+    assert wipe(browser).get_json() == {'success': True, 'relay_replaced': replaced}
+    assert len(server.asked) == asks and waited == waits
+
+
 # ── 6. New code, for a lost phone ───────────────────────────────────
 
 NEW_CODE_SAID = 'Phones set up before are cut off'
