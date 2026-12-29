@@ -544,7 +544,7 @@ echo   satori 2 stop       # Stop instance 2
 echo   satori local restart # Restart with local latest image
 echo   satori 3 logs       # Show logs for instance 3
 echo.
-echo Web UI: http://localhost:24601 (24602 for instance 2, ...)
+echo Web UI: https://localhost:24601 (24602 for instance 2, ...)
 echo.
 echo Data persists in: .\^<instance^>\config, wallet, models, data
 exit /b 0
