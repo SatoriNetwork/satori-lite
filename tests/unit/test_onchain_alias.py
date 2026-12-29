@@ -90,8 +90,7 @@ def test_the_wallet_manager_gives_the_onchain_alias_else_the_alias(tmp_path):
 class TestRegisterEachForItsJob:
     def _register(self, app, manager, secret=None, posted=None):
         import web.routes as routes
-        startup = MagicMock(nostrPubkey=Keys.parse(NOSTR_SECRET).public_key().to_hex())
-        startup._nostrSecret.return_value = secret
+        startup = MagicMock(nostrPubkey=Keys.parse(NOSTR_SECRET).public_key().to_hex(), nostrSecret=secret)
         answer = MagicMock(status_code=200)
         answer.json.return_value = {'success': True, 'peer_id': 7, 'wallet_address': WALLET}
         challenges = []

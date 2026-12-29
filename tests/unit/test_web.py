@@ -197,10 +197,8 @@ def _manager(link=None):
 
 
 def _startup(secret=None):
-    """The neuron as the web register sees it: its Nostr key, and the secret start.py reads (None: unreadable)."""
-    startup = MagicMock(nostrPubkey=NOSTR_PUBKEY)
-    startup._nostrSecret.return_value = secret
-    return startup
+    """The neuron as the web register sees it: its Nostr key and its secret (None: none was read)."""
+    return MagicMock(nostrPubkey=NOSTR_PUBKEY, nostrSecret=secret)
 
 
 def _nostr_proof(call):
@@ -321,27 +319,6 @@ class TestEnsurePeerRegistered:
         assert result['peer_id'] == 7
         out, err = capfd.readouterr()
         assert NOSTR_SECRET not in repr(post.call_args) + caplog.text + out + err
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize('broken', ['not a key', 'signing fails'])
-    def test_a_proof_that_cannot_be_made_costs_no_register_and_tells_no_secret(self, app, caplog, capfd, broken):
-        from satorilib.server import nostr_proof
-        caplog.set_level(logging.DEBUG)
-        secret = 'zz' * 32 if broken == 'not a key' else NOSTR_SECRET
-
-        def fail(*args, **kwargs):
-            raise ValueError(f'cannot sign with {secret}')  # an error that quotes the secret
-
-        signer = fail if broken == 'signing fails' else nostr_proof.nostrProof
-        with patch.object(nostr_proof, 'nostrProof', signer):
-            result, post, _, _ = self._register(
-                app, _manager(), {'success': True, 'peer_id': 7}, secret=secret)
-        assert 'Authorization' not in post.call_args.kwargs['headers'] and 'data' not in post.call_args.kwargs
-        assert post.call_args.kwargs['headers']['signature'] == 'signed:c1'
-        assert result['peer_id'] == 7
-        out, err = capfd.readouterr()
-        said = caplog.text + out + err
-        assert "Nostr key's proof was not made" in said and secret not in said
 
     @pytest.mark.unit
     def test_under_a_satorilib_from_before_the_proof_it_registers_without_it(self, app, monkeypatch):

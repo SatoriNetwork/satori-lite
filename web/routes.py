@@ -475,7 +475,7 @@ def _nostr_proof(url, nostr_pubkey, alias_pubkey, challenge):
     except ImportError:
         return {}, {}
     return registerProof(
-        nostr_pubkey, get_startup()._nostrSecret(), url, alias_pubkey, challenge)
+        nostr_pubkey, get_startup().nostrSecret, url, alias_pubkey, challenge)
 
 
 def _alias_proof(api_url, alias):
