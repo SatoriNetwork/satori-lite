@@ -392,6 +392,55 @@ def test_the_ui_bind_is_remembered(box):
     assert '-p 0.0.0.0:24601:24601 ' in run()
 
 
+# ---- a relay given by the line ----
+
+HOST = 'SATORI_RELAY_PUBLIC_HOST'
+
+
+def restart(box, *env):
+    box.clear()
+    code, out = box.run('restart', env=env)
+    assert code == 0, out
+    return mounted(box)
+
+
+@pytest.mark.parametrize('value', ['203.0.113.10', 'my relay', 'a&b', '[2001:db8::1]'])
+def test_the_relay_host_is_passed_in_as_one_argument(box, value):
+    restart(box, '%s=%s' % (HOST, value))
+    args = (box.root / 'state' / 'neuron-args').read_text().splitlines()
+    assert args[args.index('%s=%s' % (HOST, value)) - 1] == '-e'
+    assert args[-1] == 'satorinet/satori-lite:latest'
+
+
+def test_no_relay_host_is_passed_in_when_none_is_given(box):
+    assert HOST not in restart(box)
+
+
+def test_a_relay_given_by_the_line_keeps_the_page_on_this_computer(box):
+    assert '-p 127.0.0.1:24601:24601 ' in restart(box, HOST + '=203.0.113.10')
+    assert '-p 127.0.0.1:24601:24601 ' in restart(box)
+
+
+def test_a_bind_given_with_the_relay_host_wins(box):
+    assert '-p 0.0.0.0:24601:24601 ' in restart(box, 'SATORI_UI_BIND=0.0.0.0', HOST + '=203.0.113.10')
+
+
+def test_a_remembered_bind_wins_over_the_relay_hosts_default(box):
+    restart(box, 'SATORI_UI_BIND=0.0.0.0')
+    assert '-p 0.0.0.0:24601:24601 ' in restart(box, HOST + '=203.0.113.10')
+
+
+@pytest.mark.parametrize('args, name', [
+    (('relay-key',), 'satori-1'),
+    pytest.param(('2', 'relay-key'), 'satori-2', marks=pytest.mark.skipif(
+        WINE, reason="Wine's findstr has no [0-9], so no instance number")),
+])
+def test_relay_key_runs_the_images_file(box, args, name):
+    code, out = box.run(*args)
+    assert code == 0, out
+    assert box.calls()[-1] == 'exec %s python /Satori/Neuron/relay_key.py' % name
+
+
 # ---- stop ----
 
 def test_stop_keeps_the_container(box):

@@ -6,6 +6,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -39,6 +40,29 @@ class LocalRelayManager:
         self.public_host = ''
         self.private_host = ''
         self._base_name = f"satori-local-relay-{startup.uiPort}"
+        self._take_given()
+
+    def _take_given(self) -> None:
+        """A host given on the line that starts the neuron (SATORI_RELAY_PUBLIC_HOST) turns its public relay on, once for each
+        new value: the container keeps its environment through restarts and updates, and what is changed in Settings stays."""
+        given = os.environ.get('SATORI_RELAY_PUBLIC_HOST', '').strip()
+        if not given:
+            return
+        host = self._coerce_host(given)
+        if not host:
+            logging.error(
+                f'Relay: SATORI_RELAY_PUBLIC_HOST is "{given}", which is not an IP address or a domain name, so no relay '
+                'was turned on. Start the neuron again with SATORI_RELAY_PUBLIC_HOST set to the public IPv4 address or domain '
+                'of this machine.', print=True)
+            sys.stdout.flush()      # to `docker logs` now
+            return
+        if host == config.get().get('nostr relay host given'):
+            return
+        self._refresh_ports()       # so that a saved private host is kept
+        # the ports this container publishes are the only ones its relay can run on
+        self.persist_mode('public', public_port=self.default_public_port,
+                          private_port=self.default_private_port, public_host=host)
+        config.add(data={'nostr relay host given': host})
 
     def _refresh_ports(self) -> None:
         cfg = config.get()
@@ -62,11 +86,12 @@ class LocalRelayManager:
     @staticmethod
     def _coerce_host(value: Any) -> str:
         """The host in what was typed, as a URL takes it (an IPv6 address in brackets), or '' when there is none. A scheme,
-        a port or a path typed with it is dropped: the relay's address is made of the host and the relay's own port."""
+        a port or a path typed with it is dropped: the relay's address is made of the host and the relay's own port. A host name has
+        no underscore (RFC 1123), so a word still to be replaced, YOUR_IP, is no host."""
         typed = re.sub(r'^(wss?|https?)://', '', str(value or '').strip(), flags=re.IGNORECASE).split('/', 1)[0]
         if typed.count(':') > 1 and not typed.startswith('['):
             typed = f'[{typed}]'        # a bare IPv6 address
-        found = re.fullmatch(r'(\[[^\]]+\]|[\w.-]+)(:\d+)?', typed)
+        found = re.fullmatch(r'(\[[^\]]+\]|(?:[^\W_]|[.-])+)(:\d+)?', typed)
         if found is None:
             return ''
         host = found.group(1)

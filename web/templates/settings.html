@@ -947,7 +947,7 @@
                             <div class="mode-field-group">
                                 <label class="form-label" for="relayPublicHostInput">Advertised host / domain</label>
                                 <input type="text" class="form-control" id="relayPublicHostInput" value="{{ relay_status.public_host or '' }}" placeholder="yourdomain.example" onclick="event.stopPropagation()">
-                                <div class="mode-port-help">The public IP address or domain of this machine, without ws:// or a port: your relay is listed there. Left blank, this neuron does not list your relay by itself.</div>
+                                <div class="mode-port-help">The public IPv4 address or domain of this machine, without ws:// or a port: your relay is listed there. Left blank, this neuron does not list your relay by itself.</div>
                             </div>
                         </div>
 
@@ -1264,7 +1264,7 @@
             warnings.push(status.last_error);
         }
         if (status.desired_mode === 'public' && !status.public_host) {
-            warnings.push('Advertised host / domain is blank, so this neuron does not list your relay by itself. The network may never find it, and a relay it never finds earns nothing. Enter the public IP address or domain of this machine there, then press Apply relay mode.');
+            warnings.push('Advertised host / domain is blank, so this neuron does not list your relay by itself. The network may never find it, and a relay it never finds earns nothing. Enter the public IPv4 address or domain of this machine there, then press Apply relay mode.');
         }
         const conflicts = status.port_conflicts || {};
         ['public', 'private'].forEach((mode) => {

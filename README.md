@@ -204,6 +204,43 @@ The process performs wallet initialization, registers with the central
 server, starts the embedded relay, launches the engine, and serves the
 operator web interface at `https://localhost:24601`.
 
+### A public relay with one line
+
+On a server with Docker, with TCP port 7777 open to everyone, put the server's
+public IPv4 address or domain in place of `YOUR_IP`:
+
+```bash
+docker run -d --name satori-1 --restart unless-stopped -p 7777:7777 -e SATORI_RELAY_PUBLIC_HOST=YOUR_IP -v ~/satori/1/config:/Satori/Neuron/config -v ~/satori/1/wallet:/Satori/Neuron/wallet -v ~/satori/1/models:/Satori/models -v ~/satori/1/data:/Satori/Engine/db satorinet/satori-lite:latest
+```
+
+The neuron turns its public relay on and lists it as `ws://YOUR_IP:7777`. No
+web page is published. The address the relay is paid at, and its private key
+(whoever has the key can take the pay):
+
+```bash
+docker exec satori-1 python /Satori/Neuron/relay_key.py
+```
+
+Keep `~/satori/1/wallet`: that key is in it. This line does not update itself:
+`docker pull satorinet/satori-lite:latest && docker rm -f satori-1`, then the
+line again.
+
+The installer does the same and keeps the neuron updated (see below). Its web
+page opens on the server's localhost only, unless `SATORI_UI_BIND` says
+otherwise:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/SatoriNetwork/satori-lite/main/install.sh | SATORI_RELAY_PUBLIC_HOST=YOUR_IP bash
+cd ~/satori && satori relay-key
+```
+
+`SATORI_RELAY_PUBLIC_HOST` is taken once for each new value, so what you change
+in Settings afterwards stays. A value with no host in it, `YOUR_IP` left as it is
+for one, turns nothing on, and `docker logs satori-1` says so. The `docker run`
+line then needs `docker rm -f satori-1` before you run it again.
+A neuron started again within 10 minutes of its last start waits out the rest of
+them before it opens anything, and `docker logs satori-1` says how long.
+
 ### Updates
 
 Neurons installed with `install.sh` or the `satori` command update themselves:

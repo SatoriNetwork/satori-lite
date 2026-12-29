@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import urllib.request
 import pytest
 from unittest import mock
@@ -461,7 +462,8 @@ def test_the_public_url_is_made_of_the_host_in_what_was_typed(relay_of, typed, u
     assert relay_of(host=typed).public_url() == url
 
 
-NO_HOSTS = ['my relay', 'ws:/203.0.113.10', 'me@203.0.113.10', '2001:db8::zz', '[relay.example.org]', 'ws://']
+NO_HOSTS = ['my relay', 'ws:/203.0.113.10', 'me@203.0.113.10', '2001:db8::zz', '[relay.example.org]', 'ws://',
+            'YOUR_IP']     # an underscore is in no host name: the word to replace, left in a line pasted as printed
 
 
 @pytest.mark.parametrize('typed', NO_HOSTS)
@@ -535,7 +537,7 @@ async def test_with_no_public_url_the_list_is_the_connected_relays(neuron, relay
 # ── The Settings page says so when a public relay has no advertised host ──
 
 NO_HOST = ('Advertised host / domain is blank, so this neuron does not list your relay by itself. The network may never '
-           'find it, and a relay it never finds earns nothing. Enter the public IP address or domain of this machine '
+           'find it, and a relay it never finds earns nothing. Enter the public IPv4 address or domain of this machine '
            'there, then press Apply relay mode.')
 
 
@@ -588,4 +590,108 @@ def test_the_public_host_field_says_what_leaving_it_blank_does():
     page = _settings_page()
     field = page[page.index('id="relayPublicHostInput"'):page.index('id="relayModeCardPrivate"')]
     assert 'Left blank, this neuron does not list your relay by itself.' in field
+    assert 'The public IPv4 address or domain of this machine' in field     # Central's relay watcher reaches no IPv6
     assert 'Optional' not in field
+
+
+# ── The line that starts the neuron turns its public relay on ──
+# SATORI_RELAY_PUBLIC_HOST, so that a relay needs no visit to the web page. The container keeps its environment through
+# restarts and updates, so each value is taken once: what is changed in Settings afterwards stays.
+
+LINE = 'SATORI_RELAY_PUBLIC_HOST'
+
+
+@pytest.fixture
+def neuron_config(monkeypatch):
+    """The neuron's config, held in memory."""
+    held = {}
+    monkeypatch.delenv(LINE, raising=False)
+    monkeypatch.setattr('satorineuron.relay_manager.config.get', lambda *a, **k: dict(held))
+    monkeypatch.setattr('satorineuron.relay_manager.config.add', lambda *a, data=None, **k: held.update(data))
+    return held
+
+
+def _started(monkeypatch, value=None):
+    """A neuron starting with this value on its line."""
+    if value is None:
+        monkeypatch.delenv(LINE, raising=False)
+    else:
+        monkeypatch.setenv(LINE, value)
+    return LocalRelayManager(DummyStartup())
+
+
+def _relay(held):
+    return {key: held.get(f'nostr relay {key}') for key in ('mode', 'enabled', 'public host')}
+
+
+def test_the_host_on_the_line_turns_the_public_relay_on(monkeypatch, neuron_config):
+    manager = _started(monkeypatch, HOST)
+    assert _relay(neuron_config) == {'mode': 'public', 'enabled': True, 'public host': HOST}
+    assert manager.desired_mode() == 'public'
+
+
+def test_a_value_already_taken_is_not_taken_again(monkeypatch, neuron_config):
+    _started(monkeypatch, f'ws://{HOST}:7777')
+    neuron_config.update({'nostr relay mode': 'off', 'nostr relay enabled': False, 'nostr relay public host': 'mine.example'})
+    for again in (HOST, f' ws://{HOST}:7777 '):     # the same host, however it is typed
+        _started(monkeypatch, again)
+        assert _relay(neuron_config) == {'mode': 'off', 'enabled': False, 'public host': 'mine.example'}
+
+
+def test_a_new_value_is_taken(monkeypatch, neuron_config):
+    _started(monkeypatch, HOST)
+    neuron_config.update({'nostr relay mode': 'off', 'nostr relay enabled': False})
+    _started(monkeypatch, 'relay.example.org')
+    assert _relay(neuron_config) == {'mode': 'public', 'enabled': True, 'public host': 'relay.example.org'}
+
+
+def test_a_saved_private_host_stays(monkeypatch, neuron_config):
+    neuron_config['nostr relay private host'] = 'relay.lan'
+    _started(monkeypatch, HOST)
+    assert neuron_config['nostr relay private host'] == 'relay.lan'
+
+
+def test_a_saved_port_this_container_does_not_publish_does_not_stop_the_start(monkeypatch, neuron_config):
+    neuron_config['nostr relay public port'] = 7799
+    _started(monkeypatch, HOST)
+    assert neuron_config['nostr relay public port'] == 7777
+    assert neuron_config['nostr relay mode'] == 'public'
+
+
+@pytest.mark.parametrize('value', [None, '', '  '])
+def test_a_neuron_never_given_the_value_is_left_as_it_was(monkeypatch, neuron_config, capsys, value):
+    neuron_config.update({'nostr relay mode': 'private', 'nostr relay enabled': True})
+    before = dict(neuron_config)
+    _started(monkeypatch, value)
+    assert neuron_config == before
+    assert capsys.readouterr().out == ''
+
+
+NOT_A_HOST = ('Relay: SATORI_RELAY_PUBLIC_HOST is "{}", which is not an IP address or a domain name, so no relay was '
+              'turned on. Start the neuron again with SATORI_RELAY_PUBLIC_HOST set to the public IPv4 address or domain '
+              'of this machine.')
+
+
+@pytest.mark.parametrize('value', ['my relay', 'YOUR_IP'])
+def test_a_value_with_no_host_in_it_turns_nothing_on_and_says_why(monkeypatch, neuron_config, capsys, caplog, value):
+    _started(monkeypatch, value)
+    assert neuron_config == {}
+    assert NOT_A_HOST.format(value) in capsys.readouterr().out
+    assert NOT_A_HOST.format(value) in caplog.text
+    # not taken, so the same neuron given a host later still takes it
+    _started(monkeypatch, HOST)
+    assert neuron_config['nostr relay mode'] == 'public'
+
+
+def test_why_is_in_docker_logs_at_once():
+    """A container's output is a pipe, which Python fills a block at a time: unflushed, `docker logs` shows nothing for as
+    long as the neuron says little more."""
+    ran = subprocess.run(
+        [sys.executable, '-c',
+         'import os\n'
+         'from satorineuron.relay_manager import LocalRelayManager\n'
+         'LocalRelayManager(type("S", (), {"uiPort": 24601}))\n'
+         'os._exit(0)\n'],      # nothing left in a buffer is written
+        env={**{k: v for k, v in os.environ.items() if k != 'PYTHONUNBUFFERED'}, LINE: 'my relay'},
+        capture_output=True, text=True, timeout=60)
+    assert 'SATORI_RELAY_PUBLIC_HOST is "my relay"' in ran.stdout, ran.stderr

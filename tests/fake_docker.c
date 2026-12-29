@@ -1,7 +1,8 @@
 /* A fake docker.exe for tests of satori.bat. It appends its arguments to
    %FAKE_DOCKER%\log and answers from files in that folder: `names` (the
    containers), `running` (the running ones, else `names`) and `binds`; `rename`
-   changes `names`. A file
+   changes `names`. The neuron's run
+   goes to `neuron-args` too, one argument a line, to tell where each begins. A file
    fail-<command> makes that command fail, printing nothing. Lines go out as
    they are in the files: docker ends them with LF only. */
 #include <stdio.h>
@@ -51,6 +52,10 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) fprintf(f, "%s%s", i > 1 ? " " : "", argv[i]);
     fputc('\n', f); fclose(f);
     if (argc < 2) return 0;
+    if (argc > 4 && !strcmp(argv[1], "run") && !strcmp(argv[4], "satori-1") && (f = in("neuron-args", "wb"))) {
+        for (int i = 1; i < argc; i++) fprintf(f, "%s\n", argv[i]);
+        fclose(f);
+    }
     snprintf(fail, sizeof fail, "fail-%s", argv[1]);
     if ((f = in(fail, "rb"))) { fclose(f); return 1; }
     if (!strcmp(argv[1], "ps")) {
