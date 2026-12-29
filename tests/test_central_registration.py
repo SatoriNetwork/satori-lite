@@ -47,6 +47,7 @@ def _neuron(answers):
     fake._registerAsked = types.SimpleNamespace(
         wait=lambda seconds: fake.waits.append(seconds), set=lambda: None, clear=lambda: None, is_set=lambda: False)
     fake.registerAgain = lambda: StartupDag.registerAgain(fake)
+    fake._registerBoth = lambda: StartupDag._registerBoth(fake)
     fake._registerOnchainWithCentral = lambda: True     # no separate on-chain alias: test_register_again.py
     fake._registerWithCentral = lambda: StartupDag._registerWithCentral(fake)
     fake._registerUntilTaken = lambda: StartupDag._registerUntilTaken(fake)

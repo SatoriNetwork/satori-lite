@@ -151,7 +151,7 @@ def neuron(unlocked, central, monkeypatch):
         walletManager=WalletManager.create(), nostrPubkey=NOSTR_PUBKEY, nostrSecret=NOSTR_SECRET, linkedWalletAddress=None,
         threads=[], _registerLock=threading.Lock(), _registerThread=None, _registerAsked=Asked())
     fake.server = SatoriServerClient(fake.walletManager.alias, url='http://central')
-    for name in ('authWithCentral', '_registerWithCentral',
+    for name in ('authWithCentral', '_registerBoth', '_registerWithCentral',
                  '_registerOnchainWithCentral', 'registerAgain', '_registerUntilTaken'):
         setattr(fake, name, types.MethodType(getattr(StartupDag, name), fake))
 
@@ -311,13 +311,21 @@ def test_an_unlock_linked_or_refused_for_good_asks_nothing_more(neuron, central,
 # a separate on-chain alias ################################################
 
 
+def test_a_start_makes_an_unmade_onchain_link_and_keeps_the_pick_on_it(neuron, central, unlocked, onchain):
+    """checkin reports the alias for the contract too: the on-chain alias's own register follows it
+    at the start, as a restart must, the wallet locked."""
+    unlocked.closeWallet()
+    neuron.authWithCentral()
+    assert who(central) == [('offchain,onchain', True), ('onchain', True)]
+    assert central.pick == onchain and onchain in central.links and neuron.threads == []
+
+
 def test_every_ask_again_registers_the_onchain_alias_after_the_alias(neuron, central, unlocked, onchain):
-    """checkin reports the alias for the contract too: the on-chain alias's own register follows it,
-    and its link, which the start never sent, is made."""
     central.down = 1
     neuron.authWithCentral()
     run(neuron)
-    assert who(central) == [('offchain,onchain', False), ('offchain,onchain', True), ('onchain', True)]
+    assert who(central) == [('offchain,onchain', False), ('onchain', True),
+                            ('offchain,onchain', True), ('onchain', True)]
     assert central.pick == onchain and onchain in central.links
 
 
@@ -353,19 +361,23 @@ def test_an_unlock_whose_onchain_link_alone_was_refused_for_want_of_the_proof_is
 
 @pytest.mark.parametrize('status', [None, 503, 401], ids=['no answer', '503', '401'])
 def test_an_onchain_register_not_taken_is_asked_again_after_the_alias(neuron, central, unlocked, onchain, status):
-    central.statuses = {0: None, 2: status}     # the start's; then the on-chain one of the first ask
+    central.statuses = {1: status}              # the start's on-chain one
     neuron.authWithCentral()
     run(neuron)
-    assert [p['alias-scoring'] for p in central.posts[1:]] == ['offchain,onchain', 'onchain'] * 2
+    assert [p['alias-scoring'] for p in central.posts] == ['offchain,onchain', 'onchain'] * 2
     assert central.pick == onchain and onchain in central.links
 
 
+@pytest.mark.parametrize('statuses, asks', [({1: 409}, 0), ({0: None, 3: 409}, 1)],
+                         ids=['at the start', 'asked again'])
 def test_an_onchain_register_refused_for_good_ends_the_asking_and_says_so(
-        neuron, central, unlocked, onchain, caplog, capfd):
-    central.statuses = {0: None, 2: 409}
+        neuron, central, unlocked, onchain, caplog, capfd, statuses, asks):
+    central.statuses = statuses
     neuron.authWithCentral()
-    run(neuron)
-    assert len(central.posts) == 3
+    assert len(neuron.threads) == asks
+    if asks:
+        run(neuron)
+    assert len(central.posts) == 2 + 2 * asks
     out, err = capfd.readouterr()
     assert 'of the on-chain alias: not trying again' in caplog.text + out + err
 

@@ -538,9 +538,9 @@ def _separate_onchain_alias(wallet_manager, alias_pubkey):
     return None
 
 
-def register_onchain_alias_again(api_url, wallet_manager, nostr_pubkey, nostr_secret):
-    """A separate on-chain alias's register, for the neuron's own retry
-    (StartupDag._registerUntilTaken); None when there is no separate one."""
+def register_separate_onchain_alias(api_url, wallet_manager, nostr_pubkey, nostr_secret):
+    """A separate on-chain alias's register as the neuron makes it of its own
+    accord (StartupDag._registerBoth); None when there is no separate one."""
     onchain = _separate_onchain_alias(wallet_manager, wallet_manager.alias.pubkey)
     if onchain is None:
         return None

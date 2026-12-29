@@ -4204,8 +4204,15 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         takes it, so a neuron started during an outage is not unknown to
         central until its next restart. So too a wallet's link refused for
         want of the alias's proof."""
-        if not self._registerWithCentral():
+        if not self._registerBoth():
             self.registerAgain()
+
+    def _registerBoth(self) -> bool:
+        """The neuron's registration: the alias, then always a separate on-chain
+        one, so central's pick for the contract stays on it. False when asking
+        again mends what came back of either."""
+        taken = self._registerWithCentral()
+        return self._registerOnchainWithCentral() and taken
 
     def _registerWithCentral(self) -> bool:
         """One register of the alias. False when asking again mends what came back."""
@@ -4237,8 +4244,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         reports the alias for the contract too, and central takes the one
         reported last. False when asking again mends what came back."""
         try:
-            from web.routes import register_onchain_alias_again, retry_mends
-            answer = register_onchain_alias_again(
+            from web.routes import register_separate_onchain_alias, retry_mends
+            answer = register_separate_onchain_alias(
                 self.server.url, self.walletManager, self.nostrPubkey, self.nostrSecret)
             if answer is None:      # no separate one
                 return True
@@ -4274,9 +4281,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 self._registerAsked.clear()
                 wait = 60
                 continue
-            # the alias, then always the on-chain one, so central's pick stays on it
-            taken = self._registerWithCentral()
-            taken = self._registerOnchainWithCentral() and taken
+            taken = self._registerBoth()
             with self._registerLock:
                 if taken and not self._registerAsked.is_set():
                     self._registerThread = None
