@@ -455,7 +455,8 @@ def test_the_public_url_is_made_of_the_host_in_what_was_typed(relay_of, typed, u
 
 
 NO_HOSTS = ['my relay', 'ws:/203.0.113.10', 'me@203.0.113.10', '2001:db8::zz', '[relay.example.org]', 'ws://',
-            'YOUR_IP']     # an underscore is in no host name: the word to replace, left in a line pasted as printed
+            'YOUR_IP',     # an underscore is in no host name: the word to replace, left in a line pasted as printed
+            'fe80::1%eth0', '[::1%"><img src=x>]', '::1%a\nplugin = x']   # after % ipaddress takes any text as a zone id
 
 
 @pytest.mark.parametrize('typed', NO_HOSTS)

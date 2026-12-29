@@ -91,7 +91,8 @@ class LocalRelayManager:
         typed = re.sub(r'^(wss?|https?)://', '', str(value or '').strip(), flags=re.IGNORECASE).split('/', 1)[0]
         if typed.count(':') > 1 and not typed.startswith('['):
             typed = f'[{typed}]'        # a bare IPv6 address
-        found = re.fullmatch(r'(\[[^\]]+\]|(?:[^\W_]|[.-])+)(:\d+)?', typed)
+        # no %: ipaddress takes any text after it as an IPv6 zone id, and no address others dial has one
+        found = re.fullmatch(r'(\[[^\]%]+\]|(?:[^\W_]|[.-])+)(:\d+)?', typed)
         if found is None:
             return ''
         host = found.group(1)
