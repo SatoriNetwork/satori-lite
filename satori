@@ -88,6 +88,18 @@ resolve_auto_update() {
     fi
 }
 
+# The address the web UI port opens on, kept per instance like auto-update, in
+# ${DATA_DIR}/ui-bind: SATORI_UI_BIND on a run writes it, without it the file
+# decides, and with no file the port opens on every address.
+resolve_ui_bind() {
+    local file="${DATA_DIR}/ui-bind"
+    if [ -n "${SATORI_UI_BIND:-}" ]; then
+        echo "$SATORI_UI_BIND" > "$file"
+    else
+        SATORI_UI_BIND="$(cat "$file" 2>/dev/null)"
+    fi
+}
+
 # Function to create data directories
 create_data_dirs() {
     mkdir -p "${DATA_DIR}/config"
@@ -294,6 +306,7 @@ create_container() {
     # Create data directories
     create_data_dirs
     resolve_auto_update
+    resolve_ui_bind
     if ! has_keys "${DATA_DIR}/wallet"; then
         echo "Note: ${DATA_DIR}/wallet has no keys, so a new wallet will be made there. If you had a neuron before, its keys are in the folder it ran from."
     fi
@@ -371,7 +384,8 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "  SATORI_DOCKER_SOCKET Docker socket the updater uses (default: DOCKER_HOST or"
     echo "                     /var/run/docker.sock)"
     echo "  SATORI_UI_BIND     Address the web UI port opens on (127.0.0.1: only this"
-    echo "                     machine and SSH tunnels reach it)"
+    echo "                     machine and SSH tunnels reach it). Remembered in"
+    echo "                     ./<instance>/ui-bind; 0.0.0.0 opens it again"
     echo ""
     echo "Managed relay ports:"
     echo "  Public relay  base port: ${PUBLIC_RELAY_BASE_PORT}"

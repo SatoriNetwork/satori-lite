@@ -375,6 +375,23 @@ def test_a_wallet_that_is_there_or_not_a_windows_folder_starts(box, args, there)
     assert 'start satori-1' in box.calls()
 
 
+# ---- the web page's bind ----
+
+def test_the_ui_bind_is_remembered(box):
+    def run(*env):
+        box.clear()
+        code, out = box.run('restart', env=env)
+        assert code == 0, out
+        return mounted(box)
+
+    assert '-p 24601:24601 ' in run()
+    assert not (box.home / '1' / 'ui-bind').exists()
+    assert '-p 127.0.0.1:24601:24601 ' in run('SATORI_UI_BIND=127.0.0.1')
+    assert '-p 127.0.0.1:24601:24601 ' in run()
+    run('SATORI_UI_BIND=0.0.0.0')
+    assert '-p 0.0.0.0:24601:24601 ' in run()
+
+
 # ---- stop ----
 
 def test_stop_keeps_the_container(box):

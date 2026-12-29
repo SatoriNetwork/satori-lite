@@ -91,7 +91,7 @@ class Launcher:
             self.sock.bind(str(self.sock_path))
         self.env = {
             **{k: v for k, v in os.environ.items()
-               if k not in ('DOCKER_HOST', 'SATORI_AUTO_UPDATE')},
+               if k not in ('DOCKER_HOST', 'SATORI_AUTO_UPDATE', 'SATORI_UI_BIND')},
             'PATH': f'{bin_dir}:{os.environ["PATH"]}',
             'DOCKER_LOG': str(self.log),
             'STATE': str(self.state),
@@ -183,6 +183,22 @@ def test_off_is_remembered_and_never_removes_the_updater(launcher):
     launcher.run(SATORI_AUTO_UPDATE='1')
     assert (launcher.dir / '1' / 'auto-update').read_text().strip() == 'on'
     assert 'watchtower.enable=true' in launcher.neuron_run()
+
+
+def test_ui_bind_is_remembered(launcher):
+    # never given: every address, and nothing written
+    launcher.run()
+    assert '-p 24601:24601 ' in launcher.neuron_run()
+    assert not (launcher.dir / '1' / 'ui-bind').exists()
+    # given once: a later run with no env keeps it
+    launcher.run(SATORI_UI_BIND='127.0.0.1')
+    assert '-p 127.0.0.1:24601:24601 ' in launcher.neuron_run()
+    launcher.run()
+    assert '-p 127.0.0.1:24601:24601 ' in launcher.neuron_run()
+    # and 0.0.0.0 opens it again
+    launcher.run(SATORI_UI_BIND='0.0.0.0')
+    launcher.run()
+    assert '-p 0.0.0.0:24601:24601 ' in launcher.neuron_run()
 
 
 def test_missing_socket_warns_and_runs_no_updater(tmp_path):

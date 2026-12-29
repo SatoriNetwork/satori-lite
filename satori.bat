@@ -94,6 +94,7 @@ goto :unknown
 :create_container
     call :create_data_dirs
     call :resolve_auto_update
+    call :resolve_ui_bind
     set "KEYDIR=!DATA_DIR!\wallet"
     call :has_keys
     if not defined HAS_KEYS echo Note: !DATA_DIR!\wallet has no keys, so a new wallet will be made there. If you had a neuron before, its keys are in the folder it ran from.
@@ -170,6 +171,17 @@ goto :unknown
         set /p AU_FILE=<"%DATA_DIR%\auto-update"
         if "!AU_FILE!"=="off" set AUTO_UPDATE=0
     )
+    exit /b 0
+
+rem The address the web UI port opens on, kept per instance like auto-update, in
+rem the file ui-bind in its data folder: SATORI_UI_BIND on a run writes it,
+rem without it the file decides, no file means every address.
+:resolve_ui_bind
+    if not defined SATORI_UI_BIND goto :read_ui_bind
+    >"%DATA_DIR%\ui-bind" echo %SATORI_UI_BIND%
+    exit /b 0
+:read_ui_bind
+    if exist "%DATA_DIR%\ui-bind" set /p SATORI_UI_BIND=<"%DATA_DIR%\ui-bind"
     exit /b 0
 
 :ensure_updater
@@ -491,7 +503,8 @@ echo   SATORI_AUTO_UPDATE 0 or 1: turn automatic updates off or on for this inst
 echo                      Remembered in .\^<instance^>\auto-update; without it the file
 echo                      decides, and with no file updates are on
 echo   SATORI_UI_BIND     Address the web UI port opens on (127.0.0.1: only this
-echo                      machine and SSH tunnels reach it)
+echo                      machine and SSH tunnels reach it). Remembered in
+echo                      .\^<instance^>\ui-bind; 0.0.0.0 opens it again
 echo.
 echo Managed relay ports:
 echo   Public relay  base port: %SATORI_RELAY_PUBLIC_BASE_PORT%
