@@ -321,6 +321,20 @@ class TestEnsurePeerRegistered:
         assert NOSTR_SECRET not in repr(post.call_args) + caplog.text + out + err
 
     @pytest.mark.unit
+    def test_with_no_neuron_to_ask_it_names_no_nostr_key_and_registers(self, app):
+        """get_startup() is None: nothing is read for a proof, and the register goes through."""
+        import web.routes as routes
+        answer = _register_answer({'success': True, 'peer_id': 7})
+        with app.test_request_context(), \
+                patch.object(routes, 'get_startup', return_value=None), \
+                patch.object(routes.requests, 'post', return_value=answer) as post, \
+                patch.object(routes.requests, 'get', side_effect=_challenges('c1')):
+            result = routes.ensure_peer_registered(app, _manager(), max_retries=1)
+        assert result['peer_id'] == 7
+        assert not {'nostr-pubkey', 'Authorization'} & set(post.call_args.kwargs['headers'])
+        assert 'data' not in post.call_args.kwargs
+
+    @pytest.mark.unit
     def test_under_a_satorilib_from_before_the_proof_it_registers_without_it(self, app, monkeypatch):
         """The image copies satorilib from the checkout beside the neuron's."""
         import satorilib.server.server
