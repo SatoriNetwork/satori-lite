@@ -2577,12 +2577,16 @@ def register_routes(app):
                     'error': f'Failed to create backup: {str(e)}'
                 }), 500
 
+            def write_whole(dst, body):
+                with config.replacing(str(dst), 'wb') as f:
+                    f.write(body)
+
             written = []
             try:
                 # 6. Files validated - write them by role under this install's names
                 for file_name in file_names:
                     dst = keys_dir / moves[file_name]
-                    shutil.move(str(temp_dir / file_name), str(dst))
+                    write_whole(dst, incoming[file_name])
                     written.append(dst)
                     logger.info(f"Imported {file_name} as {dst.name}")
 
@@ -2613,10 +2617,12 @@ def register_routes(app):
                 # Error during file operations - ROLLBACK
                 logger.error(f"Import failed during file operations: {e}. Rolling back...")
 
-                # Delete any partial changes in the keys folder
+                # Delete what the import added. What was there before is never
+                # deleted, only replaced by its copy below
                 for dst in written:
                     try:
-                        dst.unlink(missing_ok=True)
+                        if not (backup_dir / dst.name).exists():
+                            dst.unlink(missing_ok=True)
                     except Exception as cleanup_error:
                         logger.warning(f"Cleanup error for {dst.name}: {cleanup_error}")
 
@@ -2625,7 +2631,7 @@ def register_routes(app):
                     try:
                         for item in backup_dir.iterdir():
                             if item.is_file():
-                                shutil.copy2(item, keys_dir / item.name)
+                                write_whole(keys_dir / item.name, item.read_bytes())
                         logger.info("Rollback completed. Old keys restored.")
                     except Exception as rollback_error:
                         logger.error(f"Rollback failed: {rollback_error}")

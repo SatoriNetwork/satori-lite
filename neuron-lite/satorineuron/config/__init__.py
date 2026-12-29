@@ -1,6 +1,6 @@
 import os
 from functools import partial
-from .config import root, read, write, get, put, env, var, add, remove
+from satorilib.config.config import root, read, write, get, put, env, var, add, remove, replacing
 
 
 # root = partial(root, os.path.abspath(__file__)) # no, put configs outside lib:

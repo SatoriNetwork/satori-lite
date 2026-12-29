@@ -1,6 +1,5 @@
 from typing import Union, Optional
 import os
-import shutil
 import yaml
 from satorilib import logging
 from satorilib.wallet.evrmore.wallet import EvrmoreWallet
@@ -41,7 +40,9 @@ class WalletManager:
     def performMigrationBackup(path: str):
         """Keep a one-time copy of a key file beside it (<file>.bak)."""
         if os.path.exists(path) and not os.path.exists(f'{path}.bak'):
-            shutil.copy2(path, f'{path}.bak')
+            with open(path, 'rb') as key, config.replacing(f'{path}.bak', 'wb') as spare:
+                os.fchmod(spare.fileno(), os.fstat(key.fileno()).st_mode)
+                spare.write(key.read())
 
     def __init__(self):
         self._alias: Optional[EvrmoreWallet] = None

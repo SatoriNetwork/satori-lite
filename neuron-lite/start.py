@@ -1,7 +1,14 @@
 from typing import Union, Optional
 import math
 import os
+import signal
 import sys
+# `docker stop` (and so `satori stop` and the daily update) sends SIGTERM, which a container's first process
+# ignores unless it has a handler: the stop ended in a kill ten seconds later. Set before the slow imports, so
+# a stop during a start ends it too. os._exit: a thread that is no daemon could hold a sys.exit past those ten
+# seconds, and nothing has to be waited for, as every file that matters is written whole.
+if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
 # numpy's OpenBLAS starts a thread per core of the host and they spin on every small call: a
 # training turn cost 22 s of the process's CPU for 2.4 s of its own thread (tests/test_thread_pool_env.py).
 # OpenBLAS reads this when numpy loads, so it is set before any import below that loads it; the box's own wins.
@@ -279,11 +286,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             pubkey = keys.public_key().to_hex().lower()
             secret = keys.secret_key().to_hex().lower()
             os.makedirs(os.path.dirname(nostrPath), exist_ok=True)
-            with open(nostrPath, 'w') as f:
-                yaml.dump({
-                    'pubkey_hex': pubkey,
-                    'secret_hex': secret,
-                }, f, default_flow_style=False)
+            config.put(data={'pubkey_hex': pubkey, 'secret_hex': secret}, path=nostrPath)
             logging.info(f'generated Nostr keypair, pubkey: {pubkey[:16]}...', color='green')
             return pubkey, secret
         except Exception as e:

@@ -4,14 +4,18 @@ Unit tests for neuron web UI.
 Tests the Flask application, routes, and templates.
 """
 import base64
+import errno
 import hashlib
 import json
 import logging
+import os
 
 import pytest
 from nostr_sdk import Event, Keys
 from pathlib import Path
 from unittest.mock import MagicMock, patch, Mock
+
+from tests.dies import dies, kill_midway
 
 
 @pytest.fixture
@@ -361,7 +365,7 @@ def keys_client(app, tmp_path):
     manager.wallet.isDecrypted = True
     # an import takes keys out of config.yaml: a temporary one, never this checkout's
     from functools import partial
-    from satorineuron.config import config as files
+    from satorilib.config import config as files
     (tmp_path / 'config').mkdir()
     with patch.dict(routes._session_wallets, {'sid': manager}), \
             patch('satorineuron.config.remove', partial(files.remove, path=str(tmp_path / 'config' / 'config.yaml'))), \
@@ -468,6 +472,68 @@ class TestKeyFilesImport:
         assert response.status_code == 400
         assert 'wallet.yaml' in response.get_json()['error']
         assert (keys / 'alias.yaml').read_text() == 'old: alias\n'
+
+    def _restore(self, client, keys, monkeypatch, at, then):
+        """Upload new keys over the old ones; `then` runs at the log line that starts with `at`."""
+        import web.routes as routes
+        real_rename = os.rename
+
+        def rename(src, dst, *args, **kwargs):  # the keys folder is a mount of its own in the container
+            if not str(src).startswith(str(keys)):
+                raise OSError(errno.EXDEV, 'another mount')
+            return real_rename(src, dst, *args, **kwargs)
+        monkeypatch.setattr(os, 'rename', rename)
+        for level in ('info', 'error'):
+            real = getattr(routes.logger, level)
+
+            def log(text, *args, real=real):
+                if str(text).startswith(at):
+                    then()
+                real(text, *args)
+            monkeypatch.setattr(routes.logger, level, log)
+        return self._upload(client, {'alias.yaml': _key('a'), 'wallet.yaml': _key('w'), 'nostr.yaml': NOSTR})
+
+    def _old_keys(self, keys):
+        (keys / 'alias.yaml').write_text(_key('old-a'))
+        (keys / 'wallet.yaml').write_text(_key('old-w'))
+
+    def _fail_after_the_keys(self, monkeypatch):
+        """The import fails once its files are written, so it rolls back."""
+        real = Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if path.name.endswith('.cache.joblib'):
+                raise OSError('busy')
+            return real(path, *args, **kwargs)
+        monkeypatch.setattr(Path, 'unlink', unlink)
+
+    @pytest.mark.unit
+    def test_a_death_midway_through_a_restore_leaves_each_key_file_whole(self, keys_client, monkeypatch):
+        client, keys = keys_client
+        self._old_keys(keys)
+        dies(lambda: self._restore(client, keys, monkeypatch, 'Created backup', kill_midway), armed=False)
+        assert (keys / 'alias.yaml').read_text() in (_key('old-a'), _key('a'))
+        assert (keys / 'wallet.yaml').read_text() in (_key('old-w'), _key('w'))
+
+    @pytest.mark.unit
+    def test_a_restore_that_fails_puts_the_old_files_back(self, keys_client, monkeypatch):
+        client, keys = keys_client
+        self._old_keys(keys)
+        self._fail_after_the_keys(monkeypatch)
+        response = self._restore(client, keys, monkeypatch, 'never', None)
+        assert response.status_code == 500 and response.get_json()['rolled_back'] is True
+        assert (keys / 'alias.yaml').read_text() == _key('old-a')
+        assert (keys / 'wallet.yaml').read_text() == _key('old-w')
+        assert not (keys / 'nostr.yaml').exists()  # the upload's: there was none
+
+    @pytest.mark.unit
+    def test_a_death_midway_through_a_rollback_leaves_each_key_file_whole(self, keys_client, monkeypatch):
+        client, keys = keys_client
+        self._old_keys(keys)
+        self._fail_after_the_keys(monkeypatch)
+        dies(lambda: self._restore(client, keys, monkeypatch, 'Import failed', kill_midway), armed=False)
+        assert (keys / 'alias.yaml').read_text() in (_key('old-a'), _key('a'))
+        assert (keys / 'wallet.yaml').read_text() in (_key('old-w'), _key('w'))
 
     @pytest.mark.unit
     def test_the_downloaded_zip_imports_as_is(self, keys_client):
