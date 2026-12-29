@@ -2415,6 +2415,7 @@ def register_routes(app):
         caches are removed so the new keys don't start with the old ones' coins;
         channel scripts are never removed.
         """
+        import contextlib
         import tempfile
         import shutil
         import datetime
@@ -2583,12 +2584,17 @@ def register_routes(app):
 
             written = []
             try:
-                # 6. Files validated - write them by role under this install's names
-                for file_name in file_names:
-                    dst = keys_dir / moves[file_name]
-                    write_whole(dst, incoming[file_name])
-                    written.append(dst)
-                    logger.info(f"Imported {file_name} as {dst.name}")
+                # 6. Files validated - write them by role under this install's names.
+                # All are on the disk, beside their places, before the first takes
+                # its own: a disk that fills meanwhile changes no key file
+                with contextlib.ExitStack() as staged:
+                    for file_name in file_names:
+                        f = staged.enter_context(config.replacing(str(keys_dir / moves[file_name]), 'wb'))
+                        f.write(incoming[file_name])
+                        f.flush()
+                        os.fsync(f.fileno())
+                        logger.info(f"Importing {file_name} as {moves[file_name]}")
+                    written = [keys_dir / moves[file_name] for file_name in file_names]
 
                 logger.info(f"Wallet import: saved {len(written)} files")
 
@@ -2617,28 +2623,25 @@ def register_routes(app):
                 # Error during file operations - ROLLBACK
                 logger.error(f"Import failed during file operations: {e}. Rolling back...")
 
-                # Delete what the import added. What was there before is never
-                # deleted, only replaced by its copy below
+                # Put back what was changed, and no more: what still holds its old
+                # bytes is not written, which a full disk would not allow
+                failed = None
                 for dst in written:
                     try:
-                        if not (backup_dir / dst.name).exists():
-                            dst.unlink(missing_ok=True)
-                    except Exception as cleanup_error:
-                        logger.warning(f"Cleanup error for {dst.name}: {cleanup_error}")
-
-                # Restore from backup
-                if backup_dir.exists():
-                    try:
-                        for item in backup_dir.iterdir():
-                            if item.is_file():
-                                write_whole(keys_dir / item.name, item.read_bytes())
-                        logger.info("Rollback completed. Old keys restored.")
+                        spare = backup_dir / dst.name
+                        if not spare.exists():
+                            dst.unlink(missing_ok=True)  # the import added it
+                        elif not dst.exists() or dst.read_bytes() != spare.read_bytes():
+                            write_whole(dst, spare.read_bytes())
                     except Exception as rollback_error:
-                        logger.error(f"Rollback failed: {rollback_error}")
-                        return jsonify({
-                            'error': f'Restore failed AND rollback failed: {str(e)}. Backup at: {backup_dir}',
-                            'rolled_back': False
-                        }), 500
+                        failed = rollback_error
+                        logger.error(f"Rollback of {dst.name} failed: {rollback_error}")
+                if failed:
+                    return jsonify({
+                        'error': f'Restore failed AND rollback failed: {str(e)}. Backup at: {backup_dir}',
+                        'rolled_back': False
+                    }), 500
+                logger.info("Rollback completed. Old keys restored.")
 
                 return jsonify({
                     'error': str(e),

@@ -1,7 +1,9 @@
 """A file that matters is written whole: a death midway (a `docker stop`, the
 daily restart, a power cut) leaves the old file or none, never half of one, and
-the next start goes on. config.yaml and the yaml satorilib writes are tested
+the next start goes on. A full disk stops no start over a spare. config.yaml and the yaml satorilib writes are tested
 there; a restore of the key files in test_web.py."""
+import errno
+import os
 import stat
 
 import pytest
@@ -37,6 +39,19 @@ def test_the_spare_copy_of_a_key_file_is_whole_or_not_there(keys):
     WalletManager.performMigrationBackup(str(key))  # the next start makes it
     assert (keys / 'alias.yaml.bak').read_text() == 'privateKey: the-only-one\n'
     assert stat.S_IMODE((keys / 'alias.yaml.bak').stat().st_mode) == 0o600
+
+
+def test_a_disk_too_full_for_the_spare_copy_stops_no_start(keys, monkeypatch):
+    alias = WalletManager.create().alias.address
+
+    def full(fd):
+        raise OSError(errno.ENOSPC, 'No space left on device')
+    with monkeypatch.context() as disk:
+        disk.setattr(os, 'fsync', full)
+        assert WalletManager.create().alias.address == alias
+    assert sorted(f.name for f in keys.iterdir()) == ['alias.yaml']
+    WalletManager.create()  # room again: the spare is made
+    assert (keys / 'alias.yaml.bak').read_bytes() == (keys / 'alias.yaml').read_bytes()
 
 
 def test_the_nostr_key_is_whole_or_not_there(keys):

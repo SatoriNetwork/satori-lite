@@ -527,6 +527,42 @@ class TestKeyFilesImport:
         assert not (keys / 'nostr.yaml').exists()  # the upload's: there was none
 
     @pytest.mark.unit
+    @pytest.mark.parametrize('written', [0, 1, 2])
+    def test_a_disk_that_fills_during_a_restore_changes_no_key_file(self, keys_client, monkeypatch, written):
+        """Full once `written` new files are on it, and it stays full: a rollback could write nothing."""
+        client, keys = keys_client
+        self._old_keys(keys)
+        real, done = os.fsync, []
+
+        def fsync(fd):
+            if len(done) == written:
+                raise OSError(errno.ENOSPC, 'No space left on device')
+            done.append(real(fd))
+        monkeypatch.setattr(os, 'fsync', fsync)
+        response = self._restore(client, keys, monkeypatch, 'never', None)
+        assert response.status_code == 500 and response.get_json()['rolled_back'] is True
+        assert (keys / 'alias.yaml').read_text() == _key('old-a')
+        assert (keys / 'wallet.yaml').read_text() == _key('old-w')
+        assert not (keys / 'nostr.yaml').exists() and not list(keys.glob('*.tmp'))
+
+    @pytest.mark.unit
+    def test_a_key_file_that_cannot_take_its_place_puts_the_others_back(self, keys_client, monkeypatch):
+        client, keys = keys_client
+        self._old_keys(keys)
+        real = os.replace
+
+        def replace(source, target):
+            if str(target).endswith('wallet.yaml'):
+                raise OSError(errno.EBUSY, 'Device or resource busy')
+            real(source, target)
+        monkeypatch.setattr(os, 'replace', replace)
+        response = self._restore(client, keys, monkeypatch, 'never', None)
+        assert response.status_code == 500 and response.get_json()['rolled_back'] is True
+        assert (keys / 'alias.yaml').read_text() == _key('old-a')
+        assert (keys / 'wallet.yaml').read_text() == _key('old-w')
+        assert not (keys / 'nostr.yaml').exists() and not list(keys.glob('*.tmp'))
+
+    @pytest.mark.unit
     def test_a_death_midway_through_a_rollback_leaves_each_key_file_whole(self, keys_client, monkeypatch):
         client, keys = keys_client
         self._old_keys(keys)

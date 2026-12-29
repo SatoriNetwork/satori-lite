@@ -40,9 +40,12 @@ class WalletManager:
     def performMigrationBackup(path: str):
         """Keep a one-time copy of a key file beside it (<file>.bak)."""
         if os.path.exists(path) and not os.path.exists(f'{path}.bak'):
-            with open(path, 'rb') as key, config.replacing(f'{path}.bak', 'wb') as spare:
-                os.fchmod(spare.fileno(), os.fstat(key.fileno()).st_mode)
-                spare.write(key.read())
+            try:
+                with open(path, 'rb') as key, config.replacing(f'{path}.bak', 'wb') as spare:
+                    os.fchmod(spare.fileno(), os.fstat(key.fileno()).st_mode)
+                    spare.write(key.read())
+            except OSError as e:  # a full disk: no reason not to start; the next start tries again
+                logging.warning(f'no spare copy of {path} yet: {e}')
 
     def __init__(self):
         self._alias: Optional[EvrmoreWallet] = None
