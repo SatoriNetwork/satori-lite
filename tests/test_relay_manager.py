@@ -68,14 +68,14 @@ def test_public_strfry_conf_listens_on_the_public_port():
 SATORI_KINDS = (10002, 25050, 34600, 34601, 34602, 34603, 34609, 34610, 34620, 34621, 34622, 34623, 34624)
 
 
-def _public_relay(tmp_path, monkeypatch):
-    """The plugin the public relay's conf names, as the manager writes it, and a way to feed it lines as strfry does:
+def _relay_policy(tmp_path, monkeypatch, mode='public'):
+    """The plugin the mode's conf names, as the manager writes it, and a way to feed it lines as strfry does:
     one process, a line a request. Returns its answers."""
     monkeypatch.setattr(LocalRelayManager, '_mode_dir', lambda self, mode: tmp_path / mode)
-    LocalRelayManager(DummyStartup())._write_mode_assets('public')
-    conf = (tmp_path / 'public' / 'strfry.conf').read_text()
+    LocalRelayManager(DummyStartup())._write_mode_assets(mode)
+    conf = (tmp_path / mode / 'strfry.conf').read_text()
     plugin = re.search(r'plugin = "(.+)"', conf).group(1)
-    assert plugin == str(tmp_path / 'public' / 'write-policy.py')
+    assert plugin == str(tmp_path / mode / 'write-policy.py')
     assert os.access(plugin, os.X_OK)
 
     def feed(*lines):
@@ -92,12 +92,12 @@ def _new(event_id, kind, source='IP4', pubkey='0' * 64):
 
 
 def test_the_public_relay_takes_a_strangers_event_of_each_satori_kind(tmp_path, monkeypatch):
-    feed = _public_relay(tmp_path, monkeypatch)
+    feed = _relay_policy(tmp_path, monkeypatch)
     answers = feed(*(_new(str(kind), kind) for kind in SATORI_KINDS))
     assert answers == [{'id': str(kind), 'action': 'accept'} for kind in SATORI_KINDS]
 
 
-def test_every_kind_satorilib_names_is_one_the_public_relay_takes(tmp_path, monkeypatch):
+def test_every_kind_satorilib_names_is_one_the_public_relay_takes():
     """A kind added to satorilib and not to the policy would be refused on every public relay."""
     from satorilib.satori_nostr import models
     named = {value for name, value in vars(models).items() if name.startswith('KIND_')}
@@ -105,7 +105,7 @@ def test_every_kind_satorilib_names_is_one_the_public_relay_takes(tmp_path, monk
 
 
 def test_the_public_relay_refuses_every_other_kind_and_says_why(tmp_path, monkeypatch):
-    feed = _public_relay(tmp_path, monkeypatch)
+    feed = _relay_policy(tmp_path, monkeypatch)
     kinds = (0, 1, 3, 4, 5, 6, 7, 1059, 27235, 30023, 30078, 34599, 34604, 34625)
     answers = feed(*(_new(str(kind), kind) for kind in kinds))
     assert answers == [{'id': str(kind), 'action': 'reject',
@@ -114,14 +114,14 @@ def test_the_public_relay_refuses_every_other_kind_and_says_why(tmp_path, monkey
 
 
 def test_no_key_and_no_source_gets_another_kind_into_the_public_relay(tmp_path, monkeypatch):
-    feed = _public_relay(tmp_path, monkeypatch)
+    feed = _relay_policy(tmp_path, monkeypatch)
     answers = feed(*(_new(source, 1, source=source) for source in ('IP6', 'Stream', 'Import', 'Sync')),
                    _new('owner', 1, pubkey=DummyStartup.nostrPubkey))
     assert [answer['action'] for answer in answers] == ['reject'] * 5
 
 
 def test_a_line_the_public_policy_cannot_read_lets_nothing_in_and_stops_nothing(tmp_path, monkeypatch):
-    feed = _public_relay(tmp_path, monkeypatch)
+    feed = _relay_policy(tmp_path, monkeypatch)
     answers = feed('not json', '[1, 2]', '{"type": "new"}', '{"type": "new", "event": {"kind": 34601}}',
                    _new('no-kind', None), _new('text', '34601'), _new('list', [34601]), _new('next', 34601))
     assert [(answer['id'], answer['action']) for answer in answers] == [
@@ -132,22 +132,9 @@ def test_private_relay_runs_the_policy_written_beside_its_conf(tmp_path, monkeyp
     """The private relay's conf names, as strfry's write policy plugin, the
     file the manager writes in the mode's folder; run as strfry runs it, it
     takes the owner's events and refuses a stranger's stream."""
-    monkeypatch.setattr(LocalRelayManager, '_mode_dir', lambda self, mode: tmp_path / mode)
-    LocalRelayManager(DummyStartup())._write_mode_assets('private')
-    conf = (tmp_path / 'private' / 'strfry.conf').read_text()
-    plugin = re.search(r'plugin = "(.+)"', conf).group(1)
-    assert plugin == str(tmp_path / 'private' / 'write-policy.py')
-    assert os.access(plugin, os.X_OK)
-
-    def answer_to(pubkey):
-        event = {'id': 'e1', 'pubkey': pubkey, 'kind': 34600, 'tags': [['d', 'a-stream']]}
-        ran = subprocess.run(
-            [plugin], input=json.dumps({'type': 'new', 'event': event, 'sourceType': 'IP4'}) + '\n',
-            capture_output=True, text=True, timeout=30)
-        return json.loads(ran.stdout)['action']
-
-    assert answer_to(DummyStartup.nostrPubkey) == 'accept'
-    assert answer_to('0' * 64) == 'reject'
+    feed = _relay_policy(tmp_path, monkeypatch, 'private')
+    answers = feed(_new('mine', 34600, pubkey=DummyStartup.nostrPubkey), _new('theirs', 34600))
+    assert [answer['action'] for answer in answers] == ['accept', 'reject']
 
 
 def test_private_policy_contains_owner_pubkey_and_owned_stream_guard():
@@ -159,10 +146,8 @@ def test_private_policy_contains_owner_pubkey_and_owned_stream_guard():
     assert 'foreign pubkey may not publish non-prediction streams' in policy
 
 
-def test_settings_page_shows_the_local_relay_as_its_manager_reports_it():
-    """/settings shows a logged-in session the local relay's state from the
-    manager's status: the ports, the advertised hosts and the URLs made of
-    them, the last event and the last health check."""
+def _settings_page():
+    """/settings as a logged-in session gets it."""
     client = create_app(testing=True).test_client()
     with client.session_transaction() as sess:
         sess['session_id'] = 'test-session'
@@ -171,7 +156,14 @@ def test_settings_page_shows_the_local_relay_as_its_manager_reports_it():
             patch.object(routes, 'get_startup', return_value=DummyStartup()):
         resp = client.get('/settings')
     assert resp.status_code == 200
-    page = resp.get_data(as_text=True)
+    return resp.get_data(as_text=True)
+
+
+def test_settings_page_shows_the_local_relay_as_its_manager_reports_it():
+    """/settings shows a logged-in session the local relay's state from the
+    manager's status: the ports, the advertised hosts and the URLs made of
+    them, the last event and the last health check."""
+    page = _settings_page()
     for shown in (
             f'id="relayNostrPubkey">{DummyStartup.nostrPubkey}<',
             'id="relayPublicPortInput" value="7777"',
@@ -471,28 +463,26 @@ def test_an_entry_with_no_host_in_it_has_no_public_url(relay_of, typed):
     assert relay_of(host=typed).public_url() is None
 
 
-def _saving(monkeypatch, **hosts):
-    """What a save from the Settings page with these hosts writes to the config."""
-    held = {}
-    monkeypatch.setattr('satorineuron.relay_manager.config.add', lambda data=None, **k: held.update(data))
+def _saving(held, **hosts):
+    """What a save from the Settings page with these hosts writes to the config `held`."""
     LocalRelayManager(DummyStartup()).persist_mode('public', **{'public_host': '', 'private_host': '', **hosts})
     return held
 
 
 @pytest.mark.parametrize('field', ['public_host', 'private_host'])
-def test_saving_an_entry_with_no_host_in_it_is_refused_and_says_why(monkeypatch, field):
+def test_saving_an_entry_with_no_host_in_it_is_refused_and_says_why(neuron_config, field):
     with pytest.raises(ValueError) as refused:
-        _saving(monkeypatch, **{field: 'my relay'})
+        _saving(neuron_config, **{field: 'my relay'})
     assert str(refused.value) == ('"my relay" is not an IP address or a domain name. Enter only that in Advertised host / '
                                   'domain.')
 
 
-def test_saving_a_blank_host_is_still_taken(monkeypatch):
-    assert _saving(monkeypatch, public_host='  ')['nostr relay public host'] == ''
+def test_saving_a_blank_host_is_still_taken(neuron_config):
+    assert _saving(neuron_config, public_host='  ')['nostr relay public host'] == ''
 
 
-def test_the_host_alone_is_what_is_saved_and_so_what_the_page_shows(monkeypatch):
-    assert _saving(monkeypatch, public_host=' ws://203.0.113.10:7777 ')['nostr relay public host'] == '203.0.113.10'
+def test_the_host_alone_is_what_is_saved_and_so_what_the_page_shows(neuron_config):
+    assert _saving(neuron_config, public_host=' ws://203.0.113.10:7777 ')['nostr relay public host'] == '203.0.113.10'
 
 
 async def _published(neuron, manager, *answering):
@@ -539,16 +529,6 @@ async def test_with_no_public_url_the_list_is_the_connected_relays(neuron, relay
 NO_HOST = ('Advertised host / domain is blank, so this neuron does not list your relay by itself. The network may never '
            'find it, and a relay it never finds earns nothing. Enter the public IPv4 address or domain of this machine '
            'there, then press Apply relay mode.')
-
-
-def _settings_page():
-    client = create_app(testing=True).test_client()
-    with client.session_transaction() as sess:
-        sess['session_id'] = 'test-session'
-        sess['wallet_open'] = True
-    with patch.dict(routes._session_wallets, {'test-session': DummyWalletManager()}), \
-            patch.object(routes, 'get_startup', return_value=DummyStartup()):
-        return client.get('/settings').get_data(as_text=True)
 
 
 def _warning_box(*statuses):

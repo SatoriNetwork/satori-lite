@@ -242,7 +242,6 @@ def test_a_remembered_bind_wins_over_the_relay_hosts_default(launcher):
 
 @pytest.mark.parametrize('instance', ['1', '2'])
 def test_relay_key_runs_the_images_file(launcher, instance):
-    launcher.log.write_text('')
     subprocess.run([str(REPO / 'satori'), instance, 'relay-key'], cwd=launcher.dir, env=launcher.env,
                    capture_output=True, text=True, timeout=30, check=True)
     assert launcher.log.read_text().splitlines()[-1] == (
