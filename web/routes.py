@@ -2655,7 +2655,8 @@ def register_routes(app):
                 private_port=private_port,
                 public_host=public_host,
                 private_host=private_host)
-            startup.localRelay.ensure_state_async()
+            # waited for: the page draws this answer and asks no more. Every wait in it has a limit.
+            startup.localRelay.ensure_state()
             status = build_local_relay_status_payload()
             return jsonify({'success': True, 'status': status})
         except Exception as e:

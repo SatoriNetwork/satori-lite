@@ -165,14 +165,17 @@ class LocalRelayManager:
             try:
                 self.ensure_state()
             except Exception as exc:
-                self._last_error = str(exc)
-                self._last_status = 'error'
                 logging.error(f'Relay: failed to reconcile relay state: {exc}')
         threading.Thread(target=runner, daemon=True).start()
 
     def ensure_state(self) -> dict[str, Any]:
         with self._lock:
-            return self._ensure_state_locked()
+            try:
+                return self._ensure_state_locked()
+            except Exception as exc:    # status() says it, to whoever waited and whoever did not
+                self._last_error = str(exc)
+                self._last_status = 'error'
+                raise
 
     def stop_all(self) -> dict[str, Any]:
         with self._lock:
@@ -270,9 +273,7 @@ class LocalRelayManager:
         if not self.startup.nostrPubkey:
             raise RuntimeError('cannot start local relay without nostr pubkey')
         if self._port_conflicts()[mode]:
-            self._last_error = self._port_conflicts()[mode]
-            self._last_status = 'error'
-            raise RuntimeError(self._last_error)
+            raise RuntimeError(self._port_conflicts()[mode])
         self._last_status = f'starting-{mode}'
         self._last_error = None
         logging.info(

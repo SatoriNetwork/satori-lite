@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import urllib.request
@@ -146,12 +147,17 @@ def test_private_policy_contains_owner_pubkey_and_owned_stream_guard():
     assert 'foreign pubkey may not publish non-prediction streams' in policy
 
 
-def _settings_page():
-    """/settings as a logged-in session gets it."""
+def _logged_in():
     client = create_app(testing=True).test_client()
     with client.session_transaction() as sess:
         sess['session_id'] = 'test-session'
         sess['wallet_open'] = True
+    return client
+
+
+def _settings_page():
+    """/settings as a logged-in session gets it."""
+    client = _logged_in()
     with patch.dict(routes._session_wallets, {'test-session': DummyWalletManager()}), \
             patch.object(routes, 'get_startup', return_value=DummyStartup()):
         resp = client.get('/settings')
@@ -676,3 +682,113 @@ def test_why_is_in_docker_logs_at_once():
         env={**{k: v for k, v in os.environ.items() if k != 'PYTHONUNBUFFERED'}, LINE: 'my relay'},
         capture_output=True, text=True, timeout=60)
     assert 'SATORI_RELAY_PUBLIC_HOST is "my relay"' in ran.stdout, ran.stderr
+
+
+# ── Apply relay mode answers with what the relay came to ─────────────
+# The card draws that answer and asks nothing more. Answered before the relay had started or stopped, it kept "Relay Off"
+# over a relay that went on to run, until Refresh was pressed.
+
+# Stands in for strfry. `runs` listens a moment after its start and takes a moment to go; `exits` is a relay that fails at
+# once; `silent` one that never answers.
+STAND_IN = """
+import http.server, re, signal, sys, time
+if HOW == 'exits':
+    sys.exit(1)
+if HOW == 'silent':
+    time.sleep(60)
+port = int(re.search(r'port = ([0-9]+)', open(sys.argv[1].split('=', 1)[1]).read()).group(1))
+signal.signal(signal.SIGTERM, lambda *a: (time.sleep(0.5), sys.exit(0)))
+time.sleep(0.5)
+
+
+class Answer(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, *a):
+        pass
+
+
+http.server.HTTPServer(('127.0.0.1', port), Answer).serve_forever()
+"""
+
+
+def _free_port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+@pytest.fixture
+def relay_page(tmp_path, monkeypatch, neuron_config):
+    """A neuron whose strfry is the stand-in, and its settings page. `apply(mode)` sends what the button sends;
+    `card(status)` is the label the page's own function puts on the card for it."""
+    ports = {mode: _free_port() for mode in ('public', 'private')}
+    for mode, port in ports.items():
+        monkeypatch.setenv(f'SATORI_RELAY_{mode.upper()}_PORT', str(port))
+    startup = DummyStartup()
+    startup.directOn = False
+    manager = startup.localRelay = LocalRelayManager(startup)
+    monkeypatch.setattr(manager, '_mode_dir', lambda mode: tmp_path / mode)
+    relay = tmp_path / 'strfry'
+    monkeypatch.setattr(manager, '_strfry_bin', lambda: str(relay))
+    page, client = _settings_page(), _logged_in()
+
+    class Page:
+        def stand_in(self, how):
+            relay.write_text(f'#!{sys.executable}\nHOW = {how!r}{STAND_IN}')
+            relay.chmod(0o755)
+
+        def apply(self, mode):
+            return client.post('/api/settings/relay/mode', json={
+                'mode': mode, 'public_port': ports['public'], 'private_port': ports['private']})
+
+        def refresh(self):
+            return client.get('/api/settings/relay/status').get_json()
+
+        def card(self, status):
+            return run(page, ['describeRelayStatus'],
+                       f'console.log(JSON.stringify(describeRelayStatus({json.dumps(status)}).label));')
+
+    seen = Page()
+    seen.manager = manager
+    seen.stand_in('runs')
+    with patch.dict(routes._session_wallets, {'test-session': DummyWalletManager()}), \
+            patch.object(routes, 'get_startup', return_value=startup):
+        try:
+            yield seen
+        finally:
+            manager.stop_all()
+
+
+@needs_node
+@pytest.mark.parametrize('mode, label', [('public', 'Public Relay Active'), ('private', 'Private Relay Active')])
+def test_apply_answers_once_the_relay_runs(relay_page, mode, label):
+    answer = relay_page.apply(mode)
+    assert answer.status_code == 200
+    assert answer.get_json()['status']['containers'][mode]['strfry']['health'] == 'healthy'   # it answers, not only lives
+    assert relay_page.card(answer.get_json()['status']) == label
+
+
+@needs_node
+def test_apply_off_answers_once_the_relay_has_stopped(relay_page):
+    relay_page.manager.persist_mode('public')
+    relay_page.manager.ensure_state()
+    answer = relay_page.apply('off')
+    assert answer.status_code == 200
+    assert answer.get_json()['status']['running'] is False
+    assert relay_page.card(answer.get_json()['status']) == 'Relay Off'
+
+
+@needs_node
+@pytest.mark.parametrize('how', ['exits', 'silent'])
+def test_a_relay_that_does_not_come_up_is_answered_as_a_failure(relay_page, monkeypatch, how):
+    monkeypatch.setattr('satorineuron.relay_manager.STARTUP_WAIT_SECONDS', 2)
+    relay_page.stand_in(how)
+    answer = relay_page.apply('public')
+    assert answer.status_code == 500
+    assert 'failed health check' in answer.get_json()['error']
+    assert relay_page.card(answer.get_json()['status']) == 'Relay Error'
+    # and it still is on the next read: Refresh, or the page opened again
+    assert relay_page.refresh()['last_error'] == answer.get_json()['error']
