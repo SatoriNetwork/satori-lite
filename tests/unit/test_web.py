@@ -3,7 +3,13 @@ Unit tests for neuron web UI.
 
 Tests the Flask application, routes, and templates.
 """
+import base64
+import hashlib
+import json
+import logging
+
 import pytest
+from nostr_sdk import Event, Keys
 from pathlib import Path
 from unittest.mock import MagicMock, patch, Mock
 
@@ -171,7 +177,8 @@ class TestHealthCheck:
 # The Satori Network register: the current form ############################
 
 ALIAS_PUBKEY = '02' + '11' * 32
-NOSTR_PUBKEY = 'ab' * 32
+NOSTR_SECRET = '5e' * 32
+NOSTR_PUBKEY = Keys.parse(NOSTR_SECRET).public_key().to_hex()
 
 
 def _register_answer(body):
@@ -189,6 +196,24 @@ def _manager(link=None):
     return manager
 
 
+def _startup(secret=None):
+    """The neuron as the web register sees it: its Nostr key, and the secret start.py reads (None: unreadable)."""
+    startup = MagicMock(nostrPubkey=NOSTR_PUBKEY)
+    startup._nostrSecret.return_value = secret
+    return startup
+
+
+def _nostr_proof(call):
+    """The Nostr key's proof a register's post carries: (the event, its body as JSON)."""
+    (url,), sent = call
+    scheme, _, payload = sent['headers']['Authorization'].partition(' ')
+    event = Event.from_json(base64.b64decode(payload, validate=True).decode())
+    assert scheme == 'Nostr' and event.verify() and sent['headers']['Content-Type'] == 'application/json'
+    assert [tag.to_vec() for tag in event.tags()] == [
+        ['u', url], ['method', 'POST'], ['payload', hashlib.sha256(sent['data']).hexdigest()]]
+    return event, json.loads(sent['data'])
+
+
 def _challenges(*challenges):
     """GET /api/v1/auth/challenge answers, one per challenge (None: no challenge given)."""
     answers = []
@@ -203,11 +228,12 @@ class TestEnsurePeerRegistered:
     """Register sends alias-pubkey, what it is for (off-chain and on-chain,
     by a neuron), nostr-pubkey, neuron-version, the wallet's link when
     there is one and the alias's proof (its signature of a fresh challenge);
-    nothing named for the older roles."""
+    nothing named for the older roles. With the Nostr key's secret it also
+    proves that key over the same challenge."""
 
-    def _register(self, app, manager, answer, challenges=('c1',)):
+    def _register(self, app, manager, answer, challenges=('c1',), secret=None):
         import web.routes as routes
-        startup = MagicMock(nostrPubkey=NOSTR_PUBKEY)
+        startup = _startup(secret)
         with app.test_request_context(), \
                 patch.object(routes, 'get_startup', return_value=startup), \
                 patch.object(routes.requests, 'post', return_value=_register_answer(answer)) as post, \
@@ -230,6 +256,7 @@ class TestEnsurePeerRegistered:
             'neuron-version': VERSION,
             'message': 'c1',
             'signature': 'signed:c1'}
+        assert set(kwargs) == {'headers', 'timeout'}  # no secret: no body, no proof of the Nostr key
         (url,), _ = get.call_args  # the challenge, and no peer/login check
         assert get.call_count == 1 and url.endswith('/api/v1/auth/challenge')
         assert result['peer_id'] == 7
@@ -237,7 +264,6 @@ class TestEnsurePeerRegistered:
 
     @pytest.mark.unit
     def test_with_a_link_it_sends_the_link_and_reads_the_wallet_address(self, app):
-        import base64
         link = {'message': 'Satori: link this alias to my wallet\nalias: 0xA\nwallet: 0xW\nissued: 1',
                 'signature': '0x' + 'cd' * 65}
         result, post, get, startup = self._register(
@@ -257,7 +283,7 @@ class TestEnsurePeerRegistered:
         import web.routes as routes
         busy = MagicMock(status_code=503, text='busy')
         with app.test_request_context(), \
-                patch.object(routes, 'get_startup', return_value=MagicMock(nostrPubkey=NOSTR_PUBKEY)), \
+                patch.object(routes, 'get_startup', return_value=_startup(NOSTR_SECRET)), \
                 patch.object(routes.requests, 'post',
                              side_effect=[busy, _register_answer({'success': True, 'peer_id': 7})]) as post, \
                 patch.object(routes.requests, 'get', side_effect=_challenges('c1', 'c2')), \
@@ -265,14 +291,67 @@ class TestEnsurePeerRegistered:
             result = routes.ensure_peer_registered(app, _manager(), max_retries=2)
         assert [(c.kwargs['headers']['message'], c.kwargs['headers']['signature'])
                 for c in post.call_args_list] == [('c1', 'signed:c1'), ('c2', 'signed:c2')]
+        assert [_nostr_proof(c)[1]['challenge'] for c in post.call_args_list] == ['c1', 'c2']
         assert result['peer_id'] == 7
 
     @pytest.mark.unit
     def test_without_a_challenge_it_registers_without_the_proof(self, app):
         """Central lets such a register through, logged, until it requires the proof."""
         result, post, get, startup = self._register(
-            app, _manager(), {'success': True, 'peer_id': 7}, challenges=(None,))
-        assert not {'message', 'signature'} & set(post.call_args.kwargs['headers'])
+            app, _manager(), {'success': True, 'peer_id': 7}, challenges=(None,), secret=NOSTR_SECRET)
+        assert not {'message', 'signature', 'Authorization'} & set(post.call_args.kwargs['headers'])
+        assert 'data' not in post.call_args.kwargs
+        assert result['peer_id'] == 7
+
+    @pytest.mark.unit
+    def test_with_the_nostr_secret_it_proves_the_key_over_the_same_challenge(self, app, caplog, capfd):
+        """The proof is by the key named in nostr-pubkey, its body naming this alias and the challenge the alias
+        signed; the rest of the register is as without it."""
+        caplog.set_level(logging.DEBUG)
+        answer = {'success': True, 'peer_id': 7}
+        _, unproven, _, _ = self._register(app, _manager(), answer)
+        result, post, get, _ = self._register(app, _manager(), answer, secret=NOSTR_SECRET)
+        event, body = _nostr_proof(post.call_args)
+        headers = post.call_args.kwargs['headers']
+        assert event.author().to_hex() == headers['nostr-pubkey'] == NOSTR_PUBKEY
+        assert body == {'alias-pubkey': ALIAS_PUBKEY, 'challenge': headers['message']}
+        assert get.call_count == 1
+        before = unproven.call_args.kwargs['headers']
+        assert {k: v for k, v in headers.items() if k not in ('Authorization', 'Content-Type')} == before
+        assert result['peer_id'] == 7
+        out, err = capfd.readouterr()
+        assert NOSTR_SECRET not in repr(post.call_args) + caplog.text + out + err
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize('broken', ['not a key', 'signing fails'])
+    def test_a_proof_that_cannot_be_made_costs_no_register_and_tells_no_secret(self, app, caplog, capfd, broken):
+        from satorilib.server import nostr_proof
+        caplog.set_level(logging.DEBUG)
+        secret = 'zz' * 32 if broken == 'not a key' else NOSTR_SECRET
+
+        def fail(*args, **kwargs):
+            raise ValueError(f'cannot sign with {secret}')  # an error that quotes the secret
+
+        signer = fail if broken == 'signing fails' else nostr_proof.nostrProof
+        with patch.object(nostr_proof, 'nostrProof', signer):
+            result, post, _, _ = self._register(
+                app, _manager(), {'success': True, 'peer_id': 7}, secret=secret)
+        assert 'Authorization' not in post.call_args.kwargs['headers'] and 'data' not in post.call_args.kwargs
+        assert post.call_args.kwargs['headers']['signature'] == 'signed:c1'
+        assert result['peer_id'] == 7
+        out, err = capfd.readouterr()
+        said = caplog.text + out + err
+        assert "Nostr key's proof was not made" in said and secret not in said
+
+    @pytest.mark.unit
+    def test_under_a_satorilib_from_before_the_proof_it_registers_without_it(self, app, monkeypatch):
+        """The image copies satorilib from the checkout beside the neuron's."""
+        import satorilib.server.server
+        monkeypatch.delattr(satorilib.server.server, 'registerProof')
+        result, post, _, _ = self._register(
+            app, _manager(), {'success': True, 'peer_id': 7}, secret=NOSTR_SECRET)
+        assert 'Authorization' not in post.call_args.kwargs['headers'] and 'data' not in post.call_args.kwargs
+        assert post.call_args.kwargs['headers']['signature'] == 'signed:c1'
         assert result['peer_id'] == 7
 
 

@@ -351,7 +351,7 @@ def ensure_peer_registered(app, wallet_manager, max_retries=3):
     alias-pubkey, what it is for (alias-scoring, alias-reported-by:
     satorilib.wallet.link.ALIAS_REPORT), nostr-pubkey, neuron-version, the
     wallet's link (wallet-link, wallet-signature) when there is one, and the
-    alias's proof (_alias_proof). Without a link the alias registers alone.
+    proofs (_post_register). Without a link the alias registers alone.
     Retries with a delay on a server error.
 
     Args:
@@ -398,11 +398,7 @@ def ensure_peer_registered(app, wallet_manager, max_retries=3):
 
     for attempt in range(max_retries):
         try:
-            resp = requests.post(
-                f"{api_url}/api/v1/peer/register",
-                headers={**headers, **_alias_proof(api_url, alias)},
-                timeout=15
-            )
+            resp = _post_register(api_url, alias, headers)
 
             if resp.status_code == 200:
                 data = resp.json()
@@ -457,6 +453,31 @@ def ensure_peer_registered(app, wallet_manager, max_retries=3):
     return None
 
 
+def _post_register(api_url, alias, headers):
+    """One register of `alias`, posted with its proofs: the alias's
+    (_alias_proof) and, over the same challenge, that of the Nostr key named in
+    nostr-pubkey (_nostr_proof)."""
+    url = f"{api_url}/api/v1/peer/register"
+    proof = _alias_proof(api_url, alias)
+    added, body = _nostr_proof(
+        url, headers.get('nostr-pubkey'), headers['alias-pubkey'], proof.get('message'))
+    return requests.post(url, headers={**headers, **proof, **added}, timeout=15, **body)
+
+
+def _nostr_proof(url, nostr_pubkey, alias_pubkey, challenge):
+    """(headers, post arguments) that add the Nostr key's proof to a register,
+    by the rule satorilib's own register follows (registerProof). Both empty
+    when the register names no key or satorilib is from before the proof."""
+    if not nostr_pubkey:
+        return {}, {}
+    try:
+        from satorilib.server.server import registerProof
+    except ImportError:
+        return {}, {}
+    return registerProof(
+        nostr_pubkey, get_startup()._nostrSecret(), url, alias_pubkey, challenge)
+
+
 def _alias_proof(api_url, alias):
     """The alias's proof on a register: headers message (a fresh challenge)
     and signature (the alias's EIP-191 signature of it). Central needs it to
@@ -499,8 +520,7 @@ def _register_onchain_alias(api_url, wallet_manager, onchain, offchain_headers):
     headers.update({'alias-pubkey': onchain.pubkey, 'alias-scoring': 'onchain'})
     headers.update(linkHeaders(link if isinstance(link, dict) else None))
     try:
-        resp = requests.post(f"{api_url}/api/v1/peer/register",
-                             headers={**headers, **_alias_proof(api_url, onchain)}, timeout=15)
+        resp = _post_register(api_url, onchain, headers)
         if resp.status_code == 200:
             data = resp.json()
             if data.get('wallet_link_error'):
