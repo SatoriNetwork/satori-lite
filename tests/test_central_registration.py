@@ -63,7 +63,7 @@ def test_an_older_satorilib_takes_the_registration_without_the_secret():
     assert asked == ['a' * 64] and fake.linkedWalletAddress == '0xabc'
 
 
-@pytest.mark.parametrize('nostrYaml', [None, f'secret_hex: "{SECRET}\n', 'pubkey_hex: only\n', ''],
+@pytest.mark.parametrize('nostrYaml', [None, f'secret_hex: *{SECRET}\n', 'pubkey_hex: only\n', ''],
                          ids=['no file', 'not YAML', 'no secret', 'empty'])
 def test_a_secret_that_cannot_be_read_costs_no_registration_and_is_not_said(keys, caplog, capfd, nostrYaml):
     caplog.set_level(logging.DEBUG)

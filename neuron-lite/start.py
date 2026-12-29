@@ -285,7 +285,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             with open(config.keysPath('nostr.yaml'), 'r') as f:
                 secret = (yaml.safe_load(f) or {}).get('secret_hex')
         except Exception as e:
-            # by its type alone: a YAML error quotes the line it stopped at
+            # by its type alone: a YAML error's text can quote what it choked on
             logging.error(f'Cannot read Nostr secret key: {type(e).__name__}')
             return None
         if not secret:
