@@ -129,7 +129,8 @@ class WalletManager:
         try:
             return readOnchainAlias() or self._alias
         except Exception as e:
-            logging.warning(f'could not read the on-chain alias, using the alias: {e}')
+            # by its type alone: a YAML error's text can quote the key
+            logging.warning(f'could not read the on-chain alias, using the alias: {type(e).__name__}')
             return self._alias
 
     @property
@@ -158,7 +159,8 @@ class WalletManager:
             logging.info('the wallet linked the on-chain alias')
             return link
         except Exception as e:
-            logging.warning(f'could not make the wallet\'s link to the on-chain alias: {e}')
+            # by its type alone: it reads the on-chain alias's key file
+            logging.warning(f'could not make the wallet\'s link to the on-chain alias: {type(e).__name__}')
             return None
 
     def connect(self) -> bool:

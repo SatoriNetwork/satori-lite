@@ -4,6 +4,7 @@ the Nostr key's secret, so satorilib can prove the key to central; the secret is
 read once, with the key, as the neuron starts."""
 import base64
 import logging
+import threading
 import types
 from unittest.mock import MagicMock, patch
 
@@ -40,7 +41,13 @@ def _neuron(answers):
 
     fake = types.SimpleNamespace(
         server=types.SimpleNamespace(checkin=checkin),
-        nostrPubkey='a' * 64, nostrSecret=SECRET, linkedWalletAddress=None, asked=asked)
+        nostrPubkey='a' * 64, nostrSecret=SECRET, linkedWalletAddress=None, asked=asked,
+        _registerLock=threading.Lock(), _registerThread=None)
+    fake.waits = []
+    fake._registerAsked = types.SimpleNamespace(
+        wait=lambda seconds: fake.waits.append(seconds), set=lambda: None, clear=lambda: None, is_set=lambda: False)
+    fake.registerAgain = lambda: StartupDag.registerAgain(fake)
+    fake._registerOnchainWithCentral = lambda: True     # no separate on-chain alias: test_register_again.py
     fake._registerWithCentral = lambda: StartupDag._registerWithCentral(fake)
     fake._registerUntilTaken = lambda: StartupDag._registerUntilTaken(fake)
     return fake
@@ -152,8 +159,6 @@ def test_with_central_down_the_start_goes_on_and_the_registration_is_tried_until
         {'registered': False, 'walletAddress': None},     # central unreachable
         OSError('still down'),
         {'registered': True, 'walletAddress': '0xabc'}])
-    waits = []
-    monkeypatch.setattr(start.time, 'sleep', waits.append)
     started = []
 
     class Thread:
@@ -168,7 +173,7 @@ def test_with_central_down_the_start_goes_on_and_the_registration_is_tried_until
     assert len(fake.asked) == 1 and len(started) == 1 and fake.linkedWalletAddress is None
     started[0]()                              # what the background thread does
     assert len(fake.asked) == 3 and fake.linkedWalletAddress == '0xabc'
-    assert waits == [30, 45]
+    assert fake.waits == [60, 90]
 
 
 def test_publishing_says_whether_the_value_was_taken():

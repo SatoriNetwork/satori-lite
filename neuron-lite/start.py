@@ -197,6 +197,11 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self._engineLock: threading.RLock = threading.RLock()
         # the wallet's Base address the Satori Network pays (its register answer)
         self.linkedWalletAddress: Optional[str] = None
+        # The one thread that asks central again (registerAgain), and word to it
+        # that there is a new reason to.
+        self._registerLock = threading.Lock()
+        self._registerThread: Optional[threading.Thread] = None
+        self._registerAsked = threading.Event()
         self.nostrPubkey: Optional[str]
         self.nostrSecret: Optional[str]
         self.nostrPubkey, self.nostrSecret = self._initNostrKeys()
@@ -4197,12 +4202,13 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         hold the start (relays, the engine and the pages work without it):
         the registration is then tried again in the background until central
         takes it, so a neuron started during an outage is not unknown to
-        central until its next restart."""
+        central until its next restart. So too a wallet's link refused for
+        want of the alias's proof."""
         if not self._registerWithCentral():
-            threading.Thread(
-                target=self._registerUntilTaken, daemon=True).start()
+            self.registerAgain()
 
     def _registerWithCentral(self) -> bool:
+        """One register of the alias. False when asking again mends what came back."""
         try:
             # Register the alias, with the wallet's link once there is
             # one (made when the wallet is unlocked, kept beside the keys)
@@ -4217,19 +4223,64 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         except Exception as e:
             logging.warning(f"connecting to central err: {e}")
             return False
-        if not answer.get('registered', True):
+        registered = answer.get('registered', True)
+        again = answer.get('retry', not registered)     # a satorilib from before 'retry': as it did
+        if registered:
+            self.linkedWalletAddress = answer.get('walletAddress')
+            logging.info("authenticated with central-lite", color="green")
+        if not again and (not registered or answer.get('walletLinkError')):
+            logging.error("asking central again would not mend its refusal: not trying again", color="red")
+        return not again
+
+    def _registerOnchainWithCentral(self) -> bool:
+        """A separate on-chain alias's register, to follow the alias's: checkin
+        reports the alias for the contract too, and central takes the one
+        reported last. False when asking again mends what came back."""
+        try:
+            from web.routes import register_onchain_alias_again, retry_mends
+            answer = register_onchain_alias_again(
+                self.server.url, self.walletManager, self.nostrPubkey, self.nostrSecret)
+            if answer is None:      # no separate one
+                return True
+            again = retry_mends(answer)
+        except Exception as e:
+            # by its type alone: the error's text may quote a key
+            logging.warning(f"the on-chain alias was not registered: {type(e).__name__}")
             return False
-        self.linkedWalletAddress = answer.get('walletAddress')
-        logging.info("authenticated with central-lite", color="green")
-        return True
+        if answer.get('error'):
+            logging.warning(f"the on-chain alias was not registered: {answer['error']}")
+        if not again and (answer.get('error') or answer.get('wallet_link_error')):
+            logging.error("asking central again would not mend its refusal of the on-chain alias: "
+                          "not trying again", color="red")
+        return not again
+
+    def registerAgain(self) -> None:
+        """Have central asked again until it answers linked or a refusal no retry
+        mends: on one thread, the first try a minute on."""
+        with self._registerLock:
+            if self._registerThread is not None:
+                self._registerAsked.set()   # a new reason: it counts from now
+                return
+            self._registerAsked.clear()
+            self._registerThread = threading.Thread(
+                target=self._registerUntilTaken, daemon=True)
+            self._registerThread.start()
 
     def _registerUntilTaken(self) -> None:
-        wait = 30
+        wait = 60
         while True:
-            logging.warning(f"central did not take the registration, trying again in {int(wait)} s")
-            time.sleep(wait)
-            if self._registerWithCentral():
-                return
+            logging.warning(f"central has not taken all of the registration, trying again in {int(wait)} s")
+            if self._registerAsked.wait(wait):      # asked anew: from a minute again
+                self._registerAsked.clear()
+                wait = 60
+                continue
+            # the alias, then always the on-chain one, so central's pick stays on it
+            taken = self._registerWithCentral()
+            taken = self._registerOnchainWithCentral() and taken
+            with self._registerLock:
+                if taken and not self._registerAsked.is_set():
+                    self._registerThread = None
+                    return
             wait = min(wait * 1.5, 60 * 60 * 6)
 
     def getBalance(self, currency: str = 'currency') -> float:

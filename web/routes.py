@@ -344,6 +344,39 @@ def given_wallet_password() -> bool:
         given.encode(), held.encode())
 
 
+def _register_headers(nostr_pubkey):
+    """What every register of this neuron's says beside its alias, its link and
+    its proof."""
+    from satorilib.wallet.link import ALIAS_REPORT
+    headers = dict(ALIAS_REPORT)
+    if nostr_pubkey:
+        headers['nostr-pubkey'] = nostr_pubkey
+    try:
+        from satorineuron import VERSION
+        headers['neuron-version'] = VERSION
+    except Exception:
+        pass
+    return headers
+
+
+def retry_mends(answer):
+    """Whether asking again mends what a register came back with, by satorilib's
+    registerRetry: `answer` is its 200 answer, or {'status': the refusal's code,
+    None for no answer}. Never with a satorilib from before the rule."""
+    try:
+        from satorilib.server.server import registerRetry
+    except ImportError:
+        return False
+    return registerRetry(answer.get('status', 200), answer.get('wallet_link_error'))
+
+
+def _register_again_if_due(startup, *answers):
+    """Have the neuron ask central again (StartupDag.registerAgain) when a retry
+    mends any of these answers (retry_mends)."""
+    if startup is not None and any(retry_mends(a) for a in answers if a):
+        startup.registerAgain()
+
+
 def ensure_peer_registered(app, wallet_manager, max_retries=3):
     """Register the alias with the Satori Network (register is idempotent).
 
@@ -352,7 +385,8 @@ def ensure_peer_registered(app, wallet_manager, max_retries=3):
     satorilib.wallet.link.ALIAS_REPORT), nostr-pubkey, neuron-version, the
     wallet's link (wallet-link, wallet-signature) when there is one, and the
     proofs (_post_register). Without a link the alias registers alone.
-    Retries with a delay on a server error.
+    Retries with a delay on a server error; what a retry still mends then, the
+    neuron goes on asking in the background (_register_again_if_due).
 
     Args:
         app: Flask app instance for config access
@@ -363,7 +397,7 @@ def ensure_peer_registered(app, wallet_manager, max_retries=3):
     Returns:
         dict with the register answer if successful, None if failed
     """
-    from satorilib.wallet.link import ALIAS_REPORT, linkHeaders
+    from satorilib.wallet.link import linkHeaders
     api_url = app.config.get('SATORI_API_URL', get_api_url())
 
     alias = getattr(wallet_manager, 'alias', None)
@@ -382,23 +416,17 @@ def ensure_peer_registered(app, wallet_manager, max_retries=3):
 
     # another alias for the Satori contract (init/onchain_alias.py): each registers for its own job
     onchain = _separate_onchain_alias(wallet_manager, alias_pubkey)
-    headers = {'alias-pubkey': alias_pubkey, **ALIAS_REPORT}
+    startup = get_startup()
+    headers = {'alias-pubkey': alias_pubkey,
+               **_register_headers(getattr(startup, 'nostrPubkey', None) if startup else None)}
     if onchain is not None:
         headers['alias-scoring'] = 'offchain'
-    startup = get_startup()
-    nostr_pubkey = getattr(startup, 'nostrPubkey', None) if startup else None
-    if nostr_pubkey:
-        headers['nostr-pubkey'] = nostr_pubkey
-    try:
-        from satorineuron import VERSION
-        headers['neuron-version'] = VERSION
-    except Exception:
-        pass
+    nostr_secret = getattr(startup, 'nostrSecret', None)
     headers.update(linkHeaders(link))
 
     for attempt in range(max_retries):
         try:
-            resp = _post_register(api_url, alias, headers)
+            resp = _post_register(api_url, alias, headers, nostr_secret)
 
             if resp.status_code == 200:
                 data = resp.json()
@@ -417,7 +445,8 @@ def ensure_peer_registered(app, wallet_manager, max_retries=3):
                         startup.linkedWalletAddress = wallet_address
                     if onchain is not None:
                         data['onchain'] = _register_onchain_alias(
-                            api_url, wallet_manager, onchain, headers)
+                            api_url, wallet_manager, onchain, headers, nostr_secret)
+                    _register_again_if_due(startup, data, data.get('onchain'))
                     return data
 
             # 4xx responses are caused by the request itself — retrying with
@@ -435,6 +464,7 @@ def ensure_peer_registered(app, wallet_manager, max_retries=3):
                         f"Peer registration rejected by server "
                         f"({resp.status_code}): {detail}"
                     )
+                _register_again_if_due(startup, {'status': resp.status_code})
                 return None
 
             logger.warning(
@@ -450,21 +480,23 @@ def ensure_peer_registered(app, wallet_manager, max_retries=3):
             time.sleep(5)
 
     logger.error("Failed to register peer after all retries")
+    _register_again_if_due(startup, {'status': None})
     return None
 
 
-def _post_register(api_url, alias, headers):
+def _post_register(api_url, alias, headers, nostr_secret):
     """One register of `alias`, posted with its proofs: the alias's
     (_alias_proof) and, over the same challenge, that of the Nostr key named in
-    nostr-pubkey (_nostr_proof)."""
+    nostr-pubkey (_nostr_proof), whose secret is nostr_secret: handed in, since
+    the start registers before the web app has its neuron (get_startup)."""
     url = f"{api_url}/api/v1/peer/register"
     proof = _alias_proof(api_url, alias)
     added, body = _nostr_proof(
-        url, headers.get('nostr-pubkey'), headers['alias-pubkey'], proof.get('message'))
+        url, headers.get('nostr-pubkey'), nostr_secret, headers['alias-pubkey'], proof.get('message'))
     return requests.post(url, headers={**headers, **proof, **added}, timeout=15, **body)
 
 
-def _nostr_proof(url, nostr_pubkey, alias_pubkey, challenge):
+def _nostr_proof(url, nostr_pubkey, nostr_secret, alias_pubkey, challenge):
     """(headers, post arguments) that add the Nostr key's proof to a register,
     by the rule satorilib's own register follows (registerProof). Both empty
     when the register names no key or satorilib is from before the proof."""
@@ -475,7 +507,7 @@ def _nostr_proof(url, nostr_pubkey, alias_pubkey, challenge):
     except ImportError:
         return {}, {}
     return registerProof(
-        nostr_pubkey, get_startup().nostrSecret, url, alias_pubkey, challenge)
+        nostr_pubkey, nostr_secret, url, alias_pubkey, challenge)
 
 
 def _alias_proof(api_url, alias):
@@ -506,10 +538,21 @@ def _separate_onchain_alias(wallet_manager, alias_pubkey):
     return None
 
 
-def _register_onchain_alias(api_url, wallet_manager, onchain, offchain_headers):
+def register_onchain_alias_again(api_url, wallet_manager, nostr_pubkey, nostr_secret):
+    """A separate on-chain alias's register, for the neuron's own retry
+    (StartupDag._registerUntilTaken); None when there is no separate one."""
+    onchain = _separate_onchain_alias(wallet_manager, wallet_manager.alias.pubkey)
+    if onchain is None:
+        return None
+    return _register_onchain_alias(
+        api_url, wallet_manager, onchain, _register_headers(nostr_pubkey), nostr_secret)
+
+
+def _register_onchain_alias(api_url, wallet_manager, onchain, offchain_headers, nostr_secret):
     """Register the Satori contract's alias for on-chain scoring, with the
     wallet's link to it and its own proof. Returns the answer, or
-    {'error': ...}; never raises."""
+    {'error': ..., 'status': the refusal's code, None for no answer}; never
+    raises."""
     from satorilib.wallet.link import linkHeaders
     link = None
     try:
@@ -520,16 +563,16 @@ def _register_onchain_alias(api_url, wallet_manager, onchain, offchain_headers):
     headers.update({'alias-pubkey': onchain.pubkey, 'alias-scoring': 'onchain'})
     headers.update(linkHeaders(link if isinstance(link, dict) else None))
     try:
-        resp = _post_register(api_url, onchain, headers)
+        resp = _post_register(api_url, onchain, headers, nostr_secret)
         if resp.status_code == 200:
             data = resp.json()
             if data.get('wallet_link_error'):
                 logger.warning("The Satori Network did not accept the wallet's link to the on-chain alias: "
                                f"{data.get('wallet_link_error')}")
             return data
-        return {'error': f"{resp.status_code}: {_extract_error_detail(resp)}"}
+        return {'error': f"{resp.status_code}: {_extract_error_detail(resp)}", 'status': resp.status_code}
     except requests.RequestException as e:
-        return {'error': str(e)}
+        return {'error': str(e), 'status': None}
 
 
 def _extract_error_detail(resp):
