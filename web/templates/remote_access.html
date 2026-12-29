@@ -115,7 +115,11 @@
             with it closed, and only that machine itself (so your tunnel) can reach this page:
         </p>
         <span class="ra-cmd">SATORI_UI_BIND=127.0.0.1 ./satori {{ instance }} restart</span>
-        <p>Give it each time you restart, or the port opens again. To check it took:</p>
+        <p>
+            <code>satori</code> remembers it in <code>./{{ instance }}/ui-bind</code>, so later restarts keep
+            the port closed, and <code>SATORI_UI_BIND=0.0.0.0</code> opens it again (an older
+            <code>satori</code> script needs the setting on every restart). To check it took:
+        </p>
         <span class="ra-cmd">docker port satori-{{ instance }}</span>
         <p>
             It should show <strong>127.0.0.1:{{ port }}</strong>. If it shows 0.0.0.0, your

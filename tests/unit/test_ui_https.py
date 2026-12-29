@@ -141,6 +141,8 @@ def test_the_remote_access_page_needs_no_login_and_fits_this_neuron():
     assert 'openssl x509 -in ./3/config/ui-cert.pem' in page
     assert 'docker logs satori-3' in page
     assert 'docker port satori-3' in page and '127.0.0.1:24603' in page
+    # `satori` remembers the bind (./3/ui-bind): the page says so, and how to open the port again
+    assert './3/ui-bind' in page and 'SATORI_UI_BIND=0.0.0.0' in page
     import web.routes as routes
     with mock.patch.object(routes, 'check_wallet_file_exists', return_value=True):
         login = client.get('/login', base_url='https://203.0.113.5:24603')

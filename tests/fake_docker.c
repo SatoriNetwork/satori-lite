@@ -1,10 +1,10 @@
 /* A fake docker.exe for tests of satori.bat. It appends its arguments to
    %FAKE_DOCKER%\log and answers from files in that folder: `names` (the
    containers), `running` (the running ones, else `names`) and `binds`; `rename`
-   changes `names`. The neuron's run
-   goes to `neuron-args` too, one argument a line, to tell where each begins. A file
-   fail-<command> makes that command fail, printing nothing. Lines go out as
-   they are in the files: docker ends them with LF only. */
+   changes `names`. The neuron's run goes to `neuron-args` too, one argument a
+   line, to tell where each begins. A file fail-<command> makes that command
+   fail, printing nothing. Lines go out as they are in the files: docker ends
+   them with LF only. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
