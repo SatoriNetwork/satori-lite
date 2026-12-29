@@ -221,7 +221,8 @@ web page is published. The address the relay is paid at, and its private key
 docker exec satori-1 python /Satori/Neuron/relay_key.py
 ```
 
-Keep `~/satori/1/wallet`: that key is in it. This line does not update itself:
+Keep `~/satori/1/wallet`: it is enough to get the key back, because the command
+above prints it again from that folder. This line does not update itself:
 `docker pull satorinet/satori-lite:latest && docker rm -f satori-1`, then the
 line again.
 
