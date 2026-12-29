@@ -3928,10 +3928,12 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 logging.info(f"Collected {predictions_collected} predictions from models", color='cyan')
                 # Submit all queued predictions in batch
                 result = self.aiengine.flushPredictionQueue()
-                if result:
-                    logging.info(f"✓ Batch predictions submitted: {result['successful']}/{result['total_submitted']}", color='green')
-                else:
+                if not result:
                     logging.warning("Failed to submit batch predictions", color='yellow')
+                elif result.get('kept'):
+                    logging.warning(f"Batch predictions submitted: {result['successful']}/{result['total_submitted']}, {result['kept']} kept for the next flush", color='yellow')
+                else:
+                    logging.info(f"✓ Batch predictions submitted: {result['successful']}/{result['total_submitted']}", color='green')
             else:
                 logging.debug("No predictions ready to submit")
 

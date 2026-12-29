@@ -98,6 +98,16 @@ MODELS = '/Satori/Neuron/models/veda'
 # (Engine.holdInput): what a model reads of a stream (interface.CHECK_HISTORY).
 INPUT_VALUES = 5000
 
+# The most predictions one request to Central carries. A poll asks Central for
+# 100 observations and makes at most one prediction a stream, so what one poll
+# queues goes in one request.
+PREDICTIONS_A_REQUEST = 100
+SECONDS_BETWEEN_REQUESTS = 1
+
+# A request is let go at this many answers in a row that saved none of it. A
+# flush follows a poll, 11 hours apart, so three span most of a day.
+SAVED_NONE_LIMIT = 3
+
 
 def _getPreferredAdapterSetting() -> str:
     """'auto', whatever was once chosen on the page (engine.preferred_adapter in
@@ -155,6 +165,8 @@ class Engine:
         # Prediction queue for batch submission
         self.predictionQueue: list[dict] = []
         self.predictionQueueLock: threading.Lock = threading.Lock()
+        # Answers that saved none of the oldest request (SAVED_NONE_LIMIT).
+        self.savedNoneInARow = 0
         # The values of streams held as inputs alone, by uuid: no model and no
         # forecast of them (holdInput).
         self.inputs: dict[str, pd.DataFrame] = {}
@@ -235,31 +247,65 @@ class Engine:
             debug(f"Queued prediction for {stream_name} (queue size: {len(self.predictionQueue)})")
 
     def flushPredictionQueue(self) -> Union[dict, None]:
-        """Submit all queued predictions in a batch and clear the queue."""
+        """Submit the queued predictions, oldest first, at most
+        PREDICTIONS_A_REQUEST a request.
+
+        A request's predictions leave the queue once Central has answered it.
+        One that failed, or that Central answered having saved none of it,
+        keeps them and those behind for the next flush, and ends this one.
+        The SAVED_NONE_LIMIT-th such answer lets the request go instead,
+        and the rest follow. Predictions queued while this runs wait for the
+        next flush.
+
+        Returns:
+            None where nothing left the queue, else how many did
+            ('total_submitted'), how many of those Central took ('successful')
+            and how many are still to go ('kept').
+        """
         with self.predictionQueueLock:
-            if not self.predictionQueue:
-                return None
-
-            predictions_to_submit = self.predictionQueue.copy()
-            queue_size = len(predictions_to_submit)
-
-        # Submit batch outside of lock
-        if self.server is not None:
-            info(f"Submitting batch of {queue_size} predictions to server...", color='cyan')
-            result = self.server.publishPredictionsBatch(predictions_to_submit)
-
-            if result and result.get('successful', 0) > 0:
-                # Clear queue only if submission was successful
-                with self.predictionQueueLock:
-                    self.predictionQueue = []
-                info(f"✓ Batch submitted: {result['successful']}/{result['total_submitted']} successful", color='green')
-                return result
-            else:
-                warning(f"Batch prediction submission failed, keeping {queue_size} predictions in queue for retry")
-                return None
-        else:
+            waiting = self.predictionQueue.copy()
+        if not waiting:
+            return None
+        if self.server is None:
             warning("Server not initialized, cannot submit batch predictions")
             return None
+
+        info(f"Submitting batch of {len(waiting)} predictions to server...", color='cyan')
+        sent = successful = 0
+        for first in range(0, len(waiting), PREDICTIONS_A_REQUEST):
+            if first:
+                time.sleep(SECONDS_BETWEEN_REQUESTS)
+            part = waiting[first:first + PREDICTIONS_A_REQUEST]
+            result = self.server.publishPredictionsBatch(part)
+            if not result:
+                break
+            if self._savedNone(result):
+                self.savedNoneInARow += 1
+                if self.savedNoneInARow < SAVED_NONE_LIMIT:
+                    break
+                warning(f"Central saved none of {len(part)} predictions {SAVED_NONE_LIMIT} flushes in a row, letting them go")
+            self.savedNoneInARow = 0
+            # Only this thread takes from the queue, and others add at its end.
+            with self.predictionQueueLock:
+                del self.predictionQueue[:len(part)]
+            sent += len(part)
+            successful += result.get('successful', 0)
+
+        if sent:
+            info(f"✓ Batch submitted: {successful}/{sent} successful", color='green')
+        if sent > successful:
+            warning(f"Central did not take {sent - successful} of them, they are not sent again")
+        kept = len(waiting) - sent
+        if kept:
+            warning(f"Batch prediction submission failed, keeping {kept} predictions in queue for retry")
+        return {'total_submitted': sent, 'successful': successful, 'kept': kept} if sent else None
+
+    @staticmethod
+    def _savedNone(result: dict) -> bool:
+        """An answer that took nothing because Central could not save, which
+        may pass. Its other refusal, a stream it does not know, is for good."""
+        return not result.get('successful') and any(
+            str(e).startswith('Failed to save') for e in result.get('errors') or [])
 
 
 class StreamModel:
