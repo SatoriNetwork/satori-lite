@@ -206,7 +206,7 @@ Traced through the code:
   the fallback is authoritative.
 - `root` is `partial(root, os.path.abspath(__file__), '../')` where
   `__file__` is `satorineuron/config/__init__.py`. The underlying
-  `root()` in `config/config.py:83` does
+  `root()`, in satorilib's `config/config.py`, does
   `abspath(join(dirname(dirname(path)), *args))`.
 
 Plugging in the image path `/Satori/Neuron/satorineuron/config/__init__.py`:
