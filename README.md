@@ -294,8 +294,7 @@ these:
   satori-1` then shows `127.0.0.1:24601`; a `satori` script older than the
   setting ignores it and shows `0.0.0.0`. The setting is remembered in
   `./1/ui-bind`, so later restarts keep it, and `SATORI_UI_BIND=0.0.0.0` opens
-  it again (a `satori` script that writes no `./1/ui-bind` needs it on every
-  restart).
+  it again (an older `satori` script needs it on every restart).
 
 A neuron behind a proxy of its own that already does HTTPS (nginx, Caddy) can
 either point the proxy at `https://localhost:24601` without verifying the
