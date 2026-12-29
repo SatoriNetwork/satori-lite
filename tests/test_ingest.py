@@ -7,6 +7,8 @@ identity.py, neuron.py, event.py, directory.py), not a copy of it: the suite ski
 as the app's /directory route does, with Ingest's own `identity.verify_nip98` and `Directory`.
 """
 import base64
+import functools
+import importlib.util
 import json
 import os
 import sys
@@ -31,11 +33,13 @@ def theirs():
     """Ingest's own `crypto`, `identity`, `neuron`, `event` and `directory` modules."""
     if not (INGEST_DIR / "satori_ingest" / "event.py").exists():
         pytest.skip(f"no Ingest code at {INGEST_DIR} (SATORI_INGEST_DIR)")
-    sys.path.insert(0, str(INGEST_DIR))
+    added = [str(INGEST_DIR), str(INGEST_DIR.parent)]     # its identity.py takes NIP-98's verifier from Central's src
+    sys.path[:0] = added
     try:
         from satori_ingest import crypto, directory, event, identity, neuron
     finally:
-        sys.path.remove(str(INGEST_DIR))
+        for path in added:
+            sys.path.remove(path)
 
     class Theirs:
         pass
@@ -96,11 +100,13 @@ class FakeIngest:
             return Answer(*self.override)
         if url.endswith("/wipe"):
             wipe = self.theirs_url().replace("/directory", "/wipe")
-            pubkey = self.theirs.identity.verify_nip98(headers.get("Authorization"), wipe, "POST", data, self.now)
+            pubkey = self.theirs.identity.verify_nip98(headers.get("Authorization"), wipe, "POST", data, self.now,
+                                                      self.theirs.identity.NIP98_WINDOW)
             if url != wipe or pubkey is None:
                 return Answer(401, {"detail": "bad event"})
             return Answer(200, {"streams": self.directory.streams(pubkey)})
-        pubkey = self.theirs.identity.verify_nip98(headers.get("Authorization"), self.theirs_url(), "POST", data, self.now)
+        pubkey = self.theirs.identity.verify_nip98(headers.get("Authorization"), self.theirs_url(), "POST", data, self.now,
+                                                  self.theirs.identity.NIP98_WINDOW)
         if url != self.theirs_url() or pubkey is None:
             return Answer(401, {"detail": "bad event"})
         counter = json.loads(data)["counter"]
@@ -304,11 +310,12 @@ class TestRequest:
         url, body, header = ingest.directory_request(secret, BASE, 1765950007, now=NOW)
         assert url == BASE + "/directory"
         assert header.startswith("Nostr ")
-        assert theirs.identity.verify_nip98(header, url, "POST", body, NOW) == keys.public_key().to_hex()
+        assert theirs.identity.verify_nip98(header, url, "POST", body, NOW,
+                                           theirs.identity.NIP98_WINDOW) == keys.public_key().to_hex()
 
     def test_the_header_is_not_good_for_another_body_url_or_time(self, theirs, secret):
         url, body, header = ingest.directory_request(secret, BASE, 1765950007, now=NOW)
-        verify = theirs.identity.verify_nip98
+        verify = functools.partial(theirs.identity.verify_nip98, window=theirs.identity.NIP98_WINDOW)
         assert verify(header, url, "POST", b'{"counter":1765950008}', NOW) is None
         assert verify(header, BASE + "/owntracks", "POST", body, NOW) is None
         assert verify(header, url, "POST", body, NOW + 61) is None
@@ -316,7 +323,21 @@ class TestRequest:
     def test_a_slash_at_the_end_of_the_url_makes_the_same_request(self, theirs, secret, keys):
         url, body, header = ingest.directory_request(secret, BASE + "/", 5, now=NOW)
         assert url == BASE + "/directory"
-        assert theirs.identity.verify_nip98(header, url, "POST", body, NOW) == keys.public_key().to_hex()
+        assert theirs.identity.verify_nip98(header, url, "POST", body, NOW,
+                                           theirs.identity.NIP98_WINDOW) == keys.public_key().to_hex()
+
+    def test_satorilibs_nip98_builder_signs_it(self, secret, monkeypatch):
+        from satorilib.server import nostr_proof
+        asked = []
+        monkeypatch.setattr(nostr_proof, "signedPost", lambda *args: asked.append(args) or (b"{}", "Nostr theirs"))
+        assert ingest.directory_request(secret, BASE, 7, now=NOW) == (BASE + "/directory", b"{}", "Nostr theirs")
+        assert asked == [(secret, BASE + "/directory", {"counter": 7}, NOW)]
+
+    def test_under_a_satorilib_with_no_builder_the_module_still_loads(self, monkeypatch):
+        """start.py imports it at the top, so failing to load would stop the neuron, its registration with it."""
+        monkeypatch.setitem(sys.modules, "satorilib.server.nostr_proof", None)     # an import of it raises
+        spec = importlib.util.spec_from_file_location("_ingest_alone", ingest.__file__)
+        spec.loader.exec_module(importlib.util.module_from_spec(spec))
 
     def test_with_no_counter_stored_nothing_is_asked(self, db, secret, server):
         assert ask(db, secret, server) is None
@@ -330,7 +351,8 @@ class TestRequest:
         assert url == BASE + "/directory"
         assert json.loads(data) == {"counter": NOW}
         assert headers["Content-Type"] == "application/json"
-        assert theirs.identity.verify_nip98(headers["Authorization"], url, "POST", data, NOW) == keys.public_key().to_hex()
+        assert theirs.identity.verify_nip98(headers["Authorization"], url, "POST", data, NOW,
+                                           theirs.identity.NIP98_WINDOW) == keys.public_key().to_hex()
 
     def test_asking_does_not_make_a_new_counter(self, db, secret, server):
         ingest.make_code(db, secret, now=NOW)

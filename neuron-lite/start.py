@@ -279,6 +279,19 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             logging.error(f'failed to init Nostr keys: {e}')
             return None
 
+    def _nostrSecret(self) -> Optional[str]:
+        """The Nostr key's secret (hex) from nostr.yaml, None when it cannot be read."""
+        try:
+            with open(config.keysPath('nostr.yaml'), 'r') as f:
+                secret = (yaml.safe_load(f) or {}).get('secret_hex')
+        except Exception as e:
+            # by its type alone: a YAML error quotes the line it stopped at
+            logging.error(f'Cannot read Nostr secret key: {type(e).__name__}')
+            return None
+        if not secret:
+            logging.error('Nostr secret key is empty')
+        return secret or None
+
     def _initNetworkDB(self):
         """Initialize the local network subscriptions database."""
         from satorineuron.network_db import NetworkDB
@@ -294,16 +307,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         if not self.nostrPubkey:
             logging.info('Network client not started: missing keys', color='yellow')
             return
-        nostrPath = config.keysPath('nostr.yaml')
-        try:
-            with open(nostrPath, 'r') as f:
-                data = yaml.safe_load(f)
-            secret_hex = data.get('secret_hex', '')
-        except Exception as e:
-            logging.error(f'Cannot read Nostr secret key: {e}')
-            return
+        secret_hex = self._nostrSecret()
         if not secret_hex:
-            logging.error('Nostr secret key is empty')
             return
         self._networkSecretHex = secret_hex
         self.networkThread = threading.Thread(
@@ -4205,10 +4210,14 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         try:
             # Register the alias, with the wallet's link once there is
             # one (made when the wallet is unlocked, kept beside the keys)
-            answer = self.server.checkin(
+            registration = dict(
                 walletLink=readWalletLink(),
                 nostrPubkey=self.nostrPubkey,
                 version=VERSION)
+            try:        # with the secret, satorilib proves the Nostr key to central
+                answer = self.server.checkin(**registration, nostrSecret=self._nostrSecret())
+            except TypeError:       # a satorilib from before the proof
+                answer = self.server.checkin(**registration)
         except Exception as e:
             logging.warning(f"connecting to central err: {e}")
             return False
