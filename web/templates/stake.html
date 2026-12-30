@@ -192,7 +192,7 @@
     }
     .stk-pool-item {
         display: grid;
-        grid-template-columns: 1fr auto;
+        grid-template-columns: minmax(0, 1fr) auto;   /* a long address is cut, never the name and fee */
         gap: 0.4rem 0.8rem;
         align-items: center;
         padding: 0.6rem 0.75rem;
@@ -840,6 +840,7 @@
 
                     <div class="stk-section">
                         <label class="stk-section-label">Current status</label>
+                        <div class="form-text text-muted mb-2">Staking lends your stake to a pool: the Service pays you a share of what the pool earns, less its fee, instead of paying for this neuron's predictions. Your SATORI stays in your wallet. While you stake you cannot be a pool's worker.</div>
                         <div class="stk-status" id="stkStatusBlock">
                             <span class="stk-status-dot" id="stkStatusDot"></span>
                             <div class="stk-status-body">
@@ -853,8 +854,9 @@
 
                     <div class="stk-section">
                         <label class="stk-section-label">Worker for a pool</label>
+                        <div class="form-text text-muted mb-2">A pool can top your stake up to 250 SATORI, and your rewards then go to the pool. Its owner adds your wallet address, then you set your Reward Address (on the Dashboard) to the pool's.</div>
                         <div class="d-flex align-items-center justify-content-between gap-2">
-                            <div class="stk-status-sub" id="workerPoolText">Loading...</div>
+                            <div class="stk-status-sub text-break" id="workerPoolText" style="min-width: 0">Loading...</div>
                             <button class="stk-btn stk-btn-danger" id="workerPoolLeaveBtn" onclick="leaveWorkerPool()" type="button" style="display:none;">
                                 <i class="material-icons">logout</i>
                                 Leave pool
