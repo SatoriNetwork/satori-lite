@@ -1330,6 +1330,13 @@ def register_routes(app):
             # Fallback to proxy if startup not available
             return proxy_api('/peer/reward-address')
 
+    @app.route('/api/balance/get')
+    @login_required
+    def api_balance():
+        """Central's balance answer: what it counts for this neuron, whether that
+        is under the minimum, and when it last paid (the Rewards row)."""
+        return proxy_api('/balance/get')
+
     @app.route('/api/lender/status')
     @login_required
     def api_lender_status():

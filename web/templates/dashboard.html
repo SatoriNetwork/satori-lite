@@ -1756,7 +1756,8 @@
                     <div class="claim-row">
                         <div class="claim-what">
                             <div class="claim-name">Rewards</div>
-                            <div class="claim-note">Total <span id="claimTotal">…</span>, claimed <span id="claimClaimed">…</span></div>
+                            <div class="claim-note">Total <span id="claimTotal">…</span>, claimed <span id="claimClaimed">…</span><span id="claimLastPaid"></span></div>
+                            <div class="claim-note" id="claimShort" style="display:none;"></div>
                         </div>
                         <div class="claim-amount"><strong id="claimClaimable">…</strong>SATORI</div>
                         <button class="btn btn-primary btn-sm claim-btn" id="claimBtn" onclick="doClaim()">Claim</button>
@@ -3241,9 +3242,26 @@
     }
 
     function refreshClaims() {
+        loadPay();
         loadClaimable(true);
         loadAirdrop(true);
         loadPredictionRewards(true);
+    }
+
+    // Why this neuron is not paid, and when it last was: the Satori Service's answer
+    async function loadPay() {
+        const note = document.getElementById('claimShort');
+        if (!note) return;
+        let r;
+        try { r = await apiCall('/balance/get'); } catch (e) { return; }
+        if (!r || r.required === undefined) return;   // a Service that does not say
+        note.textContent = 'The Satori Service pays a neuron that counts ' + _fmtSatori(r.required)
+            + " SATORI or more, its own or a pool's. It last counted " + _fmtSatori(r.stake) + ' for this one.';
+        note.style.display = r.short ? 'block' : 'none';
+        document.getElementById('claimLastPaid').textContent = r.last_paid
+            ? ', last paid ' + new Date(r.last_paid.slice(0, 19) + 'Z')   // sent in UTC, unmarked
+                .toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
+            : '';
     }
 
     async function loadClaimable(force) {
@@ -5873,6 +5891,7 @@
             loadBaseWallet();  // Base/EVM address + token info for the browser wallet
             loadBaseBalances();  // SATORI and ETH on Base, wallet and predicting wallet
             loadClaimable();  // Base reward claim amount
+            loadPay();  // why it is not paid, and when it last was
             loadAirdrop();  // Base airdrop claim amount
             loadPredictionRewards();  // Base on-chain prediction rewards
             loadRewardAddress();
