@@ -963,7 +963,6 @@
                                            min="0" max="100" step="1"
                                            aria-label="Pool commission percentage"
                                            oninput="updateCommissionCursor()"
-                                           onchange="setPoolCommission()"
                                            onkeypress="if(event.key === 'Enter') { setPoolCommission(); event.preventDefault(); }">
                                     <span class="stk-commission-unit">%</span>
                                 </div>
@@ -971,14 +970,17 @@
                                        min="0" max="100" step="1" value="0"
                                        style="--stk-comm-fill: 0%"
                                        aria-label="Pool commission slider"
-                                       oninput="this.style.setProperty('--stk-comm-fill', this.value + '%'); syncCommissionFromRange(this.value)"
-                                       onchange="setPoolCommission()">
+                                       oninput="this.style.setProperty('--stk-comm-fill', this.value + '%'); syncCommissionFromRange(this.value)">
                                 <div class="stk-commission-axis" aria-hidden="true">
                                     <span>0</span>
                                     <span>100</span>
                                 </div>
                             </div>
                         </span>
+                        <button class="stk-btn stk-btn-primary mt-2" id="savePoolFeeBtn" onclick="setPoolCommission()" type="button" disabled>
+                            <i class="material-icons">check</i>
+                            <span id="savePoolFeeLabel">Save</span>
+                        </button>
                     </div>
 
                     <div class="stk-section">
@@ -1069,8 +1071,8 @@
     let isStakingToPool = false;
     let stakedWith = '';   // the pool this neuron's stake is lent to, by name
     let workerOf = '';     // the pool that lists this neuron as its worker
-    let isOpenPool = false;
-    let hasWorkers = false;
+    let savedFee = null;   // the pool's fee as the Service keeps it (null: not a pool); the slider and box only draft
+    let workerTotal = 0, stakerTotal = 0;
     const stakeLayoutStorageKey = 'satori-stake-layout-v1';
 
     function saveStakeLayout() {
@@ -1186,11 +1188,9 @@
         const label = document.getElementById('stkPoolPillLabel');
         if (!pill || !label) return;
         pill.classList.remove('is-pool');
-        const input = document.getElementById('poolCommission');
-        // Empty input ('') === commission null === not a pool.
-        // '0' === a pool that charges 0% (still a pool, just not accepting new lenders).
-        const raw = input && input.value !== '' ? parseInt(input.value) : null;
-        const isPool = raw !== null && !isNaN(raw);
+        // null === not a pool; 0 === a pool that charges 0% (still a pool, just not accepting new lenders).
+        const raw = savedFee;
+        const isPool = raw !== null;
         if (!isPool) {
             // null commission: not registered as a pool at all
             label.textContent = 'Not a pool';
@@ -1416,32 +1416,48 @@
         }
     }
 
-    async function setPoolCommission() {
-        const commissionInput = document.getElementById('poolCommission');
-        let commission = commissionInput.value ? parseInt(commissionInput.value) : null;
+    // The fee drafted in the box (the slider writes there too); null: nothing typed.
+    function draftFee() {
+        const n = parseInt(document.getElementById('poolCommission').value);
+        return isNaN(n) ? null : n;
+    }
 
-        if (commission !== null && (commission < 0 || commission > 100)) {
+    function showSavedFee() {
+        document.getElementById('poolCommission').value = savedFee ?? '';
+        updateCommissionCursor();
+    }
+
+    // Stakers pay the fee, so nothing sends it but Save, which asks. A refused one gives way to the saved fee.
+    async function setPoolCommission() {
+        const commission = draftFee();
+        if (commission === null || commission === savedFee) {
+            showSavedFee();
+            return;
+        }
+        if (commission < 0 || commission > 100) {
             showToast('Commission must be between 0 and 100', true);
+            showSavedFee();
+            return;
+        }
+        const ask = commission === 0 ? 'Set the fee to 0%? A 0% pool is not in the list stakers pick from.'
+            : savedFee ? `Change the fee from ${savedFee}% to ${commission}%?`
+            : `Open your pool with a ${commission}% fee?`;
+        if (!confirm(ask)) {
+            showSavedFee();
             return;
         }
 
         const result = await apiCall('/pool/toggle-open', 'POST', { commission: commission });
-        if (result) {
-            let msg;
-            if (commission === null) {
-                msg = 'Pool closed';
-            } else if (commission === 0) {
-                // 0% is still a pool, it just charges no commission and is not
-                // listed for new lenders. Use "Close pool" to stop being a pool.
-                msg = 'Pool set to 0% commission';
-            } else {
-                msg = `Pool open with ${commission}% fee`;
-            }
-            showToast(msg);
-            await loadPoolCommission();
-            await loadAvailablePools();
-            updateMutualExclusionUI();
+        if (!result) {
+            showSavedFee();
+            return;
         }
+        // 0% is still a pool, it just charges no commission and is not
+        // listed for new lenders. Use "Close pool" to stop being a pool.
+        showToast(commission === 0 ? 'Pool set to 0% commission' : `Pool open with ${commission}% fee`);
+        await loadPoolCommission();
+        await loadAvailablePools();
+        updateMutualExclusionUI();
     }
 
     // The name stakers see beside this pool's address. Central keeps it and
@@ -1457,12 +1473,13 @@
         }
     }
 
+    // Closing drops the fee only: Central keeps the stakers (paid their whole share) and the workers.
     async function leavePool() {
-        const commissionInput = document.getElementById('poolCommission');
-        commissionInput.value = '';
-        const range = document.getElementById('poolCommissionRange');
-        range.value = 0;
-        range.style.setProperty('--stk-comm-fill', '0%');
+        const many = (n, one, more) => (n === 1 ? one : more.replace('#', n));
+        const says = ['Close your pool? It leaves the list stakers pick from and keeps no fee.'];
+        if (stakerTotal) says.push(many(stakerTotal, 'Your staker stays and is paid the whole share.', 'Your # stakers stay and are paid their whole share.'));
+        if (workerTotal) says.push(many(workerTotal, 'Your worker stays.', 'Your # workers stay.'));
+        if (!confirm(says.join(' '))) return;
         const result = await apiCall('/pool/toggle-open', 'POST', { commission: null });
         if (result) {
             showToast('Pool closed, you are no longer a pool');
@@ -1476,10 +1493,10 @@
         const result = await apiCall('/pool/commission', 'GET');
         if (result) {
             const commissionInput = document.getElementById('poolCommission');
-            commissionInput.value = result.commission !== null ? result.commission : '';
+            savedFee = result.commission ?? null;
+            commissionInput.value = savedFee ?? '';
             const nameInput = document.getElementById('poolName');
             if (!nameInput.dataset.dirty) nameInput.value = result.pool_name || '';  // a name being typed is left alone
-            isOpenPool = result.commission !== null && result.commission > 0;
             updateCommissionCursor();
             updatePoolHeroPill();
             updateMutualExclusionUI();
@@ -1496,7 +1513,9 @@
             if (Number(range.value) !== pct) range.value = String(pct);
             range.style.setProperty('--stk-comm-fill', pct + '%');
         }
-        updatePoolHeroPill();
+        const fee = draftFee();
+        document.getElementById('savePoolFeeBtn').disabled = fee === null || fee === savedFee;
+        document.getElementById('savePoolFeeLabel').textContent = !savedFee && fee !== 0 ? 'Open pool' : 'Save';
     }
 
     // Drag handler: push range value into the number input, then sync.
@@ -1511,8 +1530,8 @@
         const result = await apiCall('/pool/workers');
 
         const workerCountEl = document.getElementById('workerCount');
+        workerTotal = result?.workers?.length ?? 0;
         if (result && result.workers && result.workers.length > 0) {
-            hasWorkers = true;
             workerListEl.innerHTML = '';
             workerCountEl.textContent = result.workers.length;
             workerCountEl.style.display = '';
@@ -1532,7 +1551,6 @@
                 workerListEl.appendChild(row);
             });
         } else {
-            hasWorkers = false;
             workerListEl.innerHTML = '<div class="stk-empty">No workers added yet</div>';
             workerCountEl.style.display = 'none';
         }
@@ -1543,6 +1561,7 @@
     async function loadLenders() {
         const lenderListEl = document.getElementById('lenderList');
         const result = await apiCall('/pool/lenders');
+        stakerTotal = result?.lenders?.length ?? 0;
 
         if (result && result.lenders && result.lenders.length > 0) {
             lenderListEl.innerHTML = '';
@@ -1649,9 +1668,10 @@
     }
 
     async function removeWorker(address) {
+        if (!confirm(`Remove worker ${address}? Your pool stops topping it up.`)) return;
         const result = await apiCall(`/pool/worker/${address}`, 'DELETE');
         if (result) {
-            showToast('Worker removed');
+            showToast(`Worker ${bstShort(address)} removed`);
             loadWorkers();
         }
     }

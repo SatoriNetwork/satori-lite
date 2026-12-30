@@ -55,6 +55,16 @@ def test_leaving_reads_the_reward_address_again(client, method, status, reads):
 def test_leaving_and_unstaking_ask_first():
     page = open('web/templates/stake.html').read()
     for start, sent in (('async function leaveWorkerPool', "apiCall('/pool/membership', 'DELETE')"),
-                        ('async function removeStakeFromPool', "apiCall('/lender/lend', 'DELETE')")):
+                        ('async function removeStakeFromPool', "apiCall('/lender/lend', 'DELETE')"),
+                        ('async function setPoolCommission', "apiCall('/pool/toggle-open'"),
+                        ('async function leavePool', "apiCall('/pool/toggle-open'"),
+                        ('async function removeWorker', "apiCall(`/pool/worker/${address}`, 'DELETE')")):
         body = page[page.index(start):]
         assert 'if (!confirm(' in body[:body.index(sent)]
+
+
+def test_the_fee_is_sent_only_by_its_button():
+    """A thumb on the slider drafts a fee; stakers pay it, so only Save (or Enter in the box) sends it."""
+    page = open('web/templates/stake.html').read()
+    assert 'onchange="setPoolCommission()"' not in page
+    assert 'id="savePoolFeeBtn" onclick="setPoolCommission()"' in page
