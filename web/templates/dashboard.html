@@ -682,7 +682,7 @@
     /* ── Monitor grid ──────────────────────────────────── */
     .monitor-grid {
         display: grid;
-        grid-template-columns: repeat(4, 1fr);
+        grid-template-columns: repeat(4, minmax(0, 1fr));
         gap: 0;
         border: 1px solid var(--border-color);
         border-radius: 8px;
@@ -724,12 +724,12 @@
         text-overflow: ellipsis;
     }
     @media (max-width: 991.98px) {
-        .monitor-grid { grid-template-columns: repeat(2, 1fr); }
+        .monitor-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         .monitor-cell:nth-child(3) { border-left: 0; border-top: 1px solid var(--border-color); }
         .monitor-cell:nth-child(4) { border-top: 1px solid var(--border-color); }
     }
     @media (max-width: 575.98px) {
-        .monitor-grid { grid-template-columns: 1fr; }
+        .monitor-grid { grid-template-columns: minmax(0, 1fr); }
         .monitor-cell + .monitor-cell {
             border-left: 0;
             border-top: 1px solid var(--border-color);
@@ -1872,6 +1872,7 @@
                     <div class="mb-3">
                         <label class="form-label">Current Address</label>
                         <input type="text" class="form-control" id="currentRewardAddress" readonly placeholder="Not set: rewards go to your wallet">
+                        <div class="form-text text-muted" id="rewardPool" hidden></div>
                     </div>
                     <div class="mb-3">
                         <label class="form-label">New Address</label>
@@ -2641,6 +2642,24 @@
         if (result) {
             document.getElementById('currentRewardAddress').value = result.reward_address || '';
         }
+        loadRewardPool();
+    }
+
+    // A reward address may be a pool's: say which pool, and that it tops nothing up if it has not added this neuron
+    async function loadRewardPool() {
+        const line = document.getElementById('rewardPool');
+        let m;
+        try { m = await apiCall('/pool/membership'); } catch (e) { return; }
+        const named = (name, address) => name || address.slice(0, 6) + '…' + address.slice(-4);
+        let says = '';
+        if (m && m.rewards_to_pool) {
+            says = `Your rewards go to ${named(m.pool_name, m.pool_address)}.`;
+        } else if (m && m.paying) {
+            const other = named(m.paying.pool_name, m.paying.pool_address);
+            says = `Your rewards go to ${other}, but ${other} has not added you, so it tops nothing up.`;
+        }
+        line.textContent = says;
+        line.hidden = !says;
     }
 
     async function setRewardAddress() {
@@ -3258,10 +3277,11 @@
         note.textContent = 'The Satori Service pays a neuron that counts ' + _fmtSatori(r.required)
             + " SATORI or more, its own or a pool's. It last counted " + _fmtSatori(r.stake) + ' for this one.';
         note.style.display = r.short ? 'block' : 'none';
-        document.getElementById('claimLastPaid').textContent = r.last_paid
-            ? ', last paid ' + new Date(r.last_paid.slice(0, 19) + 'Z')   // sent in UTC, unmarked
-                .toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
-            : '';
+        const day = r.last_paid && new Date(r.last_paid.slice(0, 19) + 'Z')   // sent in UTC, unmarked
+            .toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+        document.getElementById('claimLastPaid').textContent = !day ? ''
+            : r.last_amount ? `. Last added ${_fmtSatori(r.last_amount)} SATORI on ${day}, Claim sends it to your wallet`
+            : `, last paid ${day}`;
     }
 
     async function loadClaimable(force) {
@@ -5591,7 +5611,12 @@
         const row = document.getElementById('dashboardLayoutRow');
         if (!row) return;
         const raw = localStorage.getItem(dashboardLayoutStorageKey);
-        if (!raw) return;
+        if (!raw) {   // no layout of the runner's own: a phone shows what there is to claim first
+            const claim = row.querySelector('[data-widget-id="claim"]');
+            const wallet = row.querySelector('[data-widget-id="wallet"]');
+            if (claim && wallet && window.matchMedia('(max-width: 575.98px)').matches) row.insertBefore(claim, wallet);
+            return;
+        }
 
         let saved = null;
         try {

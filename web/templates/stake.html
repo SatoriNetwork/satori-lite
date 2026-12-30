@@ -786,7 +786,7 @@
                     <div class="bst-gas-who">Alias</div>
                     <code class="bst-gas-addr" id="bstAliasAddr">…</code>
                     <div class="bst-gas-eth" id="bstAliasEth">… ETH</div>
-                    <div class="bst-gas-why">This neuron's signing address. Pays for the daily prediction</div>
+                    <div class="bst-gas-why">This neuron's signing address. Pays for the daily prediction on the contract</div>
                     <button class="stk-btn stk-btn-sm bst-copy" type="button" onclick="bstCopyAddr('alias', this)" title="Copy alias address" aria-label="Copy alias address">
                         <i class="material-icons">content_copy</i>
                     </button>
@@ -840,7 +840,7 @@
 
                     <div class="stk-section">
                         <label class="stk-section-label">Current status</label>
-                        <div class="form-text text-muted mb-2">Staking lends your SATORI to a pool without moving it from your wallet: the Service pays you a share of what the pool earns, less its fee, instead of paying for this neuron's predictions. While you stake you cannot be a pool's worker.</div>
+                        <div class="form-text text-muted mb-2">Staking lends your SATORI to a pool without moving it from your wallet: the Service pays you a share of what the pool earns, less its fee, instead of paying for this neuron's predictions, so the neuron need not be running. While you stake you cannot be a pool's worker.</div>
                         <div class="stk-status" id="stkStatusBlock">
                             <span class="stk-status-dot" id="stkStatusDot"></span>
                             <div class="stk-status-body">
@@ -856,7 +856,10 @@
                         <label class="stk-section-label">Worker for a pool</label>
                         <div class="form-text text-muted mb-2">A pool can top your stake up to 250 SATORI, and your rewards then go to the pool. Its owner adds your wallet address, then you set your Reward Address (on the Dashboard) to the pool's.</div>
                         <div class="d-flex align-items-center justify-content-between gap-2">
-                            <div class="stk-status-sub text-break" id="workerPoolText" style="min-width: 0">Loading...</div>
+                            <div style="min-width: 0">
+                                <div class="stk-status-sub text-break" id="workerPoolText">Loading...</div>
+                                <div class="form-text text-muted text-break mt-1" id="workerPoolNote" hidden></div>
+                            </div>
                             <button class="stk-btn stk-btn-danger" id="workerPoolLeaveBtn" onclick="leaveWorkerPool()" type="button" style="display:none;">
                                 <i class="material-icons">logout</i>
                                 Leave pool
@@ -1064,6 +1067,8 @@
 
     // State tracking
     let isStakingToPool = false;
+    let stakedWith = '';   // the pool this neuron's stake is lent to, by name
+    let workerOf = '';     // the pool that lists this neuron as its worker
     let isOpenPool = false;
     let hasWorkers = false;
     const stakeLayoutStorageKey = 'satori-stake-layout-v1';
@@ -1169,6 +1174,9 @@
         if (isStakingToPool) {
             pill.classList.add('is-active');
             label.textContent = 'Staking with pool';
+        } else if (workerOf) {
+            pill.classList.add('is-active');
+            label.textContent = 'Worker for ' + workerOf;
         } else {
             label.textContent = 'No pool stake';
         }
@@ -1275,7 +1283,11 @@
             isStakingToPool = true;
             statusEl.className = 'alert alert-success';
             statusEl.textContent = 'Staking with pool: ' + result.pool_address;
-            title.textContent = 'Staking with a pool';
+            stakedWith = result.pool_name || bstShort(result.pool_address);
+            const counted = await apiCall('/balance/get');   // what the Service counts as this neuron's
+            title.textContent = (counted && counted.balance != null
+                    ? `${bstFmt(counted.balance, 2)} SATORI with ${stakedWith}` : `Staking with ${stakedWith}`)
+                + (result.pool_commission != null ? `, ${result.pool_commission}% fee` : '');
             sub.textContent = result.pool_address;
             sub.style.display = '';
             block.classList.add('is-staking');
@@ -1289,26 +1301,49 @@
             document.getElementById('poolAddress').value = '';
         }
         updateMutualExclusionUI();
+        if (bst.predict) bstRenderState();   // it says which of the two stakes this neuron has
     }
 
     // A pool lists a worker without the worker's yes; the worker can leave it here.
     async function loadWorkerPool() {
         const text = document.getElementById('workerPoolText');
+        const note = document.getElementById('workerPoolNote');
         const btn = document.getElementById('workerPoolLeaveBtn');
         const result = await apiCall('/pool/membership');
-        if (result && result.pool_address) {
-            text.textContent = (result.pool_name ? result.pool_name + ' ' : '') + result.pool_address;
-            btn.style.display = '';
-        } else {
-            text.textContent = result ? 'Not a worker for any pool' : 'Unable to load';
-            btn.style.display = 'none';
+        const m = result || {};
+        const named = (name, address) => name || bstShort(address);
+        workerOf = m.pool_address ? named(m.pool_name, m.pool_address) : '';
+        text.textContent = workerOf ? `Worker for ${workerOf}`
+            : result ? 'Not a worker for any pool' : 'Unable to load';
+        btn.style.display = workerOf ? '' : 'none';
+
+        const says = [];
+        if (workerOf) {
+            says.push(m.topped_up > 0
+                ? `It added ${bstFmt(m.topped_up, 2)} SATORI to your stake in the last daily run.`
+                : 'It added nothing to your stake in the last daily run.');
+            if (!m.rewards_to_pool) {
+                says.push(`It tops you up only while your Reward Address is its address, ${m.pool_address}: set it on the Dashboard.`);
+            }
         }
+        if (m.paying) {
+            const other = named(m.paying.pool_name, m.paying.pool_address);
+            says.push(`Your rewards go to ${other}, but ${other} has not added you, so it tops nothing up.`);
+        }
+        if (m.rewards_to_pool || m.paying) {
+            says.push('The Satori Service pays this neuron nothing while its rewards go to a pool; what the pool pays you back is up to it.');
+        }
+        note.textContent = says.join(' ');
+        note.hidden = !says.length;
+        updateStakingHeroPill();
     }
 
     async function leaveWorkerPool() {
+        if (!confirm(`Leave ${workerOf}? Its owner has to add you again. A reward address that pays it is cleared.`)) return;
         const result = await apiCall('/pool/membership', 'DELETE');
         if (result) {
-            showToast('Left the pool');
+            showToast(result.reward_address_cleared
+                ? 'Left the pool. Your reward address is cleared: rewards go to your wallet' : 'Left the pool');
             loadWorkerPool();
         }
     }
@@ -1331,6 +1366,7 @@
     }
 
     async function removeStakeFromPool() {
+        if (!confirm(`Unstake from ${stakedWith}? You earn nothing from it until you stake again.`)) return;
         const result = await apiCall('/lender/lend', 'DELETE');
         if (result) {
             showToast('Unstaked from the pool');
@@ -1767,6 +1803,9 @@
             bstSet('elsewhere', 'Staked with another address',
                 'Your wallet is staked, but not with this neuron, so this neuron cannot predict with it.',
                 [['Stake with this neuron', 'primary', () => baseStake(true), noGas]]);
+        } else if (isStakingToPool) {
+            bstSet('off', 'No contract stake', 'Your pool stake below stands. Staking on the contract is a second, separate one.',
+                [['Stake', 'primary', () => baseStake(true), noGas]]);
         } else {
             bstSet('off', 'Not staked', 'Your tokens are free to move. This neuron is not predicting on the Satori contract.',
                 [['Stake', 'primary', () => baseStake(true), noGas]]);
@@ -1801,7 +1840,8 @@
                 ethEl.classList.remove('is-low');
             } else {
                 ethEl.textContent = bstFmt(e.eth, 6) + ' ETH';
-                ethEl.classList.toggle('is-low', !(e.eth > 0));
+                // the alias spends gas only on a contract stake
+                ethEl.classList.toggle('is-low', !(e.eth > 0) && (who !== 'alias' || !!(p.stake && p.stake.staked)));
             }
         });
     }

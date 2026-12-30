@@ -1365,8 +1365,13 @@ def register_routes(app):
     @app.route('/api/pool/membership', methods=['GET', 'DELETE'])
     @login_required
     def api_pool_membership():
-        """The pool that lists this neuron as its worker; DELETE leaves it."""
-        return proxy_api('/pool/membership', request.method)
+        """The pool that lists this neuron as its worker; DELETE leaves it, and central
+        clears a reward address that pays that pool, so the local copy is read again."""
+        answer = proxy_api('/pool/membership', request.method)
+        startup = get_startup()
+        if request.method == 'DELETE' and answer[1] == 200 and startup:
+            startup.setRewardAddress()  # mirror central
+        return answer
 
     @app.route('/api/pool/toggle-open', methods=['POST'])
     @login_required
