@@ -3953,12 +3953,13 @@
             };
             const seen = [['latest', s.latest], ['my forecast', s.forecast]]
                 .map(([what, raw]) => [what, storedValueText(raw, 40)])
-                .filter(([, text]) => text !== '').map(pair => pair.join(' ')).join(', ');
+                .filter(([, text]) => text !== '')       // on a narrow screen it breaks between the two, not inside one
+                .map(pair => '<span class="text-nowrap">' + esc(pair.join(' ')) + '</span>').join(', ');
             row.innerHTML =
                 '<td><strong>' + esc(s.name || s.stream_name) + '</strong>' +
                 (s.central ? ' ' + SatoriNetwork.mark : '') +
                 privateMark(s, 'Private: its data stays on this neuron, and nothing made from it is published.') +
-                (seen ? '<div class="small text-muted">' + esc(seen) + '</div>' : '') +
+                (seen ? '<div class="small text-muted">' + seen + '</div>' : '') +
                 '</td>' +
                 '<td><small class="text-muted">' + esc(s.relay_url || '-') + '</small></td>' +
                 '<td>' + formatCadence(s.cadence_seconds) + '</td>' +
