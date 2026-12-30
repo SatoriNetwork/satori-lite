@@ -1,9 +1,12 @@
+import ipaddress
 import json
 import os
+import re
 import shutil
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -37,6 +40,29 @@ class LocalRelayManager:
         self.public_host = ''
         self.private_host = ''
         self._base_name = f"satori-local-relay-{startup.uiPort}"
+        self._take_given()
+
+    def _take_given(self) -> None:
+        """A host given on the line that starts the neuron (SATORI_RELAY_PUBLIC_HOST) turns its public relay on, once for each
+        new value: the container keeps its environment through restarts and updates, and what is changed in Settings stays."""
+        given = os.environ.get('SATORI_RELAY_PUBLIC_HOST', '').strip()
+        if not given:
+            return
+        host = self._coerce_host(given)
+        if not host:
+            logging.error(
+                f'Relay: SATORI_RELAY_PUBLIC_HOST is "{given}", which is not an IP address or a domain name, so no relay '
+                'was turned on. Start the neuron again with SATORI_RELAY_PUBLIC_HOST set to the public IPv4 address or domain '
+                'of this machine.', print=True)
+            sys.stdout.flush()      # to `docker logs` now
+            return
+        if host == config.get().get('nostr relay host given'):
+            return
+        self._refresh_ports()       # so that a saved private host is kept
+        # the ports this container publishes are the only ones its relay can run on
+        self.persist_mode('public', public_port=self.default_public_port,
+                          private_port=self.default_private_port, public_host=host)
+        config.add(data={'nostr relay host given': host})
 
     def _refresh_ports(self) -> None:
         cfg = config.get()
@@ -59,10 +85,23 @@ class LocalRelayManager:
 
     @staticmethod
     def _coerce_host(value: Any) -> str:
-        if value is None:
+        """The host in what was typed, as a URL takes it (an IPv6 address in brackets), or '' when there is none. A scheme,
+        a port or a path typed with it is dropped: the relay's address is made of the host and the relay's own port. A host name has
+        no underscore (RFC 1123), so a word still to be replaced, YOUR_IP, is no host."""
+        typed = re.sub(r'^(wss?|https?)://', '', str(value or '').strip(), flags=re.IGNORECASE).split('/', 1)[0]
+        if typed.count(':') > 1 and not typed.startswith('['):
+            typed = f'[{typed}]'        # a bare IPv6 address
+        # no %: ipaddress takes any text after it as an IPv6 zone id, and no address others dial has one
+        found = re.fullmatch(r'(\[[^\]%]+\]|(?:[^\W_]|[.-])+)(:\d+)?', typed)
+        if found is None:
             return ''
-        host = str(value).strip()
-        return host.strip('/')
+        host = found.group(1)
+        if host.startswith('['):
+            try:
+                ipaddress.IPv6Address(host[1:-1])
+            except ValueError:
+                return ''
+        return host
 
     def desired_mode(self) -> str:
         self._refresh_ports()
@@ -95,6 +134,10 @@ class LocalRelayManager:
             raise ValueError(
                 f'embedded private relay currently requires container restart to use port {private_port}; '
                 f'this container publishes {self.default_private_port}')
+        for typed in (public_host, private_host):
+            if str(typed or '').strip() and not self._coerce_host(typed):
+                raise ValueError(f'"{str(typed).strip()}" is not an IP address or a domain name. '
+                                 'Enter only that in Advertised host / domain.')
         public_host = self._coerce_host(
             public_host if public_host is not None else self.public_host)
         private_host = self._coerce_host(
@@ -122,14 +165,17 @@ class LocalRelayManager:
             try:
                 self.ensure_state()
             except Exception as exc:
-                self._last_error = str(exc)
-                self._last_status = 'error'
                 logging.error(f'Relay: failed to reconcile relay state: {exc}')
         threading.Thread(target=runner, daemon=True).start()
 
     def ensure_state(self) -> dict[str, Any]:
         with self._lock:
-            return self._ensure_state_locked()
+            try:
+                return self._ensure_state_locked()
+            except Exception as exc:    # status() says it, to whoever waited and whoever did not
+                self._last_error = str(exc)
+                self._last_status = 'error'
+                raise
 
     def stop_all(self) -> dict[str, Any]:
         with self._lock:
@@ -226,6 +272,16 @@ class LocalRelayManager:
                 return f'ws://127.0.0.1:{self._runtime_port(mode)}'
         return None
 
+    def public_url(self) -> str | None:
+        """The address this neuron lists its own public relay at without dialing it, or None: public mode, an advertised host
+        given and the relay's process alive. Behind a host firewall or NAT a neuron cannot open its own published port while
+        others can, so it cannot wait to have connected."""
+        if self.desired_mode() != 'public' or not self.public_host:
+            return None
+        if not self._is_process_alive(self._read_pid('public')):
+            return None
+        return f'ws://{self.public_host}:{self._runtime_port("public")}'
+
     def _ensure_state_locked(self) -> dict[str, Any]:
         self._refresh_ports()
         mode = self.desired_mode()
@@ -234,9 +290,7 @@ class LocalRelayManager:
         if not self.startup.nostrPubkey:
             raise RuntimeError('cannot start local relay without nostr pubkey')
         if self._port_conflicts()[mode]:
-            self._last_error = self._port_conflicts()[mode]
-            self._last_status = 'error'
-            raise RuntimeError(self._last_error)
+            raise RuntimeError(self._port_conflicts()[mode])
         self._last_status = f'starting-{mode}'
         self._last_error = None
         logging.info(
@@ -502,21 +556,283 @@ class LocalRelayManager:
         self._conf_path(mode).write_text(
             self._render_strfry_conf(mode, relay_name, relay_description)
         )
-        if mode == 'private':
-            policy_path = self._policy_path(mode)
-            policy_path.write_text(self._render_private_policy(
-                self.startup.nostrPubkey, self.startup.ingestPubkey))
-            os.chmod(policy_path, 0o755)
-        else:
-            self._policy_path(mode).unlink(missing_ok=True)
+        policy_path = self._policy_path(mode)
+        policy_path.write_text(
+            self._render_private_policy(self.startup.nostrPubkey, self.startup.ingestPubkey)
+            if mode == 'private' else self._render_public_policy())
+        os.chmod(policy_path, 0o755)
         logging.info(f'Relay: wrote embedded {mode} relay assets', color='blue')
 
     def _render_strfry_conf(self, mode: str, relay_name: str, relay_description: str) -> str:
-        plugin = f'"{self._policy_path(mode)}"' if mode == 'private' else '""'
-        return f'''##\n## Satori Lite managed embedded strfry configuration\n##\n\ndb = "{self._db_dir(mode)}/"\n\ndbParams {{\n    maxreaders = 256\n    mapsize = 10995116277760\n    noReadAhead = false\n}}\n\nevents {{\n    maxEventSize = 65536\n    rejectEventsNewerThanSeconds = 900\n    rejectEventsOlderThanSeconds = 94608000\n    rejectEphemeralEventsOlderThanSeconds = 60\n    ephemeralEventsLifetimeSeconds = 300\n    maxNumTags = 2000\n    maxTagValSize = 1024\n}}\n\nrelay {{\n    bind = "0.0.0.0"\n    port = {self._runtime_port(mode)}\n    nofiles = 0\n    realIpHeader = "x-real-ip"\n\n    info {{\n        name = "{relay_name}"\n        description = "{relay_description}"\n        pubkey = "{self.startup.nostrPubkey or ''}"\n        contact = ""\n        icon = ""\n        nips = ""\n    }}\n\n    maxWebsocketPayloadSize = 131072\n    maxReqFilterSize = 200\n    autoPingSeconds = 55\n    enableTcpKeepalive = false\n    queryTimesliceBudgetMicroseconds = 10000\n    maxFilterLimit = 500\n    maxSubsPerConnection = 20\n\n    writePolicy {{\n        plugin = {plugin}\n    }}\n\n    compression {{\n        enabled = true\n        slidingWindow = true\n    }}\n\n    logging {{\n        dumpInAll = false\n        dumpInEvents = false\n        dumpInReqs = false\n        dbScanPerf = false\n        invalidEvents = true\n    }}\n\n    numThreads {{\n        ingester = 3\n        reqWorker = 3\n        reqMonitor = 3\n        negentropy = 2\n    }}\n\n    negentropy {{\n        enabled = true\n        maxSyncEvents = 1000000\n    }}\n}}\n'''
+        return f'''##\n## Satori Lite managed embedded strfry configuration\n##\n\ndb = "{self._db_dir(mode)}/"\n\ndbParams {{\n    maxreaders = 256\n    mapsize = 10995116277760\n    noReadAhead = false\n}}\n\nevents {{\n    maxEventSize = 65536\n    rejectEventsNewerThanSeconds = 900\n    rejectEventsOlderThanSeconds = 94608000\n    rejectEphemeralEventsOlderThanSeconds = 60\n    ephemeralEventsLifetimeSeconds = 300\n    maxNumTags = 2000\n    maxTagValSize = 1024\n}}\n\nrelay {{\n    bind = "0.0.0.0"\n    port = {self._runtime_port(mode)}\n    nofiles = 0\n    realIpHeader = "x-real-ip"\n\n    info {{\n        name = "{relay_name}"\n        description = "{relay_description}"\n        pubkey = "{self.startup.nostrPubkey or ''}"\n        contact = ""\n        icon = ""\n        nips = ""\n    }}\n\n    maxWebsocketPayloadSize = 131072\n    maxReqFilterSize = 200\n    autoPingSeconds = 55\n    enableTcpKeepalive = false\n    queryTimesliceBudgetMicroseconds = 10000\n    maxFilterLimit = 500\n    maxSubsPerConnection = 20\n\n    writePolicy {{\n        plugin = "{self._policy_path(mode)}"\n    }}\n\n    compression {{\n        enabled = true\n        slidingWindow = true\n    }}\n\n    logging {{\n        dumpInAll = false\n        dumpInEvents = false\n        dumpInReqs = false\n        dbScanPerf = false\n        invalidEvents = true\n    }}\n\n    numThreads {{\n        ingester = 3\n        reqWorker = 3\n        reqMonitor = 3\n        negentropy = 2\n    }}\n\n    negentropy {{\n        enabled = true\n        maxSyncEvents = 1000000\n    }}\n}}\n'''
+
+    @staticmethod
+    def _render_policy(constants: str, helpers: str, decide: str) -> str:
+        """The write policy plugin strfry runs. Both modes read a request and answer it the same way; a mode gives
+        what it knows (`constants`, `helpers`) and how it judges an event that has an id (`decide`, the end of
+        handle_request)."""
+        return f'''#!/usr/bin/env python3
+
+import json
+import subprocess
+import sys
+from typing import Any
+
+
+{constants}def eprint(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+def respond(event_id: str, action: str, msg: str | None = None) -> None:
+    payload = {{
+        "id": event_id,
+        "action": action,
+    }}
+    if msg:
+        payload["msg"] = msg
+    print(json.dumps(payload, separators=(",", ":")), file=sys.stdout, flush=True)
+
+
+{helpers}def accept(event_id: str, reason: str) -> None:
+    eprint(f"accept: {{reason}}")
+    respond(event_id, "accept")
+
+
+def reject(event_id: str, reason: str) -> None:
+    eprint(f"reject: {{reason}}")
+    respond(event_id, "reject", reason)
+
+
+def handle_request(request: dict[str, Any]) -> None:
+    request_type = request.get("type")
+
+    if request_type == "lookback":
+        return
+
+    if request_type != "new":
+        eprint(f"ignore: unexpected request type={{request_type!r}}")
+        return
+
+    event = request.get("event")
+    if not isinstance(event, dict):
+        eprint("reject: malformed request without event object")
+        return
+
+    event_id = event.get("id")
+    if not isinstance(event_id, str) or not event_id:
+        eprint("reject: missing event id")
+        return
+
+{decide}def main() -> None:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+
+        try:
+            request = json.loads(line)
+        except json.JSONDecodeError as exc:
+            eprint(f"ignore: invalid json input: {{exc}}")
+            continue
+
+        if not isinstance(request, dict):
+            eprint("ignore: request is not a JSON object")
+            continue
+
+        try:
+            handle_request(request)
+        except Exception as exc:
+            event = request.get("event", {{}})
+            event_id = event.get("id") if isinstance(event, dict) else None
+            eprint(f"error: unexpected exception: {{exc}}")
+            if isinstance(event_id, str) and event_id:
+                reject(event_id, "blocked: internal write policy error")
+
+
+if __name__ == "__main__":
+    main()
+'''
 
     def _render_private_policy(self, pubkey: str, ingest_pubkey: str | None = None) -> str:
         # Ingest's key (central ingest/SPEC.md part 4): its observation kind
         # only, from nothing else of its events. Not known yet: no key.
         ingest_keys = f'{{"{ingest_pubkey.lower()}"}}' if ingest_pubkey else 'set()'
-        return f'''#!/usr/bin/env python3\n\nimport json\nimport subprocess\nimport sys\nfrom typing import Any\n\n\nSTRFRY_BIN = "{DEFAULT_STRFRY_BIN}"\nMY_PUBKEYS = {{\n    "{pubkey.lower()}",\n}}\n\nINGEST_PUBKEYS = {ingest_keys}\nINGEST_KIND = 34601\n\nALLOWED_SOURCE_TYPES = {{\n    "Stream",\n    "Import",\n    "Sync",\n}}\n\nALLOWED_KINDS = {{\n    10002,\n}}\n\n\ndef eprint(message: str) -> None:\n    print(message, file=sys.stderr, flush=True)\n\n\ndef respond(event_id: str, action: str, msg: str | None = None) -> None:\n    payload = {{\n        "id": event_id,\n        "action": action,\n    }}\n    if msg:\n        payload["msg"] = msg\n    print(json.dumps(payload, separators=(",", ":")), file=sys.stdout, flush=True)\n\n\ndef get_d_tag(event: dict[str, Any]) -> str | None:\n    tags = event.get("tags")\n    if not isinstance(tags, list):\n        return None\n    for tag in tags:\n        if isinstance(tag, list) and len(tag) >= 2 and tag[0] == "d":\n            return str(tag[1])\n    return None\n\n\ndef is_prediction_event(event: dict[str, Any]) -> bool:\n    d_tag = get_d_tag(event)\n    return bool(d_tag and d_tag.endswith("_pred"))\n\n\ndef source_stream_from_prediction(d_tag: str | None) -> str | None:\n    if not d_tag or not d_tag.endswith("_pred"):\n        return None\n    return d_tag[:-5]\n\n\ndef parse_kind(event: dict[str, Any]) -> int | None:\n    kind = event.get("kind")\n    try:\n        return int(kind)\n    except (TypeError, ValueError):\n        return None\n\n\ndef relay_has_my_source_stream(source_stream: str) -> bool:\n    try:\n        raw = subprocess.check_output(\n            [STRFRY_BIN, f"--config={self._conf_path('private')}", "export"],\n            text=True,\n            stderr=subprocess.DEVNULL,\n        )\n    except Exception as exc:\n        eprint(f"error: failed to query relay db: {{exc}}")\n        return False\n\n    for line in raw.splitlines():\n        line = line.strip()\n        if not line.startswith("{{"):\n            continue\n        try:\n            event = json.loads(line)\n        except json.JSONDecodeError:\n            continue\n\n        event_pubkey = event.get("pubkey")\n        kind = parse_kind(event)\n        d_tag = get_d_tag(event)\n\n        if event_pubkey not in MY_PUBKEYS:\n            continue\n        if d_tag != source_stream:\n            continue\n        if kind not in {{34600, 34601}}:\n            continue\n\n        return True\n\n    return False\n\n\ndef accept(event_id: str, reason: str) -> None:\n    eprint(f"accept: {{reason}}")\n    respond(event_id, "accept")\n\n\ndef reject(event_id: str, reason: str) -> None:\n    eprint(f"reject: {{reason}}")\n    respond(event_id, "reject", reason)\n\n\ndef handle_request(request: dict[str, Any]) -> None:\n    request_type = request.get("type")\n\n    if request_type == "lookback":\n        return\n\n    if request_type != "new":\n        eprint(f"ignore: unexpected request type={{request_type!r}}")\n        return\n\n    event = request.get("event")\n    if not isinstance(event, dict):\n        eprint("reject: malformed request without event object")\n        return\n\n    event_id = event.get("id")\n    if not isinstance(event_id, str) or not event_id:\n        eprint("reject: missing event id")\n        return\n\n    event_pubkey = event.get("pubkey")\n    if not isinstance(event_pubkey, str) or not event_pubkey:\n        reject(event_id, "blocked: missing pubkey")\n        return\n\n    kind = parse_kind(event)\n    d_tag = get_d_tag(event)\n    source_type = request.get("sourceType")\n    source_info = request.get("sourceInfo")\n\n    if event_pubkey in MY_PUBKEYS:\n        accept(event_id, f"own pubkey={{event_pubkey[:12]}}")\n        return\n\n    if event_pubkey in INGEST_PUBKEYS:\n        if kind == INGEST_KIND:\n            accept(event_id, f"Ingest observation pubkey={{event_pubkey[:12]}}")\n        else:\n            reject(event_id, f"blocked: Ingest may publish only kind {{INGEST_KIND}} (kind={{kind}})")\n        return\n\n    if kind in ALLOWED_KINDS:\n        accept(event_id, f"allowed kind={{kind}}")\n        return\n\n    if source_type in ALLOWED_SOURCE_TYPES:\n        accept(event_id, f"allowed sourceType={{source_type}}")\n        return\n\n    if is_prediction_event(event):\n        source_stream = source_stream_from_prediction(d_tag)\n        if source_stream and relay_has_my_source_stream(source_stream):\n            accept(\n                event_id,\n                f"foreign prediction for owned source stream pubkey={{event_pubkey[:12]}} source={{source_stream}}",\n            )\n            return\n\n        reject(\n            event_id,\n            (\n                "blocked: foreign prediction does not target an owned source stream "\n                f"(pubkey={{event_pubkey[:12]}}, d={{d_tag}}, source={{source_stream}}, "\n                f"sourceType={{source_type}}, sourceInfo={{source_info}})"\n            ),\n        )\n        return\n\n    reject(\n        event_id,\n        (\n            "blocked: foreign pubkey may not publish non-prediction streams "\n            f"(pubkey={{event_pubkey[:12]}}, kind={{kind}}, d={{d_tag}}, "\n            f"sourceType={{source_type}}, sourceInfo={{source_info}})"\n        ),\n    )\n\n\ndef main() -> None:\n    for line in sys.stdin:\n        line = line.strip()\n        if not line:\n            continue\n\n        try:\n            request = json.loads(line)\n        except json.JSONDecodeError as exc:\n            eprint(f"ignore: invalid json input: {{exc}}")\n            continue\n\n        if not isinstance(request, dict):\n            eprint("ignore: request is not a JSON object")\n            continue\n\n        try:\n            handle_request(request)\n        except Exception as exc:\n            event = request.get("event", {{}})\n            event_id = event.get("id") if isinstance(event, dict) else None\n            eprint(f"error: unexpected exception: {{exc}}")\n            if isinstance(event_id, str) and event_id:\n                reject(event_id, "blocked: internal write policy error")\n\n\nif __name__ == "__main__":\n    main()\n'''
+        constants = f'''STRFRY_BIN = "{DEFAULT_STRFRY_BIN}"
+MY_PUBKEYS = {{
+    "{pubkey.lower()}",
+}}
+
+INGEST_PUBKEYS = {ingest_keys}
+INGEST_KIND = 34601
+
+ALLOWED_SOURCE_TYPES = {{
+    "Stream",
+    "Import",
+    "Sync",
+}}
+
+ALLOWED_KINDS = {{
+    10002,
+}}
+
+
+'''
+        helpers = f'''def get_d_tag(event: dict[str, Any]) -> str | None:
+    tags = event.get("tags")
+    if not isinstance(tags, list):
+        return None
+    for tag in tags:
+        if isinstance(tag, list) and len(tag) >= 2 and tag[0] == "d":
+            return str(tag[1])
+    return None
+
+
+def is_prediction_event(event: dict[str, Any]) -> bool:
+    d_tag = get_d_tag(event)
+    return bool(d_tag and d_tag.endswith("_pred"))
+
+
+def source_stream_from_prediction(d_tag: str | None) -> str | None:
+    if not d_tag or not d_tag.endswith("_pred"):
+        return None
+    return d_tag[:-5]
+
+
+def parse_kind(event: dict[str, Any]) -> int | None:
+    kind = event.get("kind")
+    try:
+        return int(kind)
+    except (TypeError, ValueError):
+        return None
+
+
+def relay_has_my_source_stream(source_stream: str) -> bool:
+    try:
+        raw = subprocess.check_output(
+            [STRFRY_BIN, f"--config={self._conf_path('private')}", "export"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as exc:
+        eprint(f"error: failed to query relay db: {{exc}}")
+        return False
+
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line.startswith("{{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+
+        event_pubkey = event.get("pubkey")
+        kind = parse_kind(event)
+        d_tag = get_d_tag(event)
+
+        if event_pubkey not in MY_PUBKEYS:
+            continue
+        if d_tag != source_stream:
+            continue
+        if kind not in {{34600, 34601}}:
+            continue
+
+        return True
+
+    return False
+
+
+'''
+        decide = f'''    event_pubkey = event.get("pubkey")
+    if not isinstance(event_pubkey, str) or not event_pubkey:
+        reject(event_id, "blocked: missing pubkey")
+        return
+
+    kind = parse_kind(event)
+    d_tag = get_d_tag(event)
+    source_type = request.get("sourceType")
+    source_info = request.get("sourceInfo")
+
+    if event_pubkey in MY_PUBKEYS:
+        accept(event_id, f"own pubkey={{event_pubkey[:12]}}")
+        return
+
+    if event_pubkey in INGEST_PUBKEYS:
+        if kind == INGEST_KIND:
+            accept(event_id, f"Ingest observation pubkey={{event_pubkey[:12]}}")
+        else:
+            reject(event_id, f"blocked: Ingest may publish only kind {{INGEST_KIND}} (kind={{kind}})")
+        return
+
+    if kind in ALLOWED_KINDS:
+        accept(event_id, f"allowed kind={{kind}}")
+        return
+
+    if source_type in ALLOWED_SOURCE_TYPES:
+        accept(event_id, f"allowed sourceType={{source_type}}")
+        return
+
+    if is_prediction_event(event):
+        source_stream = source_stream_from_prediction(d_tag)
+        if source_stream and relay_has_my_source_stream(source_stream):
+            accept(
+                event_id,
+                f"foreign prediction for owned source stream pubkey={{event_pubkey[:12]}} source={{source_stream}}",
+            )
+            return
+
+        reject(
+            event_id,
+            (
+                "blocked: foreign prediction does not target an owned source stream "
+                f"(pubkey={{event_pubkey[:12]}}, d={{d_tag}}, source={{source_stream}}, "
+                f"sourceType={{source_type}}, sourceInfo={{source_info}})"
+            ),
+        )
+        return
+
+    reject(
+        event_id,
+        (
+            "blocked: foreign pubkey may not publish non-prediction streams "
+            f"(pubkey={{event_pubkey[:12]}}, kind={{kind}}, d={{d_tag}}, "
+            f"sourceType={{source_type}}, sourceInfo={{source_info}})"
+        ),
+    )
+
+
+'''
+        return self._render_policy(constants, helpers, decide)
+
+    def _render_public_policy(self) -> str:
+        """The public relay takes anyone's events of the kinds Satori's programs write to a relay, and no other. By
+        kind alone: no kind here is one key's to sign."""
+        from satorilib.satori_nostr import models as satori
+        constants = f'''ALLOWED_KINDS = {{
+    10002,  # a neuron's relay list
+    {satori.KIND_DATASTREAM_ANNOUNCE},  # a stream's announcement
+    {satori.KIND_DATASTREAM_DATA},  # an observation or a prediction
+    {satori.KIND_SUBSCRIPTION_ANNOUNCE},  # a subscription
+    {satori.KIND_PAYMENT},  # a payment to a stream's publisher
+    {satori.KIND_ACCESS_REQUEST},  # a request for access to a stream
+    {satori.KIND_STREAM_HISTORY},  # a stream's history
+    {satori.KIND_SIGNAL},  # the setup of a direct link
+    # Satori GO's notes (its src/services/nostr/kinds.ts)
+    34620,  # a channel's payment
+    34621,  # a shared wallet
+    34622,  # a shared wallet's payment
+    34623,  # a signature on it
+    34624,  # a no to it
+}}
+
+
+'''
+        decide = '''    kind = event.get("kind")
+    if kind in ALLOWED_KINDS:
+        accept(event_id, f"allowed kind={kind}")
+    else:
+        reject(event_id, f"blocked: this relay stores only Satori Network events, not kind {kind}")
+
+
+'''
+        return self._render_policy(constants, '', decide)

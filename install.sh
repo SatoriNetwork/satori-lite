@@ -349,4 +349,4 @@ echo "  cd $SATORI_HOME && satori restart   # update now (it also updates daily 
 echo "  cd $SATORI_HOME && satori logs      # follow the logs"
 echo "  cd $SATORI_HOME && satori           # open the wallet CLI"
 echo ""
-echo "Web UI: http://localhost:24601"
+echo "Web UI: https://localhost:24601"

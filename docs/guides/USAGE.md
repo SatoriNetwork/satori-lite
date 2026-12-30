@@ -31,4 +31,4 @@ Data persists in `./<instance>/` with subdirectories:
 - `data/` - Engine data
 
 ## Web Interface
-Access at `http://localhost:24601` (or 24602, 24603... for additional instances)
+Access at `https://localhost:24601` (or 24602, 24603... for additional instances)

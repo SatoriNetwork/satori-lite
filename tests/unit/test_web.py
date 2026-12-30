@@ -3,9 +3,19 @@ Unit tests for neuron web UI.
 
 Tests the Flask application, routes, and templates.
 """
+import base64
+import errno
+import hashlib
+import json
+import logging
+import os
+
 import pytest
+from nostr_sdk import Event, Keys
 from pathlib import Path
 from unittest.mock import MagicMock, patch, Mock
+
+from tests.dies import dies, kill_midway
 
 
 @pytest.fixture
@@ -171,7 +181,8 @@ class TestHealthCheck:
 # The Satori Network register: the current form ############################
 
 ALIAS_PUBKEY = '02' + '11' * 32
-NOSTR_PUBKEY = 'ab' * 32
+NOSTR_SECRET = '5e' * 32
+NOSTR_PUBKEY = Keys.parse(NOSTR_SECRET).public_key().to_hex()
 
 
 def _register_answer(body):
@@ -189,6 +200,22 @@ def _manager(link=None):
     return manager
 
 
+def _startup(secret=None):
+    """The neuron as the web register sees it: its Nostr key and its secret (None: none was read)."""
+    return MagicMock(nostrPubkey=NOSTR_PUBKEY, nostrSecret=secret)
+
+
+def _nostr_proof(call):
+    """The Nostr key's proof a register's post carries: (the event, its body as JSON)."""
+    (url,), sent = call
+    scheme, _, payload = sent['headers']['Authorization'].partition(' ')
+    event = Event.from_json(base64.b64decode(payload, validate=True).decode())
+    assert scheme == 'Nostr' and event.verify() and sent['headers']['Content-Type'] == 'application/json'
+    assert [tag.to_vec() for tag in event.tags()] == [
+        ['u', url], ['method', 'POST'], ['payload', hashlib.sha256(sent['data']).hexdigest()]]
+    return event, json.loads(sent['data'])
+
+
 def _challenges(*challenges):
     """GET /api/v1/auth/challenge answers, one per challenge (None: no challenge given)."""
     answers = []
@@ -203,11 +230,12 @@ class TestEnsurePeerRegistered:
     """Register sends alias-pubkey, what it is for (off-chain and on-chain,
     by a neuron), nostr-pubkey, neuron-version, the wallet's link when
     there is one and the alias's proof (its signature of a fresh challenge);
-    nothing named for the older roles."""
+    nothing named for the older roles. With the Nostr key's secret it also
+    proves that key over the same challenge."""
 
-    def _register(self, app, manager, answer, challenges=('c1',)):
+    def _register(self, app, manager, answer, challenges=('c1',), secret=None):
         import web.routes as routes
-        startup = MagicMock(nostrPubkey=NOSTR_PUBKEY)
+        startup = _startup(secret)
         with app.test_request_context(), \
                 patch.object(routes, 'get_startup', return_value=startup), \
                 patch.object(routes.requests, 'post', return_value=_register_answer(answer)) as post, \
@@ -230,6 +258,7 @@ class TestEnsurePeerRegistered:
             'neuron-version': VERSION,
             'message': 'c1',
             'signature': 'signed:c1'}
+        assert set(kwargs) == {'headers', 'timeout'}  # no secret: no body, no proof of the Nostr key
         (url,), _ = get.call_args  # the challenge, and no peer/login check
         assert get.call_count == 1 and url.endswith('/api/v1/auth/challenge')
         assert result['peer_id'] == 7
@@ -237,7 +266,6 @@ class TestEnsurePeerRegistered:
 
     @pytest.mark.unit
     def test_with_a_link_it_sends_the_link_and_reads_the_wallet_address(self, app):
-        import base64
         link = {'message': 'Satori: link this alias to my wallet\nalias: 0xA\nwallet: 0xW\nissued: 1',
                 'signature': '0x' + 'cd' * 65}
         result, post, get, startup = self._register(
@@ -257,7 +285,7 @@ class TestEnsurePeerRegistered:
         import web.routes as routes
         busy = MagicMock(status_code=503, text='busy')
         with app.test_request_context(), \
-                patch.object(routes, 'get_startup', return_value=MagicMock(nostrPubkey=NOSTR_PUBKEY)), \
+                patch.object(routes, 'get_startup', return_value=_startup(NOSTR_SECRET)), \
                 patch.object(routes.requests, 'post',
                              side_effect=[busy, _register_answer({'success': True, 'peer_id': 7})]) as post, \
                 patch.object(routes.requests, 'get', side_effect=_challenges('c1', 'c2')), \
@@ -265,14 +293,60 @@ class TestEnsurePeerRegistered:
             result = routes.ensure_peer_registered(app, _manager(), max_retries=2)
         assert [(c.kwargs['headers']['message'], c.kwargs['headers']['signature'])
                 for c in post.call_args_list] == [('c1', 'signed:c1'), ('c2', 'signed:c2')]
+        assert [_nostr_proof(c)[1]['challenge'] for c in post.call_args_list] == ['c1', 'c2']
         assert result['peer_id'] == 7
 
     @pytest.mark.unit
     def test_without_a_challenge_it_registers_without_the_proof(self, app):
         """Central lets such a register through, logged, until it requires the proof."""
         result, post, get, startup = self._register(
-            app, _manager(), {'success': True, 'peer_id': 7}, challenges=(None,))
-        assert not {'message', 'signature'} & set(post.call_args.kwargs['headers'])
+            app, _manager(), {'success': True, 'peer_id': 7}, challenges=(None,), secret=NOSTR_SECRET)
+        assert not {'message', 'signature', 'Authorization'} & set(post.call_args.kwargs['headers'])
+        assert 'data' not in post.call_args.kwargs
+        assert result['peer_id'] == 7
+
+    @pytest.mark.unit
+    def test_with_the_nostr_secret_it_proves_the_key_over_the_same_challenge(self, app, caplog, capfd):
+        """The proof is by the key named in nostr-pubkey, its body naming this alias and the challenge the alias
+        signed; the rest of the register is as without it."""
+        caplog.set_level(logging.DEBUG)
+        answer = {'success': True, 'peer_id': 7}
+        _, unproven, _, _ = self._register(app, _manager(), answer)
+        result, post, get, _ = self._register(app, _manager(), answer, secret=NOSTR_SECRET)
+        event, body = _nostr_proof(post.call_args)
+        headers = post.call_args.kwargs['headers']
+        assert event.author().to_hex() == headers['nostr-pubkey'] == NOSTR_PUBKEY
+        assert body == {'alias-pubkey': ALIAS_PUBKEY, 'challenge': headers['message']}
+        assert get.call_count == 1
+        before = unproven.call_args.kwargs['headers']
+        assert {k: v for k, v in headers.items() if k not in ('Authorization', 'Content-Type')} == before
+        assert result['peer_id'] == 7
+        out, err = capfd.readouterr()
+        assert NOSTR_SECRET not in repr(post.call_args) + caplog.text + out + err
+
+    @pytest.mark.unit
+    def test_with_no_neuron_to_ask_it_names_no_nostr_key_and_registers(self, app):
+        """get_startup() is None: nothing is read for a proof, and the register goes through."""
+        import web.routes as routes
+        answer = _register_answer({'success': True, 'peer_id': 7})
+        with app.test_request_context(), \
+                patch.object(routes, 'get_startup', return_value=None), \
+                patch.object(routes.requests, 'post', return_value=answer) as post, \
+                patch.object(routes.requests, 'get', side_effect=_challenges('c1')):
+            result = routes.ensure_peer_registered(app, _manager(), max_retries=1)
+        assert result['peer_id'] == 7
+        assert not {'nostr-pubkey', 'Authorization'} & set(post.call_args.kwargs['headers'])
+        assert 'data' not in post.call_args.kwargs
+
+    @pytest.mark.unit
+    def test_under_a_satorilib_from_before_the_proof_it_registers_without_it(self, app, monkeypatch):
+        """The image copies satorilib from the checkout beside the neuron's."""
+        import satorilib.server.server
+        monkeypatch.delattr(satorilib.server.server, 'registerProof')
+        result, post, _, _ = self._register(
+            app, _manager(), {'success': True, 'peer_id': 7}, secret=NOSTR_SECRET)
+        assert 'Authorization' not in post.call_args.kwargs['headers'] and 'data' not in post.call_args.kwargs
+        assert post.call_args.kwargs['headers']['signature'] == 'signed:c1'
         assert result['peer_id'] == 7
 
 
@@ -291,7 +365,7 @@ def keys_client(app, tmp_path):
     manager.wallet.isDecrypted = True
     # an import takes keys out of config.yaml: a temporary one, never this checkout's
     from functools import partial
-    from satorineuron.config import config as files
+    from satorilib.config import config as files
     (tmp_path / 'config').mkdir()
     with patch.dict(routes._session_wallets, {'sid': manager}), \
             patch('satorineuron.config.remove', partial(files.remove, path=str(tmp_path / 'config' / 'config.yaml'))), \
@@ -398,6 +472,104 @@ class TestKeyFilesImport:
         assert response.status_code == 400
         assert 'wallet.yaml' in response.get_json()['error']
         assert (keys / 'alias.yaml').read_text() == 'old: alias\n'
+
+    def _restore(self, client, keys, monkeypatch, at, then):
+        """Upload new keys over the old ones; `then` runs at the log line that starts with `at`."""
+        import web.routes as routes
+        real_rename = os.rename
+
+        def rename(src, dst, *args, **kwargs):  # the keys folder is a mount of its own in the container
+            if not str(src).startswith(str(keys)):
+                raise OSError(errno.EXDEV, 'another mount')
+            return real_rename(src, dst, *args, **kwargs)
+        monkeypatch.setattr(os, 'rename', rename)
+        for level in ('info', 'error'):
+            real = getattr(routes.logger, level)
+
+            def log(text, *args, real=real):
+                if str(text).startswith(at):
+                    then()
+                real(text, *args)
+            monkeypatch.setattr(routes.logger, level, log)
+        return self._upload(client, {'alias.yaml': _key('a'), 'wallet.yaml': _key('w'), 'nostr.yaml': NOSTR})
+
+    def _old_keys(self, keys):
+        (keys / 'alias.yaml').write_text(_key('old-a'))
+        (keys / 'wallet.yaml').write_text(_key('old-w'))
+
+    def _fail_after_the_keys(self, monkeypatch):
+        """The import fails once its files are written, so it rolls back."""
+        real = Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if path.name.endswith('.cache.joblib'):
+                raise OSError('busy')
+            return real(path, *args, **kwargs)
+        monkeypatch.setattr(Path, 'unlink', unlink)
+
+    @pytest.mark.unit
+    def test_a_death_midway_through_a_restore_leaves_each_key_file_whole(self, keys_client, monkeypatch):
+        client, keys = keys_client
+        self._old_keys(keys)
+        dies(lambda: self._restore(client, keys, monkeypatch, 'Created backup', kill_midway), armed=False)
+        assert (keys / 'alias.yaml').read_text() in (_key('old-a'), _key('a'))
+        assert (keys / 'wallet.yaml').read_text() in (_key('old-w'), _key('w'))
+
+    @pytest.mark.unit
+    def test_a_restore_that_fails_puts_the_old_files_back(self, keys_client, monkeypatch):
+        client, keys = keys_client
+        self._old_keys(keys)
+        self._fail_after_the_keys(monkeypatch)
+        response = self._restore(client, keys, monkeypatch, 'never', None)
+        assert response.status_code == 500 and response.get_json()['rolled_back'] is True
+        assert (keys / 'alias.yaml').read_text() == _key('old-a')
+        assert (keys / 'wallet.yaml').read_text() == _key('old-w')
+        assert not (keys / 'nostr.yaml').exists()  # the upload's: there was none
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize('written', [0, 1, 2])
+    def test_a_disk_that_fills_during_a_restore_changes_no_key_file(self, keys_client, monkeypatch, written):
+        """Full once `written` new files are on it, and it stays full: a rollback could write nothing."""
+        client, keys = keys_client
+        self._old_keys(keys)
+        real, done = os.fsync, []
+
+        def fsync(fd):
+            if len(done) == written:
+                raise OSError(errno.ENOSPC, 'No space left on device')
+            done.append(real(fd))
+        monkeypatch.setattr(os, 'fsync', fsync)
+        response = self._restore(client, keys, monkeypatch, 'never', None)
+        assert response.status_code == 500 and response.get_json()['rolled_back'] is True
+        assert (keys / 'alias.yaml').read_text() == _key('old-a')
+        assert (keys / 'wallet.yaml').read_text() == _key('old-w')
+        assert not (keys / 'nostr.yaml').exists() and not list(keys.glob('*.tmp'))
+
+    @pytest.mark.unit
+    def test_a_key_file_that_cannot_take_its_place_puts_the_others_back(self, keys_client, monkeypatch):
+        client, keys = keys_client
+        self._old_keys(keys)
+        real = os.replace
+
+        def replace(source, target):
+            if str(target).endswith('wallet.yaml'):
+                raise OSError(errno.EBUSY, 'Device or resource busy')
+            real(source, target)
+        monkeypatch.setattr(os, 'replace', replace)
+        response = self._restore(client, keys, monkeypatch, 'never', None)
+        assert response.status_code == 500 and response.get_json()['rolled_back'] is True
+        assert (keys / 'alias.yaml').read_text() == _key('old-a')
+        assert (keys / 'wallet.yaml').read_text() == _key('old-w')
+        assert not (keys / 'nostr.yaml').exists() and not list(keys.glob('*.tmp'))
+
+    @pytest.mark.unit
+    def test_a_death_midway_through_a_rollback_leaves_each_key_file_whole(self, keys_client, monkeypatch):
+        client, keys = keys_client
+        self._old_keys(keys)
+        self._fail_after_the_keys(monkeypatch)
+        dies(lambda: self._restore(client, keys, monkeypatch, 'Import failed', kill_midway), armed=False)
+        assert (keys / 'alias.yaml').read_text() in (_key('old-a'), _key('a'))
+        assert (keys / 'wallet.yaml').read_text() in (_key('old-w'), _key('w'))
 
     @pytest.mark.unit
     def test_the_downloaded_zip_imports_as_is(self, keys_client):

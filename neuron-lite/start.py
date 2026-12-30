@@ -1,7 +1,14 @@
 from typing import Union, Optional
 import math
 import os
+import signal
 import sys
+# `docker stop` (and so `satori stop` and the daily update) sends SIGTERM, which a container's first process
+# ignores unless it has a handler: the stop ended in a kill ten seconds later. Set before the slow imports, so
+# a stop during a start ends it too. os._exit: a thread that is no daemon could hold a sys.exit past those ten
+# seconds, and nothing has to be waited for, as every file that matters is written whole.
+if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
 # numpy's OpenBLAS starts a thread per core of the host and they spin on every small call: a
 # training turn cost 22 s of the process's CPU for 2.4 s of its own thread (tests/test_thread_pool_env.py).
 # OpenBLAS reads this when numpy loads, so it is set before any import below that loads it; the box's own wins.
@@ -197,7 +204,14 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self._engineLock: threading.RLock = threading.RLock()
         # the wallet's Base address the Satori Network pays (its register answer)
         self.linkedWalletAddress: Optional[str] = None
-        self.nostrPubkey: Optional[str] = self._initNostrKeys()
+        # The one thread that asks central again (registerAgain), and word to it
+        # that there is a new reason to.
+        self._registerLock = threading.Lock()
+        self._registerThread: Optional[threading.Thread] = None
+        self._registerAsked = threading.Event()
+        self.nostrPubkey: Optional[str]
+        self.nostrSecret: Optional[str]
+        self.nostrPubkey, self.nostrSecret = self._initNostrKeys()
         self.localRelay = LocalRelayManager(self)
         self._networkClients: dict = {}  # relay_url -> SatoriNostr client
         self._networkSubscribed: dict = {}  # relay_url -> set of (stream_name, provider_pubkey)
@@ -248,10 +262,14 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 daemon=True)
             self.restartThread.start()
 
-    def _initNostrKeys(self) -> Optional[str]:
+    def _initNostrKeys(self) -> tuple[Optional[str], Optional[str]]:
         """Load or generate Nostr keypair, store in nostr.yaml.
 
-        Returns the 64-char lowercase hex public key, or None on failure.
+        The one reading of the key: it and its secret come together, so what
+        is signed is by the key named, whatever nostr.yaml holds later.
+
+        Returns (public key, secret key) in hex, the public one 64 lowercase
+        chars; the secret None when the file holds none, both None on failure.
         """
         nostrPath = config.keysPath('nostr.yaml')
         try:
@@ -261,23 +279,20 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 if data and data.get('pubkey_hex'):
                     pubkey = data['pubkey_hex'].lower()
                     logging.info(f'loaded Nostr pubkey: {pubkey[:16]}...', color='green')
-                    return pubkey
+                    return pubkey, data.get('secret_hex') or None
             # Generate new keypair
             from nostr_sdk import Keys
             keys = Keys.generate()
             pubkey = keys.public_key().to_hex().lower()
             secret = keys.secret_key().to_hex().lower()
             os.makedirs(os.path.dirname(nostrPath), exist_ok=True)
-            with open(nostrPath, 'w') as f:
-                yaml.dump({
-                    'pubkey_hex': pubkey,
-                    'secret_hex': secret,
-                }, f, default_flow_style=False)
+            config.put(data={'pubkey_hex': pubkey, 'secret_hex': secret}, path=nostrPath)
             logging.info(f'generated Nostr keypair, pubkey: {pubkey[:16]}...', color='green')
-            return pubkey
+            return pubkey, secret
         except Exception as e:
-            logging.error(f'failed to init Nostr keys: {e}')
-            return None
+            # by its type alone: a YAML error's text can quote what it choked on
+            logging.error(f'failed to init Nostr keys: {type(e).__name__}')
+            return None, None
 
     def _initNetworkDB(self):
         """Initialize the local network subscriptions database."""
@@ -288,24 +303,16 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
     def startNetworkClient(self):
         """Start the network reconciliation thread.
 
-        Reads Nostr secret key, then starts a background thread that
-        manages relay connections and stream subscriptions.
+        With the Nostr secret key, a background thread manages relay
+        connections and stream subscriptions.
         """
         if not self.nostrPubkey:
             logging.info('Network client not started: missing keys', color='yellow')
             return
-        nostrPath = config.keysPath('nostr.yaml')
-        try:
-            with open(nostrPath, 'r') as f:
-                data = yaml.safe_load(f)
-            secret_hex = data.get('secret_hex', '')
-        except Exception as e:
-            logging.error(f'Cannot read Nostr secret key: {e}')
-            return
-        if not secret_hex:
+        if not self.nostrSecret:
             logging.error('Nostr secret key is empty')
             return
-        self._networkSecretHex = secret_hex
+        self._networkSecretHex = self.nostrSecret
         self.networkThread = threading.Thread(
             target=self._runNetworkClient,
             daemon=True)
@@ -438,14 +445,17 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 if fetch_task is None or fetch_task.done():
                     fetch_task = asyncio.create_task(
                         self._networkDataSourceManager())
-                # Daily, and whenever the relays that answer change: a relay
+                # Daily, and whenever the relays listed change: a relay
                 # added since the last list is how central finds it.
-                connected = await self._networkConnectedRelays()
+                listed = await self._networkConnectedRelays()
+                own = self.localRelay.public_url()  # not dialed
+                if own and own not in listed:
+                    listed.append(own)
                 if (time.monotonic() >= next_relay_publish_at
-                        or set(connected) != published_relays):
+                        or set(listed) != published_relays):
                     try:
-                        await self._networkPublishRelayList(connected)
-                        published_relays = set(connected)
+                        await self._networkPublishRelayList(listed)
+                        published_relays = set(listed)
                     except Exception as e:
                         logging.error(f'NIP-65 relay list publish error: {e}')
                     next_relay_publish_at = time.monotonic() + 86400
@@ -3920,10 +3930,12 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 logging.info(f"Collected {predictions_collected} predictions from models", color='cyan')
                 # Submit all queued predictions in batch
                 result = self.aiengine.flushPredictionQueue()
-                if result:
-                    logging.info(f"✓ Batch predictions submitted: {result['successful']}/{result['total_submitted']}", color='green')
-                else:
+                if not result:
                     logging.warning("Failed to submit batch predictions", color='yellow')
+                elif result.get('kept'):
+                    logging.warning(f"Batch predictions submitted: {result['successful']}/{result['total_submitted']}, {result['kept']} kept for the next flush", color='yellow')
+                else:
+                    logging.info(f"✓ Batch predictions submitted: {result['successful']}/{result['total_submitted']}", color='green')
             else:
                 logging.debug("No predictions ready to submit")
 
@@ -4193,35 +4205,90 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         hold the start (relays, the engine and the pages work without it):
         the registration is then tried again in the background until central
         takes it, so a neuron started during an outage is not unknown to
-        central until its next restart."""
-        if not self._registerWithCentral():
-            threading.Thread(
-                target=self._registerUntilTaken, daemon=True).start()
+        central until its next restart. So too a wallet's link refused for
+        want of the alias's proof."""
+        if not self._registerBoth():
+            self.registerAgain()
+
+    def _registerBoth(self) -> bool:
+        """The neuron's registration: the alias, then always a separate on-chain
+        one, so central's pick for the contract stays on it. False when asking
+        again mends what came back of either."""
+        taken = self._registerWithCentral()
+        return self._registerOnchainWithCentral() and taken
 
     def _registerWithCentral(self) -> bool:
+        """One register of the alias. False when asking again mends what came back."""
         try:
             # Register the alias, with the wallet's link once there is
             # one (made when the wallet is unlocked, kept beside the keys)
-            answer = self.server.checkin(
+            registration = dict(
                 walletLink=readWalletLink(),
                 nostrPubkey=self.nostrPubkey,
                 version=VERSION)
+            try:        # with the secret, satorilib proves the Nostr key to central
+                answer = self.server.checkin(**registration, nostrSecret=self.nostrSecret)
+            except TypeError:       # a satorilib from before the proof
+                answer = self.server.checkin(**registration)
         except Exception as e:
             logging.warning(f"connecting to central err: {e}")
             return False
-        if not answer.get('registered', True):
+        registered = answer.get('registered', True)
+        again = answer.get('retry', not registered)     # a satorilib from before 'retry': as it did
+        if registered:
+            self.linkedWalletAddress = answer.get('walletAddress')
+            logging.info("authenticated with central-lite", color="green")
+        if not again and (not registered or answer.get('walletLinkError')):
+            logging.error("asking central again would not mend its refusal: not trying again", color="red")
+        return not again
+
+    def _registerOnchainWithCentral(self) -> bool:
+        """A separate on-chain alias's register, to follow the alias's: checkin
+        reports the alias for the contract too, and central takes the one
+        reported last. False when asking again mends what came back."""
+        try:
+            from web.routes import register_separate_onchain_alias, retry_mends
+            answer = register_separate_onchain_alias(
+                self.server.url, self.walletManager, self.nostrPubkey, self.nostrSecret)
+            if answer is None:      # no separate one
+                return True
+            again = retry_mends(answer)
+        except Exception as e:
+            # by its type alone: the error's text may quote a key
+            logging.warning(f"the on-chain alias was not registered: {type(e).__name__}")
             return False
-        self.linkedWalletAddress = answer.get('walletAddress')
-        logging.info("authenticated with central-lite", color="green")
-        return True
+        if answer.get('error'):
+            logging.warning(f"the on-chain alias was not registered: {answer['error']}")
+        if not again and (answer.get('error') or answer.get('wallet_link_error')):
+            logging.error("asking central again would not mend its refusal of the on-chain alias: "
+                          "not trying again", color="red")
+        return not again
+
+    def registerAgain(self) -> None:
+        """Have central asked again until it answers linked or a refusal no retry
+        mends: on one thread, the first try a minute on."""
+        with self._registerLock:
+            if self._registerThread is not None:
+                self._registerAsked.set()   # a new reason: it counts from now
+                return
+            self._registerAsked.clear()
+            self._registerThread = threading.Thread(
+                target=self._registerUntilTaken, daemon=True)
+            self._registerThread.start()
 
     def _registerUntilTaken(self) -> None:
-        wait = 30
+        wait = 60
         while True:
-            logging.warning(f"central did not take the registration, trying again in {int(wait)} s")
-            time.sleep(wait)
-            if self._registerWithCentral():
-                return
+            logging.warning(f"central has not taken all of the registration, trying again in {int(wait)} s")
+            if self._registerAsked.wait(wait):      # asked anew: from a minute again
+                self._registerAsked.clear()
+                wait = 60
+                continue
+            taken = self._registerBoth()
+            with self._registerLock:
+                if taken and not self._registerAsked.is_set():
+                    self._registerThread = None
+                    return
             wait = min(wait * 1.5, 60 * 60 * 6)
 
     def getBalance(self, currency: str = 'currency') -> float:

@@ -2,8 +2,6 @@
 
 Quick reference for Independent Predictors, Pool Operators, and Pool Stakers.
 
-> **Note:** This guide includes placeholders for screenshots of recently added features (pool stakers list, audit downloads). See `capture-screenshots.md` for instructions on capturing these screenshots when the application is running.
-
 ---
 
 ## Independent Predictors
@@ -21,141 +19,41 @@ Quick reference for Independent Predictors, Pool Operators, and Pool Stakers.
 - Better prediction accuracy = higher rewards
 - Predictions ranked by distance from actual value
 
-**Optional: Join a pool**
-- Get balance boosts from a pool to meet the 250 SATORI minimum
-- **IMPORTANT:** You must set your `reward_address` to match the pool's address
-- Without matching reward_address, you won't receive boosts
-- Pool helps you qualify in exchange for rewards
-
-> **Note:** Set your reward address in the Dashboard → Reward Address section. Enter the pool's address in "New Address" field and click "Save Address".
+**Optional: Be a pool's worker**
+- A pool tops your balance up to the 250 SATORI minimum, and your rewards go to the pool
+- The pool's operator adds your wallet address to the pool
+- **You then set your Reward Address to the pool's** (Dashboard, Reward Address, "Save Address"). Without that the pool does not top you up
 
 ---
 
 ## Pool Operators
 
-**What you do:** Boost workers' balances to help them qualify, receive their rewards, and pay commission to pool stakers.
-
-### Basic Operations
+**What you do:** Top workers' balances up so they qualify, receive their rewards, and share them with the pool's stakers.
 
 **Setting up a pool:**
-1. Set commission percentage (0-100%) in Dashboard → Pool Settings
-2. Workers join your pool by adding your address
-3. Pool stakers stake tokens to increase your pool's balance
+1. Set the commission (0-100%, the share of the stakers' part you keep) on the Stake page, Pool Management. Above 0 the pool is open to new stakers
+2. Add each worker by its wallet address
+3. Pool stakers choose your pool from their own neuron
 
-**How pool boosts work:**
-- Your pool balance (own tokens + pool staker contributions) is distributed to workers
-- Workers are boosted to the 250 SATORI minimum in the order they joined the pool
-- **Workers must set their reward_address to match your pool to receive boosts**
-- After distributing, your pool receives all workers' rewards
+**How a pool's balance is used:**
+- Your own SATORI plus your stakers' is topped onto your workers, up to 250 each, in the order they joined
+- Only a worker whose Reward Address is your pool's gets it
+- Those workers' rewards are paid to you; the part your stakers' stake earned, less your commission, the Satori Service pays them itself
 
-### Audit Files
-
-**Location:** Dashboard → Pool section → "Pool Audits" buttons
-
-> **📸 SCREENSHOT NEEDED:** Dashboard showing the Pool section with two download buttons:
-> - "Download Workers Audit" button
-> - "Download Pool Stakers Audit" button
-> - Small help text below: "Download the latest audit files showing worker distributions and pool staker commissions."
-
-**Two audit files available:**
-- **workers.json** - Shows how your pool balance was distributed to workers
-- **lenders.json** - Shows what you owe each pool staker (commission on earnings)
-
-### Understanding lenders.json
-
-This is what you need to pay your pool stakers.
-
-**Example lenders.json:**
-```json
-{
-  "observation_id": 123,
-  "observation_value": "42000.50",
-  "observation_ts": "2025-12-04T12:00:00Z",
-  "pools": [
-    {
-      "pool_id": 42,
-      "pool_address": "EPoolAddress123",
-      "pool_commission": 30,
-      "pool_earnings": 155.0,
-      "total_lender_contributions": 150.0,
-      "total_owed_to_lenders": 46.5,
-      "lenders": [
-        {
-          "lender_id": 10,
-          "lender_address": "ELenderA...",
-          "contribution": 50.0,
-          "contribution_percentage": 33.33,
-          "owed_amount": 15.5
-        },
-        {
-          "lender_id": 11,
-          "lender_address": "ELenderB...",
-          "contribution": 100.0,
-          "contribution_percentage": 66.67,
-          "owed_amount": 31.0
-        }
-      ]
-    }
-  ]
-}
-```
-
-**What you care about:**
-- **`owed_amount`** for each pool staker - This is what you owe them
-- **`total_owed_to_lenders`** - Total you owe all pool stakers (should equal sum of individual amounts)
-
-**Calculation:**
-```
-pool_earnings = Your balance after distributing to workers
-total_owed = pool_earnings × (commission% / 100)
-each_staker_owed = (their_contribution / total_contributions) × total_owed
-```
-
-**Example:**
-- You earned 155 tokens after distributing to workers
-- Commission is 30%
-- Total owed to pool stakers = 155 × 0.30 = 46.5 tokens
-- Pool Staker A contributed 33.33% → gets 15.5 tokens
-- Pool Staker B contributed 66.67% → gets 31.0 tokens
-
-### Paying Pool Stakers
-
-Download lenders.json, read the `owed_amount` for each pool staker, and send it to that pool staker's address.
+**Audit files** (Stake page, Pool Management): the workers audit shows what each worker was given, the pool stakers audit what each staker was paid. There is nothing to pay by hand.
 
 ---
 
 ## Pool Stakers
 
-**What you do:** Stake tokens to a pool, receive commission on pool earnings.
+**What you do:** Lend your stake to a pool and receive a share of what it earns. Your SATORI stays in your wallet.
 
 **How it works:**
-1. **Choose a pool** - Find a pool with good commission rate (higher % = more earnings for you)
-2. **Stake tokens** - Your tokens are added to the pool's balance for distributing to workers
-3. **Pool uses your tokens** - Pool distributes your tokens (plus their own) to boost workers
-4. **Pool earns rewards** - Pool receives rewards from all boosted workers
-5. **Receive commission** - Pool operator pays you a percentage of their earnings
+1. **Choose a pool** - The commission is the percent the pool keeps, so lower means more for you
+2. **Stake** - On the Stake page pick the pool and press "Stake with pool". You can stake with one pool at a time
+3. **Earn** - The pool tops its workers up with your stake and its other stake; the Satori Service pays you directly your share, by what you lent, of what that earned, less the commission
 
-**Example:**
-- You stake 100 SATORI to a pool with 30% commission
-- Pool also has 70 SATORI of their own (total: 170)
-- Pool distributes 15 SATORI to workers
-- Pool earnings after distribution: 155 SATORI
-- Total owed to all pool stakers: 155 × 30% = 46.5 SATORI
-- Your contribution: 100 / 150 = 66.67%
-- Your commission: 66.67% × 46.5 = 31.0 SATORI
-
-**Checking what you're owed:**
-1. Ask pool operator for lenders.json audit file
-2. Find your address in the lenders array (technical term in the file)
-3. Check your `owed_amount`
-
-**Key points:**
-- Higher commission% = more earnings for you
-- Your share is proportional to your contribution
-- Pool operator is responsible for paying you
-- Audit files provide transparent calculation
-
-**Risk:** Pool operator may not pay commission. Choose reputable pools.
+While you stake, your neuron's own predictions earn nothing, and you cannot be a pool's worker or run a pool.
 
 ---
 
@@ -180,7 +78,7 @@ Download lenders.json, read the `owed_amount` for each pool staker, and send it 
 3. **Pool Management** (for pool operators only)
    - Set commission percentage
    - View workers and pool stakers lists
-   - Download audit files (workers.json, lenders.json)
+   - Download the workers and pool stakers audits
 
 4. **Pool Staking** (for pool stakers only)
    - Select pool to stake to
@@ -200,36 +98,23 @@ Download lenders.json, read the `owed_amount` for each pool staker, and send it 
 - **Stake Balance** - Virtual balance used for scoring (includes pool boosts)
 - Pool boosts are temporary - they help you qualify, but rewards go to pool
 
-**Worker Reward Address Requirement:**
-- Workers MUST set reward_address to match their pool's address
-- Matching priority: pool's reward_address → its wallet's address → its alias's address
-- Without match: no boost from pool
-- This ensures fair exchange: boost for rewards
-
-**Commission:**
-- Pool operator sets commission percentage (0-100%)
-- Higher % = more for pool stakers, less for pool operator
-- Commission is paid on pool earnings after distributing to workers
-- Typical range: 10-40%
+**Commission:** the percent of the stakers' share that the pool keeps (0-100%).
 
 ---
 
 ## Common Questions
 
-**Q: Why didn't I receive pool boosts?**
-A: Check that your reward_address matches your pool's address exactly. This is required as of the latest update.
+**Q: Why didn't my pool top me up?**
+A: Your Reward Address must be your pool's address, your neuron must be predicting, and the pool's stake is used in the order workers joined, so it can run out before it reaches you.
 
 **Q: How often are audits generated?**
-A: Once per day after scoring runs (typically daily).
+A: Once per day after scoring runs.
 
 **Q: Can I stake to multiple pools?**
-A: No, you can only stake to one pool at a time.
-
-**Q: What if pool operator doesn't pay commission?**
-A: Commission payment is off-chain and relies on pool operator honesty. Choose reputable pools. Audit files provide transparent proof of what's owed.
+A: No, only one at a time.
 
 **Q: What happens if I don't have 250 SATORI?**
-A: You won't qualify for rewards. Join a pool to get boosted, or acquire more tokens.
+A: You won't qualify for rewards. Be a pool's worker, stake with a pool, or acquire more.
 
 ---
 
@@ -261,4 +146,4 @@ For issues, questions, or feature requests:
 ---
 
 **Version:** 1.0
-**Last Updated:** December 17, 2024
+**Last Updated:** December 30, 2026

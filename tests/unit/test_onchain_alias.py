@@ -1,17 +1,21 @@
 """Another alias for the Satori contract (satorineuron/init/onchain_alias.py):
 kept in onchain-alias.yaml, used for staking and the daily batch, registered
 for on-chain scoring while alias.yaml registers for off-chain."""
+import base64
+import json
 import os
 from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
 from eth_account import Account
+from nostr_sdk import Event, Keys
 
 from satorineuron.init import onchain_alias as oa
 from satorineuron.base_predict import evm_address_from_pubkey
 
 KEY = '0x' + '33' * 32
+NOSTR_SECRET = '5e' * 32
 OTHER = '0x' + '44' * 32
 OWN = Account.from_key('0x' + '55' * 32).address
 WALLET = Account.from_key('0x' + '66' * 32).address
@@ -84,8 +88,9 @@ def test_the_wallet_manager_gives_the_onchain_alias_else_the_alias(tmp_path):
 
 
 class TestRegisterEachForItsJob:
-    def _register(self, app, manager):
+    def _register(self, app, manager, secret=None, posted=None):
         import web.routes as routes
+        startup = MagicMock(nostrPubkey=Keys.parse(NOSTR_SECRET).public_key().to_hex(), nostrSecret=secret)
         answer = MagicMock(status_code=200)
         answer.json.return_value = {'success': True, 'peer_id': 7, 'wallet_address': WALLET}
         challenges = []
@@ -93,10 +98,12 @@ class TestRegisterEachForItsJob:
             challenges.append(MagicMock(status_code=200))
             challenges[-1].json.return_value = {'challenge': c}
         with app.test_request_context(), \
-                patch.object(routes, 'get_startup', return_value=MagicMock(nostrPubkey='ab' * 32)), \
+                patch.object(routes, 'get_startup', return_value=startup), \
                 patch.object(routes.requests, 'get', side_effect=challenges), \
                 patch.object(routes.requests, 'post', return_value=answer) as post:
             result = routes.ensure_peer_registered(app, manager, max_retries=1)
+        if posted is not None:
+            posted.extend(post.call_args_list)
         return result, [c.kwargs['headers'] for c in post.call_args_list]
 
     @staticmethod
@@ -118,7 +125,6 @@ class TestRegisterEachForItsJob:
 
     @pytest.mark.unit
     def test_another_onchain_alias_registers_on_chain_with_its_own_link(self, app):
-        import base64
         onchain = oa.KeyAlias(KEY)
         result, headers = self._register(app, self._manager(onchain))
         assert [(h['alias-pubkey'], h['alias-scoring'], h['alias-reported-by']) for h in headers] == [
@@ -137,3 +143,15 @@ class TestRegisterEachForItsJob:
         assert headers[1]['message'] == 'c2'
         assert Account.recover_message(
             encode_defunct(text='c2'), signature=headers[1]['signature']) == onchain.ethAddress
+
+    @pytest.mark.unit
+    def test_each_alias_proves_the_nostr_key_over_its_own_challenge(self, app):
+        """With the Nostr key's secret both registers prove that key, each in a body naming its own alias and the
+        challenge that alias signed."""
+        onchain = oa.KeyAlias(KEY)
+        posted = []
+        _, headers = self._register(app, self._manager(onchain), secret=NOSTR_SECRET, posted=posted)
+        for h, (_, sent), alias in zip(headers, posted, ('02' + '11' * 32, onchain.pubkey), strict=True):
+            event = Event.from_json(base64.b64decode(h['Authorization'].removeprefix('Nostr ')).decode())
+            assert event.verify() and event.author().to_hex() == h['nostr-pubkey']
+            assert json.loads(sent['data']) == {'alias-pubkey': alias, 'challenge': h['message']}

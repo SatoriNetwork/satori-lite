@@ -204,6 +204,44 @@ The process performs wallet initialization, registers with the central
 server, starts the embedded relay, launches the engine, and serves the
 operator web interface at `https://localhost:24601`.
 
+### A public relay with one line
+
+On a server with Docker, with TCP port 7777 open to everyone, put the server's
+public IPv4 address or domain in place of `YOUR_IP`:
+
+```bash
+docker run -d --name satori-1 --restart unless-stopped -p 7777:7777 -e SATORI_RELAY_PUBLIC_HOST=YOUR_IP -v ~/satori/1/config:/Satori/Neuron/config -v ~/satori/1/wallet:/Satori/Neuron/wallet -v ~/satori/1/models:/Satori/models -v ~/satori/1/data:/Satori/Engine/db satorinet/satori-lite:latest
+```
+
+The neuron turns its public relay on and lists it as `ws://YOUR_IP:7777`. No
+web page is published. The address the relay is paid at, and its private key
+(whoever has the key can take the pay):
+
+```bash
+docker exec satori-1 python /Satori/Neuron/relay_key.py
+```
+
+Keep `~/satori/1/wallet`: it is enough to get the key back, because the command
+above prints it again from that folder. This line does not update itself:
+`docker pull satorinet/satori-lite:latest && docker rm -f satori-1`, then the
+line again.
+
+The installer does the same and keeps the neuron updated (see below). Its web
+page opens on the server's localhost only, unless `SATORI_UI_BIND` says
+otherwise:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/SatoriNetwork/satori-lite/main/install.sh | SATORI_RELAY_PUBLIC_HOST=YOUR_IP bash
+cd ~/satori && satori relay-key
+```
+
+`SATORI_RELAY_PUBLIC_HOST` is taken once for each new value, so what you change
+in Settings afterwards stays. A value with no host in it, `YOUR_IP` left as it is
+for one, turns nothing on, and `docker logs satori-1` says so. The `docker run`
+line then needs `docker rm -f satori-1` before you run it again.
+A neuron started again within 10 minutes of its last start waits out the rest of
+them before it opens anything, and `docker logs satori-1` says how long.
+
 ### Updates
 
 Neurons installed with `install.sh` or the `satori` command update themselves:
@@ -253,9 +291,11 @@ these:
 
   then open `https://localhost:24601`. With the tunnel the port can be closed
   to everyone else: `SATORI_UI_BIND=127.0.0.1 ./satori restart` publishes it
-  on that machine's localhost only (give it on every restart). `docker port
+  on that machine's localhost only. `docker port
   satori-1` then shows `127.0.0.1:24601`; a `satori` script older than the
-  setting ignores it and shows `0.0.0.0`.
+  setting ignores it and shows `0.0.0.0`. The setting is remembered in
+  `./1/ui-bind`, so later restarts keep it, and `SATORI_UI_BIND=0.0.0.0` opens
+  it again (an older `satori` script needs it on every restart).
 
 A neuron behind a proxy of its own that already does HTTPS (nginx, Caddy) can
 either point the proxy at `https://localhost:24601` without verifying the

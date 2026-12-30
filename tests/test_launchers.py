@@ -54,6 +54,8 @@ FAKE_DOCKER = r'''#!/bin/bash
 # Logs every call. `inspect satori-updater` answers from $STATE: it fails
 # unless $STATE/updater exists, and prints $STATE/label for a label query.
 echo "$*" >> "$DOCKER_LOG"
+# the neuron's run one argument a line, to tell where each begins
+case "$*" in "run -d --name satori-1 "*) printf '%s\n' "$@" > "$STATE/neuron-args";; esac
 # `ps` lists $STATE/names; inspect of a neuron prints $STATE/binds or mounts
 if [ "$1" = ps ]; then cat "$STATE/names" 2>/dev/null; exit 0; fi
 case "$1 $*" in
@@ -91,7 +93,8 @@ class Launcher:
             self.sock.bind(str(self.sock_path))
         self.env = {
             **{k: v for k, v in os.environ.items()
-               if k not in ('DOCKER_HOST', 'SATORI_AUTO_UPDATE')},
+               if k not in ('DOCKER_HOST', 'SATORI_AUTO_UPDATE', 'SATORI_UI_BIND',
+                            'SATORI_RELAY_PUBLIC_HOST')},
             'PATH': f'{bin_dir}:{os.environ["PATH"]}',
             'DOCKER_LOG': str(self.log),
             'STATE': str(self.state),
@@ -183,6 +186,66 @@ def test_off_is_remembered_and_never_removes_the_updater(launcher):
     launcher.run(SATORI_AUTO_UPDATE='1')
     assert (launcher.dir / '1' / 'auto-update').read_text().strip() == 'on'
     assert 'watchtower.enable=true' in launcher.neuron_run()
+
+
+def test_ui_bind_is_remembered(launcher):
+    # never given: every address, and nothing written
+    launcher.run()
+    assert '-p 24601:24601 ' in launcher.neuron_run()
+    assert not (launcher.dir / '1' / 'ui-bind').exists()
+    # given once: a later run with no env keeps it
+    launcher.run(SATORI_UI_BIND='127.0.0.1')
+    assert '-p 127.0.0.1:24601:24601 ' in launcher.neuron_run()
+    launcher.run()
+    assert '-p 127.0.0.1:24601:24601 ' in launcher.neuron_run()
+    # and 0.0.0.0 opens it again
+    launcher.run(SATORI_UI_BIND='0.0.0.0')
+    launcher.run()
+    assert '-p 0.0.0.0:24601:24601 ' in launcher.neuron_run()
+
+
+# ---- a relay given by the line ----
+
+HOST = 'SATORI_RELAY_PUBLIC_HOST'
+
+
+@pytest.mark.parametrize('value', ['203.0.113.10', 'my relay', '[2001:db8::1]'])
+def test_the_relay_host_is_passed_in_as_one_argument(launcher, value):
+    launcher.run(**{HOST: value})
+    args = (launcher.state / 'neuron-args').read_text().splitlines()
+    assert args[args.index(f'{HOST}={value}') - 1] == '-e'
+    assert args[-1] == 'satorinet/satori-lite:latest'
+
+
+def test_no_relay_host_is_passed_in_when_none_is_given(launcher):
+    launcher.run()
+    assert HOST not in launcher.neuron_run()
+
+
+def test_a_relay_given_by_the_line_keeps_the_page_on_this_machine(launcher):
+    launcher.run(**{HOST: '203.0.113.10'})
+    assert '-p 127.0.0.1:24601:24601 ' in launcher.neuron_run()
+    launcher.run()      # `satori restart` with nothing
+    assert '-p 127.0.0.1:24601:24601 ' in launcher.neuron_run()
+
+
+def test_a_bind_given_with_the_relay_host_wins(launcher):
+    launcher.run(SATORI_UI_BIND='0.0.0.0', **{HOST: '203.0.113.10'})
+    assert '-p 0.0.0.0:24601:24601 ' in launcher.neuron_run()
+
+
+def test_a_remembered_bind_wins_over_the_relay_hosts_default(launcher):
+    launcher.run(SATORI_UI_BIND='0.0.0.0')
+    launcher.run(**{HOST: '203.0.113.10'})
+    assert '-p 0.0.0.0:24601:24601 ' in launcher.neuron_run()
+
+
+@pytest.mark.parametrize('instance', ['1', '2'])
+def test_relay_key_runs_the_images_file(launcher, instance):
+    subprocess.run([str(REPO / 'satori'), instance, 'relay-key'], cwd=launcher.dir, env=launcher.env,
+                   capture_output=True, text=True, timeout=30, check=True)
+    assert launcher.log.read_text().splitlines()[-1] == (
+        f'exec satori-{instance} python /Satori/Neuron/relay_key.py')
 
 
 def test_missing_socket_warns_and_runs_no_updater(tmp_path):

@@ -180,7 +180,7 @@ def collectAndSubmitPredictions(self):
             # 3. Clear pending prediction
             model._pending_prediction = None
 
-    # 4. Submit all queued predictions in one API call
+    # 4. Submit all queued predictions
     result = self.aiengine.flushPredictionQueue()
 ```
 
@@ -196,17 +196,10 @@ def queuePrediction(self, stream_uuid, stream_name, value, observed_at, hash_val
             'observed_at': observed_at,
             'hash': hash_val
         })
-
-def flushPredictionQueue(self):
-    with self.predictionQueueLock:
-        predictions_to_submit = self.predictionQueue.copy()
-
-    # Single API call for all predictions
-    result = self.server.publishPredictionsBatch(predictions_to_submit)
-
-    if result and result.get('successful', 0) > 0:
-        self.predictionQueue = []  # Clear on success
 ```
+
+`Engine.flushPredictionQueue` (`engine-lite/engine.py`) then sends the queue oldest first,
+at most 100 predictions a request; its docstring says what stays queued.
 
 **File:** `lib-lite/satorilib/server/server.py:1193-1247`
 
@@ -221,7 +214,7 @@ def publishPredictionsBatch(self, predictions: list[dict]):
     return response.json()  # {total_submitted, successful, failed, ...}
 ```
 
-**Result:** All 40+ predictions submitted in **1 API call** instead of 40+ individual calls.
+**Result:** one API call for up to 100 predictions, not one each.
 
 ---
 

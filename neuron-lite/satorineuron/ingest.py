@@ -17,13 +17,12 @@ import urllib.parse
 
 import requests
 from coincurve import PublicKey
-from nostr_sdk import EventBuilder, Keys, Kind, Tag, Timestamp
+from nostr_sdk import Keys
 
 from satorineuron.network_db import PRIVATE
 
 CODE_PREFIX = "satori-ingest:v1:"          # what a code's signature is over
 LABEL_PREFIX = b"satori-ingest:v1:label:"  # what a label's HMAC is over, before the stream's name
-NIP98_KIND = 27235
 META_PUBKEY = "ingest_pubkey"    # networkDB meta: Ingest's key, as its last valid answer gave it
 META_COUNTER = "ingest_counter"  # networkDB meta: the counter of the newest code this neuron made
 META_PUBKEYS = "ingest_pubkeys"  # networkDB meta: every key of Ingest's this neuron kept, JSON (a Wipe covers them)
@@ -130,15 +129,11 @@ def directory_request(secret_hex: str, base_url: str, n: int, now: int | None = 
 
 
 def _signed_post(secret_hex: str, url: str, data: dict, now: int | None) -> tuple[str, bytes, str]:
-    """(url, body, Authorization header) of a POST of `data` as JSON to `url`, signed with the neuron's key."""
-    body = json.dumps(data, separators=(",", ":")).encode()
-    tags = [Tag.parse(["u", url]), Tag.parse(["method", "POST"]),
-            Tag.parse(["payload", hashlib.sha256(body).hexdigest()])]
-    builder = EventBuilder(Kind(NIP98_KIND), "").tags(tags)
-    if now is not None:
-        builder = builder.custom_created_at(Timestamp.from_secs(int(now)))
-    event = builder.finalize(Keys.parse(secret_hex))
-    return url, body, "Nostr " + base64.b64encode(event.as_json().encode()).decode()
+    """(url, body, Authorization header) of a POST of `data` as JSON to `url`, signed with the neuron's key by
+    satorilib's NIP-98 builder."""
+    # imported here: a satorilib from before it fails these requests alone, not the neuron's start
+    from satorilib.server.nostr_proof import signedPost
+    return url, *signedPost(secret_hex, url, data, now)
 
 
 def ask_directory(db, secret_hex: str, base_url: str, post=None, now: int | None = None,

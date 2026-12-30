@@ -1,6 +1,5 @@
 from typing import Union, Optional
 import os
-import shutil
 import yaml
 from satorilib import logging
 from satorilib.wallet.evrmore.wallet import EvrmoreWallet
@@ -41,7 +40,12 @@ class WalletManager:
     def performMigrationBackup(path: str):
         """Keep a one-time copy of a key file beside it (<file>.bak)."""
         if os.path.exists(path) and not os.path.exists(f'{path}.bak'):
-            shutil.copy2(path, f'{path}.bak')
+            try:
+                with open(path, 'rb') as key, config.replacing(f'{path}.bak', 'wb') as spare:
+                    os.fchmod(spare.fileno(), os.fstat(key.fileno()).st_mode)
+                    spare.write(key.read())
+            except OSError as e:  # a full disk: no reason not to start; the next start tries again
+                logging.warning(f'no spare copy of {path} yet: {e}')
 
     def __init__(self):
         self._alias: Optional[EvrmoreWallet] = None
@@ -129,7 +133,8 @@ class WalletManager:
         try:
             return readOnchainAlias() or self._alias
         except Exception as e:
-            logging.warning(f'could not read the on-chain alias, using the alias: {e}')
+            # by its type alone: a YAML error's text can quote the key
+            logging.warning(f'could not read the on-chain alias, using the alias: {type(e).__name__}')
             return self._alias
 
     @property
@@ -158,7 +163,8 @@ class WalletManager:
             logging.info('the wallet linked the on-chain alias')
             return link
         except Exception as e:
-            logging.warning(f'could not make the wallet\'s link to the on-chain alias: {e}')
+            # by its type alone: it reads the on-chain alias's key file
+            logging.warning(f'could not make the wallet\'s link to the on-chain alias: {type(e).__name__}')
             return None
 
     def connect(self) -> bool:

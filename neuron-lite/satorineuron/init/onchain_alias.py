@@ -98,8 +98,8 @@ def setOnchainAlias(private_key: Optional[str], *, own_alias: str, wallet: Optio
         os.rename(path, _retiredPath(path))
     if alias is None:
         return None
-    with open(path, 'w') as f:
+    with config.replacing(path) as f:
+        os.fchmod(f.fileno(), 0o600)
         yaml.safe_dump({'privateKey': alias.account.key.to_0x_hex(), 'address': alias.ethAddress},
                        f, default_flow_style=False, sort_keys=False)
-    os.chmod(path, 0o600)
     return alias

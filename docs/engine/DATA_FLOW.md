@@ -698,7 +698,7 @@ all streams are processed:
 
 1. Walks `aiengine.streamModels`, drains each `_pending_prediction` into the
    engine queue via `aiengine.queuePrediction(...)` (`engine.py:411`).
-2. `aiengine.flushPredictionQueue()` (`engine.py:423`) → one batch submit.
+2. `aiengine.flushPredictionQueue()` (`engine.py:423`) → batch submits of at most 100.
 3. `server.publishPredictionsBatch(predictions)` (`satorilib/src/satorilib/server/server.py:1248`)
    POSTs to `/api/v1/predictions/batch`.
 
@@ -732,9 +732,9 @@ Response:
 { "total_submitted": N, "successful": K, "failed": N-K, "prediction_ids": [...], "errors": [...] }
 ```
 
-The queue is cleared only when `successful > 0`. On failure the queue is
-retained and retried on the next flush — predictions can therefore stack up
-across poll cycles if central is unreachable.
+What leaves the queue and what stays for the next flush is in the docstring of
+`Engine.flushPredictionQueue`. Predictions can stack up across poll cycles if
+central is unreachable.
 
 ---
 

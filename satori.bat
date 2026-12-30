@@ -81,6 +81,7 @@ if "%CMD%"=="stop" goto :stop
 if "%CMD%"=="restart" goto :restart
 if "%CMD%"=="logs" goto :logs
 if "%CMD%"=="status" goto :status
+if "%CMD%"=="relay-key" goto :relay_key
 if "%CMD%"=="" goto :cli
 goto :unknown
 
@@ -94,6 +95,7 @@ goto :unknown
 :create_container
     call :create_data_dirs
     call :resolve_auto_update
+    call :resolve_ui_bind
     set "KEYDIR=!DATA_DIR!\wallet"
     call :has_keys
     if not defined HAS_KEYS echo Note: !DATA_DIR!\wallet has no keys, so a new wallet will be made there. If you had a neuron before, its keys are in the folder it ran from.
@@ -118,6 +120,9 @@ goto :unknown
     set API_URL_ARG=
     if defined SATORI_API_URL set API_URL_ARG=-e SATORI_API_URL=%SATORI_API_URL%
 
+    set RELAY_HOST_ARG=
+    if defined SATORI_RELAY_PUBLIC_HOST set RELAY_HOST_ARG=-e "SATORI_RELAY_PUBLIC_HOST=!SATORI_RELAY_PUBLIC_HOST!"
+
     rem The relay ran as nginx and strfry sidecar containers until 040e8dc; their
     rem nginx would hold the public relay port, so they go before the run.
     docker rm -f satori-local-relay-%PORT%-public-nginx satori-local-relay-%PORT%-public-strfry satori-local-relay-%PORT%-private-nginx satori-local-relay-%PORT%-private-strfry >nul 2>&1
@@ -140,6 +145,7 @@ goto :unknown
         -e SATORI_RELAY_PRIVATE_PORT=%PRIVATE_RELAY_PORT% ^
         %CENTRAL_URL_ARG% ^
         %API_URL_ARG% ^
+        %RELAY_HOST_ARG% ^
         -v "%DATA_DIR%\config:/Satori/Neuron/config" ^
         -v "%DATA_DIR%\wallet:/Satori/Neuron/wallet" ^
         -v "%DATA_DIR%\models:/Satori/models" ^
@@ -170,6 +176,20 @@ goto :unknown
         set /p AU_FILE=<"%DATA_DIR%\auto-update"
         if "!AU_FILE!"=="off" set AUTO_UPDATE=0
     )
+    exit /b 0
+
+rem The address the web UI port opens on, kept per instance like auto-update, in
+rem the file ui-bind in its data folder: SATORI_UI_BIND on a run writes it,
+rem without it the file decides, no file means every address. A relay given by
+rem the line (SATORI_RELAY_PUBLIC_HOST) makes that file say this computer only,
+rem when nothing has said otherwise.
+:resolve_ui_bind
+    if not defined SATORI_UI_BIND if defined SATORI_RELAY_PUBLIC_HOST if not exist "%DATA_DIR%\ui-bind" set SATORI_UI_BIND=127.0.0.1
+    if not defined SATORI_UI_BIND goto :read_ui_bind
+    >"%DATA_DIR%\ui-bind" echo %SATORI_UI_BIND%
+    exit /b 0
+:read_ui_bind
+    if exist "%DATA_DIR%\ui-bind" set /p SATORI_UI_BIND=<"%DATA_DIR%\ui-bind"
     exit /b 0
 
 :ensure_updater
@@ -491,7 +511,12 @@ echo   SATORI_AUTO_UPDATE 0 or 1: turn automatic updates off or on for this inst
 echo                      Remembered in .\^<instance^>\auto-update; without it the file
 echo                      decides, and with no file updates are on
 echo   SATORI_UI_BIND     Address the web UI port opens on (127.0.0.1: only this
-echo                      machine and SSH tunnels reach it)
+echo                      machine and SSH tunnels reach it). Remembered in
+echo                      .\^<instance^>\ui-bind; 0.0.0.0 opens it again
+echo   SATORI_RELAY_PUBLIC_HOST
+echo                      This computer's public IPv4 address or domain: turns the
+echo                      public relay on, once for each new value, and keeps the
+echo                      web page on 127.0.0.1 unless SATORI_UI_BIND says otherwise
 echo.
 echo Managed relay ports:
 echo   Public relay  base port: %SATORI_RELAY_PUBLIC_BASE_PORT%
@@ -507,6 +532,7 @@ echo   stop        Stop the neuron container
 echo   restart     Pull the latest image and recreate the neuron container
 echo   logs        Show container logs
 echo   status      Show container status
+echo   relay-key   Show the address the relay is paid at, and its private key
 echo   --help      Show this help
 echo.
 echo Examples:
@@ -518,7 +544,7 @@ echo   satori 2 stop       # Stop instance 2
 echo   satori local restart # Restart with local latest image
 echo   satori 3 logs       # Show logs for instance 3
 echo.
-echo Web UI: http://localhost:24601 (24602 for instance 2, ...)
+echo Web UI: https://localhost:24601 (24602 for instance 2, ...)
 echo.
 echo Data persists in: .\^<instance^>\config, wallet, models, data
 exit /b 0
@@ -553,6 +579,10 @@ exit /b 0
 :logs
 docker logs %CONTAINER_NAME% --tail 100 -f
 exit /b 0
+
+:relay_key
+docker exec %CONTAINER_NAME% python /Satori/Neuron/relay_key.py
+exit /b %errorlevel%
 
 :status
 docker ps --format "{{.Names}}" | findstr /r "^%CONTAINER_NAME%$" >nul 2>&1

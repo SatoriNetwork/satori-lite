@@ -822,7 +822,8 @@ class TestRelayStoppedOrDropping:
         app.send(['REQ', 'f', {'kinds': [34601]}])
         await until(lambda: app.kinds('EOSE') and strfry.connections == 1)
         strfry.drop()
-        await until(lambda: strfry.connections == 0)
+        # until the publisher has seen it, a REQ still goes on the dead pipe and the relay is not dialled again
+        await until(lambda: all(link.pipe is None for link in b._incoming.values()))
         assert [x['state'] for x in b.incoming()] == ['open']
         e = own(b, 's1', 1, T0 + 1)
         strfry.events += [e]

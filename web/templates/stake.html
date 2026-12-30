@@ -192,7 +192,7 @@
     }
     .stk-pool-item {
         display: grid;
-        grid-template-columns: 1fr auto;
+        grid-template-columns: minmax(0, 1fr) auto;   /* a long address is cut, never the name and fee */
         gap: 0.4rem 0.8rem;
         align-items: center;
         padding: 0.6rem 0.75rem;
@@ -786,7 +786,7 @@
                     <div class="bst-gas-who">Alias</div>
                     <code class="bst-gas-addr" id="bstAliasAddr">…</code>
                     <div class="bst-gas-eth" id="bstAliasEth">… ETH</div>
-                    <div class="bst-gas-why">This neuron's signing address. Pays for the daily prediction</div>
+                    <div class="bst-gas-why">This neuron's signing address. Pays for the daily prediction on the contract</div>
                     <button class="stk-btn stk-btn-sm bst-copy" type="button" onclick="bstCopyAddr('alias', this)" title="Copy alias address" aria-label="Copy alias address">
                         <i class="material-icons">content_copy</i>
                     </button>
@@ -840,6 +840,7 @@
 
                     <div class="stk-section">
                         <label class="stk-section-label">Current status</label>
+                        <div class="form-text text-muted mb-2">Staking lends your SATORI to a pool without moving it from your wallet: the Service pays you a share of what the pool earns, less its fee, instead of paying for this neuron's predictions, so the neuron need not be running. While you stake you cannot be a pool's worker.</div>
                         <div class="stk-status" id="stkStatusBlock">
                             <span class="stk-status-dot" id="stkStatusDot"></span>
                             <div class="stk-status-body">
@@ -853,8 +854,12 @@
 
                     <div class="stk-section">
                         <label class="stk-section-label">Worker for a pool</label>
+                        <div class="form-text text-muted mb-2">A pool can top your stake up to 250 SATORI, and your rewards then go to the pool. Its owner adds your wallet address, then you set your Reward Address (on the Dashboard) to the pool's.</div>
                         <div class="d-flex align-items-center justify-content-between gap-2">
-                            <div class="stk-status-sub" id="workerPoolText">Loading...</div>
+                            <div style="min-width: 0">
+                                <div class="stk-status-sub text-break" id="workerPoolText">Loading...</div>
+                                <div class="form-text text-muted text-break mt-1" id="workerPoolNote" hidden></div>
+                            </div>
                             <button class="stk-btn stk-btn-danger" id="workerPoolLeaveBtn" onclick="leaveWorkerPool()" type="button" style="display:none;">
                                 <i class="material-icons">logout</i>
                                 Leave pool
@@ -958,7 +963,6 @@
                                            min="0" max="100" step="1"
                                            aria-label="Pool commission percentage"
                                            oninput="updateCommissionCursor()"
-                                           onchange="setPoolCommission()"
                                            onkeypress="if(event.key === 'Enter') { setPoolCommission(); event.preventDefault(); }">
                                     <span class="stk-commission-unit">%</span>
                                 </div>
@@ -966,14 +970,17 @@
                                        min="0" max="100" step="1" value="0"
                                        style="--stk-comm-fill: 0%"
                                        aria-label="Pool commission slider"
-                                       oninput="this.style.setProperty('--stk-comm-fill', this.value + '%'); syncCommissionFromRange(this.value)"
-                                       onchange="setPoolCommission()">
+                                       oninput="this.style.setProperty('--stk-comm-fill', this.value + '%'); syncCommissionFromRange(this.value)">
                                 <div class="stk-commission-axis" aria-hidden="true">
                                     <span>0</span>
                                     <span>100</span>
                                 </div>
                             </div>
                         </span>
+                        <button class="stk-btn stk-btn-primary mt-2" id="savePoolFeeBtn" onclick="setPoolCommission()" type="button" disabled>
+                            <i class="material-icons">check</i>
+                            <span id="savePoolFeeLabel">Save</span>
+                        </button>
                     </div>
 
                     <div class="stk-section">
@@ -1062,8 +1069,10 @@
 
     // State tracking
     let isStakingToPool = false;
-    let isOpenPool = false;
-    let hasWorkers = false;
+    let stakedWith = '';   // the pool this neuron's stake is lent to, by name
+    let workerOf = '';     // the pool that lists this neuron as its worker
+    let savedFee = null;   // the pool's fee as the Service keeps it (null: not a pool); the slider and box only draft
+    let workerTotal = 0, stakerTotal = 0;
     const stakeLayoutStorageKey = 'satori-stake-layout-v1';
 
     function saveStakeLayout() {
@@ -1167,6 +1176,9 @@
         if (isStakingToPool) {
             pill.classList.add('is-active');
             label.textContent = 'Staking with pool';
+        } else if (workerOf) {
+            pill.classList.add('is-active');
+            label.textContent = 'Worker for ' + workerOf;
         } else {
             label.textContent = 'No pool stake';
         }
@@ -1176,11 +1188,9 @@
         const label = document.getElementById('stkPoolPillLabel');
         if (!pill || !label) return;
         pill.classList.remove('is-pool');
-        const input = document.getElementById('poolCommission');
-        // Empty input ('') === commission null === not a pool.
-        // '0' === a pool that charges 0% (still a pool, just not accepting new lenders).
-        const raw = input && input.value !== '' ? parseInt(input.value) : null;
-        const isPool = raw !== null && !isNaN(raw);
+        // null === not a pool; 0 === a pool that charges 0% (still a pool, just not accepting new lenders).
+        const raw = savedFee;
+        const isPool = raw !== null;
         if (!isPool) {
             // null commission: not registered as a pool at all
             label.textContent = 'Not a pool';
@@ -1273,7 +1283,11 @@
             isStakingToPool = true;
             statusEl.className = 'alert alert-success';
             statusEl.textContent = 'Staking with pool: ' + result.pool_address;
-            title.textContent = 'Staking with a pool';
+            stakedWith = result.pool_name || bstShort(result.pool_address);
+            const counted = await apiCall('/balance/get');   // what the Service counts as this neuron's
+            title.textContent = (counted && counted.balance != null
+                    ? `${bstFmt(counted.balance, 2)} SATORI with ${stakedWith}` : `Staking with ${stakedWith}`)
+                + (result.pool_commission != null ? `, ${result.pool_commission}% fee` : '');
             sub.textContent = result.pool_address;
             sub.style.display = '';
             block.classList.add('is-staking');
@@ -1287,26 +1301,49 @@
             document.getElementById('poolAddress').value = '';
         }
         updateMutualExclusionUI();
+        if (bst.predict) bstRenderState();   // it says which of the two stakes this neuron has
     }
 
     // A pool lists a worker without the worker's yes; the worker can leave it here.
     async function loadWorkerPool() {
         const text = document.getElementById('workerPoolText');
+        const note = document.getElementById('workerPoolNote');
         const btn = document.getElementById('workerPoolLeaveBtn');
         const result = await apiCall('/pool/membership');
-        if (result && result.pool_address) {
-            text.textContent = (result.pool_name ? result.pool_name + ' ' : '') + result.pool_address;
-            btn.style.display = '';
-        } else {
-            text.textContent = result ? 'Not a worker for any pool' : 'Unable to load';
-            btn.style.display = 'none';
+        const m = result || {};
+        const named = (name, address) => name || bstShort(address);
+        workerOf = m.pool_address ? named(m.pool_name, m.pool_address) : '';
+        text.textContent = workerOf ? `Worker for ${workerOf}`
+            : result ? 'Not a worker for any pool' : 'Unable to load';
+        btn.style.display = workerOf ? '' : 'none';
+
+        const says = [];
+        if (workerOf) {
+            says.push(m.topped_up > 0
+                ? `It added ${bstFmt(m.topped_up, 2)} SATORI to your stake in the last daily run.`
+                : 'It added nothing to your stake in the last daily run.');
+            if (!m.rewards_to_pool) {
+                says.push(`It tops you up only while your Reward Address is its address, ${m.pool_address}: set it on the Dashboard.`);
+            }
         }
+        if (m.paying) {
+            const other = named(m.paying.pool_name, m.paying.pool_address);
+            says.push(`Your rewards go to ${other}, but ${other} has not added you, so it tops nothing up.`);
+        }
+        if (m.rewards_to_pool || m.paying) {
+            says.push('The Satori Service pays this neuron nothing while its rewards go to a pool; what the pool pays you back is up to it.');
+        }
+        note.textContent = says.join(' ');
+        note.hidden = !says.length;
+        updateStakingHeroPill();
     }
 
     async function leaveWorkerPool() {
+        if (!confirm(`Leave ${workerOf}? Its owner has to add you again. A reward address that pays it is cleared.`)) return;
         const result = await apiCall('/pool/membership', 'DELETE');
         if (result) {
-            showToast('Left the pool');
+            showToast(result.reward_address_cleared
+                ? 'Left the pool. Your reward address is cleared: rewards go to your wallet' : 'Left the pool');
             loadWorkerPool();
         }
     }
@@ -1329,6 +1366,7 @@
     }
 
     async function removeStakeFromPool() {
+        if (!confirm(`Unstake from ${stakedWith}? You earn nothing from it until you stake again.`)) return;
         const result = await apiCall('/lender/lend', 'DELETE');
         if (result) {
             showToast('Unstaked from the pool');
@@ -1378,32 +1416,48 @@
         }
     }
 
-    async function setPoolCommission() {
-        const commissionInput = document.getElementById('poolCommission');
-        let commission = commissionInput.value ? parseInt(commissionInput.value) : null;
+    // The fee drafted in the box (the slider writes there too); null: nothing typed.
+    function draftFee() {
+        const n = parseInt(document.getElementById('poolCommission').value);
+        return isNaN(n) ? null : n;
+    }
 
-        if (commission !== null && (commission < 0 || commission > 100)) {
+    function showSavedFee() {
+        document.getElementById('poolCommission').value = savedFee ?? '';
+        updateCommissionCursor();
+    }
+
+    // Stakers pay the fee, so nothing sends it but Save, which asks. A refused one gives way to the saved fee.
+    async function setPoolCommission() {
+        const commission = draftFee();
+        if (commission === null || commission === savedFee) {
+            showSavedFee();
+            return;
+        }
+        if (commission < 0 || commission > 100) {
             showToast('Commission must be between 0 and 100', true);
+            showSavedFee();
+            return;
+        }
+        const ask = commission === 0 ? 'Set the fee to 0%? A 0% pool is not in the list stakers pick from.'
+            : savedFee ? `Change the fee from ${savedFee}% to ${commission}%?`
+            : `Open your pool with a ${commission}% fee?`;
+        if (!confirm(ask)) {
+            showSavedFee();
             return;
         }
 
         const result = await apiCall('/pool/toggle-open', 'POST', { commission: commission });
-        if (result) {
-            let msg;
-            if (commission === null) {
-                msg = 'Pool closed';
-            } else if (commission === 0) {
-                // 0% is still a pool, it just charges no commission and is not
-                // listed for new lenders. Use "Close pool" to stop being a pool.
-                msg = 'Pool set to 0% commission';
-            } else {
-                msg = `Pool open with ${commission}% fee`;
-            }
-            showToast(msg);
-            await loadPoolCommission();
-            await loadAvailablePools();
-            updateMutualExclusionUI();
+        if (!result) {
+            showSavedFee();
+            return;
         }
+        // 0% is still a pool, it just charges no commission and is not
+        // listed for new lenders. Use "Close pool" to stop being a pool.
+        showToast(commission === 0 ? 'Pool set to 0% commission' : `Pool open with ${commission}% fee`);
+        await loadPoolCommission();
+        await loadAvailablePools();
+        updateMutualExclusionUI();
     }
 
     // The name stakers see beside this pool's address. Central keeps it and
@@ -1419,12 +1473,13 @@
         }
     }
 
+    // Closing drops the fee only: Central keeps the stakers (paid their whole share) and the workers.
     async function leavePool() {
-        const commissionInput = document.getElementById('poolCommission');
-        commissionInput.value = '';
-        const range = document.getElementById('poolCommissionRange');
-        range.value = 0;
-        range.style.setProperty('--stk-comm-fill', '0%');
+        const many = (n, one, more) => (n === 1 ? one : more.replace('#', n));
+        const says = ['Close your pool? It leaves the list stakers pick from and keeps no fee.'];
+        if (stakerTotal) says.push(many(stakerTotal, 'Your staker stays and is paid the whole share.', 'Your # stakers stay and are paid their whole share.'));
+        if (workerTotal) says.push(many(workerTotal, 'Your worker stays.', 'Your # workers stay.'));
+        if (!confirm(says.join(' '))) return;
         const result = await apiCall('/pool/toggle-open', 'POST', { commission: null });
         if (result) {
             showToast('Pool closed, you are no longer a pool');
@@ -1438,10 +1493,10 @@
         const result = await apiCall('/pool/commission', 'GET');
         if (result) {
             const commissionInput = document.getElementById('poolCommission');
-            commissionInput.value = result.commission !== null ? result.commission : '';
+            savedFee = result.commission ?? null;
+            commissionInput.value = savedFee ?? '';
             const nameInput = document.getElementById('poolName');
             if (!nameInput.dataset.dirty) nameInput.value = result.pool_name || '';  // a name being typed is left alone
-            isOpenPool = result.commission !== null && result.commission > 0;
             updateCommissionCursor();
             updatePoolHeroPill();
             updateMutualExclusionUI();
@@ -1458,7 +1513,9 @@
             if (Number(range.value) !== pct) range.value = String(pct);
             range.style.setProperty('--stk-comm-fill', pct + '%');
         }
-        updatePoolHeroPill();
+        const fee = draftFee();
+        document.getElementById('savePoolFeeBtn').disabled = fee === null || fee === savedFee;
+        document.getElementById('savePoolFeeLabel').textContent = !savedFee && fee !== 0 ? 'Open pool' : 'Save';
     }
 
     // Drag handler: push range value into the number input, then sync.
@@ -1473,8 +1530,8 @@
         const result = await apiCall('/pool/workers');
 
         const workerCountEl = document.getElementById('workerCount');
+        workerTotal = result?.workers?.length ?? 0;
         if (result && result.workers && result.workers.length > 0) {
-            hasWorkers = true;
             workerListEl.innerHTML = '';
             workerCountEl.textContent = result.workers.length;
             workerCountEl.style.display = '';
@@ -1494,7 +1551,6 @@
                 workerListEl.appendChild(row);
             });
         } else {
-            hasWorkers = false;
             workerListEl.innerHTML = '<div class="stk-empty">No workers added yet</div>';
             workerCountEl.style.display = 'none';
         }
@@ -1505,6 +1561,7 @@
     async function loadLenders() {
         const lenderListEl = document.getElementById('lenderList');
         const result = await apiCall('/pool/lenders');
+        stakerTotal = result?.lenders?.length ?? 0;
 
         if (result && result.lenders && result.lenders.length > 0) {
             lenderListEl.innerHTML = '';
@@ -1611,9 +1668,10 @@
     }
 
     async function removeWorker(address) {
+        if (!confirm(`Remove worker ${address}? Your pool stops topping it up.`)) return;
         const result = await apiCall(`/pool/worker/${address}`, 'DELETE');
         if (result) {
-            showToast('Worker removed');
+            showToast(`Worker ${bstShort(address)} removed`);
             loadWorkers();
         }
     }
@@ -1765,6 +1823,9 @@
             bstSet('elsewhere', 'Staked with another address',
                 'Your wallet is staked, but not with this neuron, so this neuron cannot predict with it.',
                 [['Stake with this neuron', 'primary', () => baseStake(true), noGas]]);
+        } else if (isStakingToPool) {
+            bstSet('off', 'No contract stake', 'Your pool stake below stands. Staking on the contract is a second, separate one.',
+                [['Stake', 'primary', () => baseStake(true), noGas]]);
         } else {
             bstSet('off', 'Not staked', 'Your tokens are free to move. This neuron is not predicting on the Satori contract.',
                 [['Stake', 'primary', () => baseStake(true), noGas]]);
@@ -1799,7 +1860,8 @@
                 ethEl.classList.remove('is-low');
             } else {
                 ethEl.textContent = bstFmt(e.eth, 6) + ' ETH';
-                ethEl.classList.toggle('is-low', !(e.eth > 0));
+                // the alias spends gas only on a contract stake
+                ethEl.classList.toggle('is-low', !(e.eth > 0) && (who !== 'alias' || !!(p.stake && p.stake.staked)));
             }
         });
     }
