@@ -989,9 +989,13 @@
                             Workers
                             <span id="workerCount" style="display:none; margin-left:0.4rem; font-size:0.6rem; font-weight:700; background:var(--accent-primary, #6c757d); color:#fff; border-radius:999px; padding:1px 7px; vertical-align:middle; letter-spacing:0.04em;"></span>
                         </label>
+                        <input type="search" id="workerListFilter" class="form-control form-control-sm mb-2" hidden
+                               placeholder="Find an address" aria-label="Find a worker by address"
+                               oninput="filterAddresses('workerList')">
                         <div id="workerList" class="stk-addr-list">
                             <div class="stk-empty">Loading...</div>
                         </div>
+                        <div id="workerListNone" class="stk-empty" hidden>No worker has that in its address</div>
                         <div class="mt-3">
                             <span class="d-inline-block w-100" id="addWorkerWrapper" data-bs-toggle="tooltip" data-bs-placement="top" title="">
                                 <div class="stk-combo">
@@ -1010,9 +1014,13 @@
                             <i class="material-icons">account_balance</i>
                             Pool stakers
                         </label>
+                        <input type="search" id="lenderListFilter" class="form-control form-control-sm mb-2" hidden
+                               placeholder="Find an address" aria-label="Find a staker by address"
+                               oninput="filterAddresses('lenderList')">
                         <div id="lenderList" class="stk-addr-list">
                             <div class="stk-empty">Loading...</div>
                         </div>
+                        <div id="lenderListNone" class="stk-empty" hidden>No staker has that in its address</div>
                     </div>
 
                     <div class="stk-section">
@@ -1525,6 +1533,22 @@
         updateCommissionCursor();
     }
 
+    // The pool's worker and staker lists are five rows tall: a longer one gets a box that keeps the rows whose
+    // address holds what is typed. Called as it is typed and after the list is filled again.
+    function filterAddresses(listId) {
+        const box = document.getElementById(listId + 'Filter');
+        const rows = [...document.getElementById(listId).querySelectorAll('.stk-addr-row')];
+        box.hidden = rows.length <= 5;
+        const typed = box.hidden ? '' : box.value.trim().toLowerCase();
+        let kept = 0;
+        rows.forEach(row => {
+            const has = row.querySelector('.stk-addr-code').textContent.toLowerCase().includes(typed);
+            row.style.display = has ? '' : 'none';
+            if (has) kept++;
+        });
+        document.getElementById(listId + 'None').hidden = !rows.length || kept > 0;
+    }
+
     async function loadWorkers() {
         const workerListEl = document.getElementById('workerList');
         const result = await apiCall('/pool/workers');
@@ -1554,6 +1578,7 @@
             workerListEl.innerHTML = '<div class="stk-empty">No workers added yet</div>';
             workerCountEl.style.display = 'none';
         }
+        filterAddresses('workerList');
 
         updateMutualExclusionUI();
     }
@@ -1581,6 +1606,7 @@
         } else {
             lenderListEl.innerHTML = '<div class="stk-empty">No pool stakers yet</div>';
         }
+        filterAddresses('lenderList');
     }
 
     function getCentralApiUrl() {

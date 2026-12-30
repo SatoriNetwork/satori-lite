@@ -3021,10 +3021,15 @@ def register_routes(app):
             subs = startup.networkDB.get_all()
         else:
             subs = startup.networkDB.get_active()
-        # Annotate each subscription with prediction status
+        # Annotate each subscription with prediction status, and with its latest value and this neuron's forecast
         for sub in subs:
             sub['predicting'] = startup.networkDB.is_predicting(
                 sub['stream_name'], sub['provider_pubkey'])
+            latest = startup.networkDB.get_observations(sub['stream_name'], sub['provider_pubkey'], limit=1)
+            sub['latest'] = latest[0]['value'] if latest else None
+            made = sub['predicting'] and startup.networkDB.get_predictions(
+                sub['stream_name'], sub['provider_pubkey'], limit=1)
+            sub['forecast'] = made[0]['value'] if made else None
             sub['central'] = _is_central_stream(startup, sub['provider_pubkey'])
             sub['ingest'] = _is_ingest_stream(startup, sub['provider_pubkey'])
         return jsonify({
@@ -3131,6 +3136,8 @@ def register_routes(app):
         return jsonify({
             'observations': observations,
             'predictions': predictions,
+            'observation_count': startup.networkDB.observation_count(stream_name, provider_pubkey),
+            'prediction_count': startup.networkDB.prediction_count(stream_name, provider_pubkey),
         })
 
     @app.route('/api/network/publications', methods=['GET'])

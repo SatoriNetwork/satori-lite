@@ -2038,6 +2038,11 @@
             return Promise.resolve(legacy());
         }
 
+        // A time as an exported CSV writes it, in UTC: '2026-12-30 00:00:00', which a spreadsheet reads as a date.
+        function csvTime(date) {
+            return isNaN(date) ? '' : date.toISOString().slice(0, 19).replace('T', ' ');
+        }
+
         // A new code, for a lost phone, cuts off every phone set up before. Every page that offers New code makes it
         // here: asked first, answered in `area`, under its button. Resolves to the new code's answer, else null.
         // `setUp`, from a page that does not show the code, is where a phone is set up with it: the answer links there.

@@ -218,15 +218,16 @@ def test_an_object_value_is_its_json_in_a_table_and_no_point_on_a_chart(page):
 @needs_node
 def test_a_long_value_is_cut_for_a_table_and_whole_in_the_csv(page):
     long, quoted = 'x' * 100, OBS % json.dumps('a, "b"')     # a value with a comma and a quote in it
-    got = run(page, READER + ['buildObsCsv'], f'''const o = (value, seq) => ({{seq_num: seq, observed_at: 1797465600, received_at: 1797465601, value}});
+    got = run(page, READER + ['buildObsCsv', 'csvTime'], f'''const o = (value, seq) => ({{seq_num: seq, observed_at: 1797465600, received_at: 1797465601, value}});
         console.log(JSON.stringify([storedValueText({json.dumps(long)}, 80), storedValueText('short', 80), buildObsCsv([
             o({json.dumps(OBS % '14.09')}, 1), o('3.5', 2), o({json.dumps(OBS % json.dumps(POINT))}, 3), o({json.dumps(OBS % 'null')}, 4),
             o({json.dumps(quoted)}, 5), o(null, 6)])]))''')
     assert got[0] == 'x' * 80 + '...' and got[1] == 'short'
     point = json.dumps(POINT, separators=(',', ':')).replace('"', '""')
+    at = '2026-12-17 00:00:00,2026-12-17 00:00:01'
     assert got[2].split('\n') == [
-        'seq_num,observed_at,received_at,value', '1,1797465600,1797465601,14.09', '2,1797465600,1797465601,3.5',
-        f'3,1797465600,1797465601,"{point}"', '4,1797465600,1797465601,', '5,1797465600,1797465601,"a, ""b"""', '6,1797465600,1797465601,']
+        'seq_num,observed_at_utc,received_at_utc,value', f'1,{at},14.09', f'2,{at},3.5',
+        f'3,{at},"{point}"', f'4,{at},', f'5,{at},"a, ""b"""', f'6,{at},']
 
 
 @needs_node

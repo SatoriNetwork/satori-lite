@@ -1400,26 +1400,28 @@ function renderRows(predictions, accuracy) {
     tbody.innerHTML = rows.join('');
 }
 
+// The export's text: each time as a date in UTC, each number without the float's noise (0.35300000000000153).
+function buildPredictionsCsv(tableRows) {
+    const tidy = (n) => (n === null || n === undefined ? '' : Number(n.toPrecision(10)));
+    const lines = ['prediction_time_utc,trend,predicted,matched_observation,observation_change,abs_error'];
+    tableRows.forEach((row) => {
+        lines.push([
+            csvTime(parseTimestamp(row.prediction_ts)) || `"${String(row.prediction_ts).replace(/"/g, '""')}"`,
+            row.trend,
+            tidy(row.predicted),
+            tidy(row.matched_observation),
+            tidy(row.obs_change),
+            tidy(row.abs_error),
+        ].join(','));
+    });
+    return lines.join('\n');
+}
+
 function exportCurrentTableToCsv() {
     if (!currentTableRows.length) {
         showToast('No prediction rows to export', true);
         return;
     }
-
-    const headers = ['prediction_time', 'trend', 'predicted', 'matched_observation', 'observation_change', 'abs_error'];
-    const csvRows = [headers.join(',')];
-
-    currentTableRows.forEach((row) => {
-        const fields = [
-            `"${String(row.prediction_ts).replace(/"/g, '""')}"`,
-            row.trend,
-            row.predicted ?? '',
-            row.matched_observation ?? '',
-            row.obs_change ?? '',
-            row.abs_error ?? '',
-        ];
-        csvRows.push(fields.join(','));
-    });
 
     const stream = allStreams.find((s) => s.stream_uuid === currentStream);
     const streamName = (getStreamDisplayName(stream) || 'stream').replace(/[^a-z0-9_\-]+/gi, '_').toLowerCase();
@@ -1427,7 +1429,7 @@ function exportCurrentTableToCsv() {
     const stamp = now.toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const fileName = `local_predictions_${streamName}_${currentRangeDays}d_${stamp}.csv`;
 
-    const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const blob = new Blob([buildPredictionsCsv(currentTableRows)], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
