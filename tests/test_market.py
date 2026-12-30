@@ -679,8 +679,13 @@ def test_two_buys_at_once_open_one_channel(w):
         return await asyncio.gather(buy(w), buy(w), return_exceptions=True)
 
     a, b = run(both())
-    assert a['status'] == 'open' and 'may still go through' in str(b)
-    assert w.chain.calls.count('open') == 1
+    assert a['status'] == 'open' and w.chain.calls.count('open') == 1
+    # the second asks the chain for the first's channel while the first opens it, in a thread: asked before it is
+    # there, the second is told to wait; after, it is given that channel
+    if isinstance(b, dict):
+        assert b['channel'] == a['channel']
+    else:
+        assert 'may still go through' in str(b)
 
 
 def test_two_buys_at_once_over_an_expired_opening_one_open_one_channel(w):
