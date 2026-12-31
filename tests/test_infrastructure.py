@@ -85,7 +85,7 @@ def test_client_instance_fixture(client_instance):
     """Verify client instance has required attributes."""
     assert hasattr(client_instance, "alias")
     assert hasattr(client_instance, 'url')
-    assert hasattr(client_instance, 'publish')
+    assert hasattr(client_instance, 'publishPredictionsBatch')
     assert hasattr(client_instance, '_getChallenge')
     assert hasattr(client_instance, '_makeAuthenticatedCall')
 

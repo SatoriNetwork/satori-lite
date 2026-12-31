@@ -86,12 +86,13 @@ def test_make_authenticated_call_headers_generation(client_instance, mock_respon
 @pytest.mark.unit
 def test_make_authenticated_call_with_payload(client_instance, mock_response):
     """Test _makeAuthenticatedCall() sends JSON payload correctly."""
-    payload = {"value": "123.45", "observed_at": "2025-01-01T00:00:00Z"}
+    payload = {"predictions": [{"stream_uuid": "abc-123", "value": "123.45",
+                                "observed_at": "2025-01-01T00:00:00Z"}]}
 
     with patch('requests.post', return_value=mock_response) as mock_post:
         client_instance._makeAuthenticatedCall(
             function=requests.post,
-            endpoint="/api/v1/prediction/post",
+            endpoint="/api/v1/predictions/batch",
             payload=payload
         )
 
@@ -111,7 +112,7 @@ def test_make_authenticated_call_raises_on_error(client_instance, mock_response)
         with pytest.raises(requests.exceptions.HTTPError):
             client_instance._makeAuthenticatedCall(
                 function=requests.post,
-                endpoint="/api/v1/prediction/post"
+                endpoint="/api/v1/predictions/batch"
             )
 
 
@@ -125,7 +126,7 @@ def test_make_authenticated_call_no_raise_when_disabled(client_instance, mock_re
         # Should not raise
         response = client_instance._makeAuthenticatedCall(
             function=requests.post,
-            endpoint="/api/v1/prediction/post",
+            endpoint="/api/v1/predictions/batch",
             raiseForStatus=False
         )
 
