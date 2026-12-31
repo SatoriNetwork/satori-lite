@@ -97,8 +97,8 @@ def test_a_private_row_has_the_mark_and_a_public_one_has_none(page):
 
 def test_both_tables_mark_their_private_rows(page):
     """The names of the rows of the publications and of the subscriptions carry it (what draws them is seen in a browser)."""
-    assert "privateMark(p, 'Private: kept on this neuron, never published.')" in page
-    assert "privateMark(s, 'Private: its data stays on this neuron" in page
+    assert "privateMark(p, 'Private: kept on this node, never published.')" in page
+    assert "privateMark(s, 'Private: its data stays on this node" in page
 
 
 # ── The nag ──────────────────────────────────────────────────────────

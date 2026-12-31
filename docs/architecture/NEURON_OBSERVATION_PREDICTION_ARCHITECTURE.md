@@ -1,11 +1,11 @@
-# Satori Neuron Architecture
+# Satori Node Architecture
 
 **Last Updated:** 2026-01-05
 **Version:** 1.0
 
 ## Overview
 
-The Satori Neuron is a client-side application that receives multi-cryptocurrency observations from the Central Server, generates predictions using AI models, and submits those predictions back to the server in batches.
+The Satori Node is a client-side application that receives multi-cryptocurrency observations from the Central Server, generates predictions using AI models, and submits those predictions back to the server in batches.
 
 ---
 
@@ -27,10 +27,10 @@ The Satori Neuron is a client-side application that receives multi-cryptocurrenc
                               ↓ GET observations
                               ↑ POST predictions
 ┌─────────────────────────────────────────────────────────────────────┐
-│                        SATORI NEURON (Client)                        │
+│                        SATORI NODE (Client)                          │
 │                                                                       │
 │  ┌────────────────────────────────────────────────────────────────┐ │
-│  │  NEURON (start.py)                                             │ │
+│  │  NODE (start.py)                                               │ │
 │  │  - Polls observations every 11 hours                           │ │
 │  │  - Coordinates AI Engine                                       │ │
 │  │  - Collects and batches predictions                            │ │
@@ -151,7 +151,7 @@ def passPredictionData(self, forecast):
     }
 ```
 
-**Result:** Each model generates a prediction and stores it in `_pending_prediction` for the neuron to collect.
+**Result:** Each model generates a prediction and stores it in `_pending_prediction` for the node to collect.
 
 ---
 
@@ -320,7 +320,7 @@ def chooseAdapter(self):
 
 Streams train one at a time. `run_forever` puts each stream's model on one shared queue, `TrainingQueueManager`, served by a single worker thread; StarterAdapter and TimesFmAdapter streams are not queued, as they do not train. The worker takes the next stream (once more than 500 MB of memory is free) and runs one iteration: choose the adapter, fit a pilot model, and if it beats the stable model and saves, it becomes the stable one. Then the worker waits the training delay (at least 5 s) and puts the stream back at the end of the queue. An iteration still running after an hour is abandoned and the queue moves on. (`run()` is the old loop, one thread per model, kept for compatibility.)
 
-**Training delay:** `training_delay` in the neuron's config, in seconds, default 0 (`_loadTrainingDelay`), so unless the user sets a delay the queue waits only its own 5 s between turns. The Training menu's "Training frequency" slider sets it: position p (0-100) is 86400 x (1 - p/100)^7 seconds, so 24 h at the left, about 11 min in the middle and 0 ("Continuous", which the queue holds to 5 s) at the right (`sliderToSeconds` in `web/templates/partials/navbar.html`). The slider posts `{"delay_seconds": n}` to `POST /api/engine/training-delay`, which takes 0-86400, needs login, saves the config and updates every running stream model; `GET` on the same path returns the current value.
+**Training delay:** `training_delay` in the node's config, in seconds, default 0 (`_loadTrainingDelay`), so unless the user sets a delay the queue waits only its own 5 s between turns. The Training menu's "Training frequency" slider sets it: position p (0-100) is 86400 x (1 - p/100)^7 seconds, so 24 h at the left, about 11 min in the middle and 0 ("Continuous", which the queue holds to 5 s) at the right (`sliderToSeconds` in `web/templates/partials/navbar.html`). The slider posts `{"delay_seconds": n}` to `POST /api/engine/training-delay`, which takes 0-86400, needs login, saves the config and updates every running stream model; `GET` on the same path returns the current value.
 
 **Model Path:** `/Satori/Neuron/models/veda/<predictionStreamUuid>/<AdapterName>.joblib`
 
@@ -424,7 +424,7 @@ Content-Type: application/json
 
 ## Configuration
 
-### Neuron Settings
+### Node Settings
 
 **File:** `satorineuron/config/config.yaml` (or similar)
 
@@ -454,11 +454,11 @@ SATORI_UI_PORT=24601     # Web UI port
 
 ## Key Files Reference
 
-### Neuron
+### Node
 
 | File | Purpose |
 |------|---------|
-| `neuron-lite/start.py` | Main neuron orchestration, polling, batch submission |
+| `neuron-lite/start.py` | Main node orchestration, polling, batch submission |
 | `neuron-lite/config.py` | Configuration management |
 
 ### Engine
@@ -487,7 +487,7 @@ SATORI_UI_PORT=24601     # Web UI port
 
 ## Development & Testing
 
-### Running the Neuron
+### Running the Node
 
 ```bash
 cd /app/Satori/neuron
@@ -650,7 +650,7 @@ Submitting batch of 40 predictions to server...
    ├─ Fetch ETH: $3,000
    └─ Save to streams table with UUIDs
 
-2. Neuron Poll (11 hours later)
+2. Node Poll (11 hours later)
    ├─ GET /api/v1/observations/batch
    ├─ Receive 40 observations with stream metadata
    ├─ Store in SQLite:

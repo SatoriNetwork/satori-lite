@@ -65,7 +65,7 @@ def foreign_prediction_refusal(db: "NetworkDB", stream_name: str, provider_pubke
     a stream of another provider's, else None. One prediction stream per name: taking it over would silently end the
     other's prediction."""
     if db.prediction_source(stream_name + '_pred') not in (provider_pubkey, None):
-        return (f'This neuron already predicts a stream named {stream_name} from another provider. '
+        return (f'This node already predicts a stream named {stream_name} from another provider. '
                 f'Stop predicting that one first.')
     return None
 

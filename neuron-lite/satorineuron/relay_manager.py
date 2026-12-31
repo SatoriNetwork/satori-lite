@@ -52,7 +52,7 @@ class LocalRelayManager:
         if not host:
             logging.error(
                 f'Relay: SATORI_RELAY_PUBLIC_HOST is "{given}", which is not an IP address or a domain name, so no relay '
-                'was turned on. Start the neuron again with SATORI_RELAY_PUBLIC_HOST set to the public IPv4 address or domain '
+                'was turned on. Start the node again with SATORI_RELAY_PUBLIC_HOST set to the public IPv4 address or domain '
                 'of this machine.', print=True)
             sys.stdout.flush()      # to `docker logs` now
             return
@@ -203,7 +203,7 @@ class LocalRelayManager:
         found = shutil.which('strfry') or (
             DEFAULT_STRFRY_BIN if Path(DEFAULT_STRFRY_BIN).exists() else None)
         if found is None:
-            raise RuntimeError('embedded strfry binary is missing from the neuron image')
+            raise RuntimeError('embedded strfry binary is missing from the node image')
         return found
 
     def status(self) -> dict[str, Any]:
@@ -309,11 +309,11 @@ class LocalRelayManager:
         conflicts = {'public': None, 'private': None}
         if self.public_port != self.default_public_port:
             conflicts['public'] = (
-                f'embedded public relay port {self.public_port} requires recreating the neuron container; '
+                f'embedded public relay port {self.public_port} requires recreating the node container; '
                 f'current published port is {self.default_public_port}')
         if self.private_port != self.default_private_port:
             conflicts['private'] = (
-                f'embedded private relay port {self.private_port} requires recreating the neuron container; '
+                f'embedded private relay port {self.private_port} requires recreating the node container; '
                 f'current published port is {self.default_private_port}')
         return conflicts
 

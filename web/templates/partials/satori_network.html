@@ -189,7 +189,7 @@
 <script>
     const SatoriNetwork = (() => {
         const WHY = 'Published by the Satori Network and signed with its key. '
-            + 'Your neuron earns rewards by predicting these streams.';
+            + 'Your node earns rewards by predicting these streams.';
         const mark = '<span class="sn-mark" title="' + WHY + '">'
             + '<i class="material-icons" aria-hidden="true">verified</i>Satori Network</span>';
 
@@ -210,14 +210,14 @@
             if (!summary) { el.hidden = true; return; }
             const lit = Math.min(summary.predicting, summary.need);
             const short = lit < summary.need;
-            let note = 'Your neuron earns rewards by predicting these. Each of the '
+            let note = 'Your node earns rewards by predicting these. Each of the '
                 + summary.need + ' is an equal share of its daily reward.';
             if (short) {
                 const missing = summary.need - lit;
                 note = summary.spare > 0
-                    ? 'Your neuron is ' + missing + ' short and takes up more within the hour. '
+                    ? 'Your node is ' + missing + ' short and takes up more within the hour. '
                       + 'Until then its daily reward is smaller.'
-                    : 'Your neuron is ' + missing + ' short and no other Satori Network stream is left to take up. '
+                    : 'Your node is ' + missing + ' short and no other Satori Network stream is left to take up. '
                       + 'Predict the ones you stopped to earn the full reward.';
             }
             el.hidden = false;
@@ -245,7 +245,7 @@
             document.getElementById('snDialogTitle').textContent =
                 (stop ? 'Stop predicting ' : 'Unsubscribe from ') + name + '?';
             const why = document.getElementById('snDialogWhy');
-            why.textContent = ' is a Satori Network stream. Your neuron earns rewards by predicting '
+            why.textContent = ' is a Satori Network stream. Your node earns rewards by predicting '
                 + summary.need + ' of them, each an equal share of its daily reward.';
             const strong = document.createElement('b');
             strong.textContent = name;
@@ -255,7 +255,7 @@
             document.getElementById('snDialogMeter').innerHTML =
                 meter(Math.min(summary.predicting, summary.need), summary.need, true);
             document.getElementById('snDialogNext').textContent = summary.spare > 0
-                ? 'Your neuron takes up another Satori Network stream within the hour. '
+                ? 'Your node takes up another Satori Network stream within the hour. '
                   + 'Today\'s reward can still come out smaller.'
                 : 'No other Satori Network stream is left to take its place, so the reward stays smaller '
                   + 'until you predict this one again.';

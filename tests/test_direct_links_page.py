@@ -291,7 +291,7 @@ needs_node = pytest.mark.skipif(shutil.which('node') is None, reason="no node he
 
 CALM = 'No direct links yet. They come up with publishers that take them; the relays carry everything meanwhile.'
 OFF = {
-    'config': "Direct links are off in this neuron's config ('direct links').",
+    'config': "Direct links are off in this node's config ('direct links').",
     'no-webrtc': 'This image has no WebRTC (aiortc), so direct links are off. The relays carry everything.',
     'failed': 'Direct links could not start (the log says why).',
     'starting': 'Direct links start with the network connection.',
@@ -514,7 +514,7 @@ class TestPageWithTheRoute:
 
 # ── The Local relay card: the pipe to the neuron's own relay ─────────
 
-LINE = 'Apps and Lites linked directly to this neuron can also read what this relay holds of your own public streams, with no open port.'
+LINE = 'Apps and Lites linked directly to this node can also read what this relay holds of your own public streams, with no open port.'
 
 
 def relay_up(neuron, running=True):

@@ -1,10 +1,10 @@
 # Derived streams: raw data into what the engine predicts
 
-A stream computed from other streams, its output an ordinary publication of the neuron's. The first transform is
-`km_moved`: the kilometres a phone moved in a day, from its OwnTracks location points. A neuron makes none by itself: the
+A stream computed from other streams, its output an ordinary publication of the node's. The first transform is
+`km_moved`: the kilometres a phone moved in a day, from its OwnTracks location points. A node makes none by itself: the
 route below does. Where a phone's person is and will be is no derived stream: `satorineuron/places/`.
 
-Status: windows, `km_moved`, the registry, the storage, the runner, the wiring into the neuron (the publish path, the
+Status: windows, `km_moved`, the registry, the storage, the runner, the wiring into the node (the publish path, the
 loop) are built and tested (`satorineuron/derived/`, `NetworkDB`, `start.py`,
 `tests/test_derived_*.py`), and run live (below, "Run live"). The routes are built and tested (sitting 4a:
 `web/routes.py`, `tests/unit/test_derived_routes.py`), and so is the Pub/Sub page (sitting 4b:
@@ -12,8 +12,8 @@ loop) are built and tested (`satorineuron/derived/`, `NetworkDB`, `start.py`,
 
 ## The need
 
-A person who runs a neuron has streams that are not numbers (a phone's raw OwnTracks points). The engine predicts only
-numbers, one per time step. The neuron needs one structured way to turn the values of one or more streams into a
+A person who runs a node has streams that are not numbers (a phone's raw OwnTracks points). The engine predicts only
+numbers, one per time step. The node needs one structured way to turn the values of one or more streams into a
 number per time step, as a new stream of its own that then saves, predicts and stays private as every stream already
 does. Not a parser per source.
 
@@ -32,7 +32,7 @@ does. Not a parser per source.
 4. `observations` was indexed on `received_at`, not `observed_at` (a point's `tst`). A window is a range of
    `observed_at`, so a backfill of N days would scan the stream N times. `idx_obs_observed` fixes it.
 5. Ingest's point: stream `owntracks-<device>-location`, value the whole OwnTracks object (`lat`, `lon`, `tst`, `acc`,
-   `batt`, ...), `seq_num = tst`, `observed_at = tst`. The relay keeps only the newest event per stream, so a neuron
+   `batt`, ...), `seq_num = tst`, `observed_at = tst`. The relay keeps only the newest event per stream, so a node
    that was down has lost those points for good (Ingest SPEC 3). A point lacks nothing else we need.
 
 ## Tables
@@ -41,7 +41,7 @@ does. Not a parser per source.
 derived_streams
   id              INTEGER PRIMARY KEY
   stream_name     TEXT NOT NULL UNIQUE   -- the output publication's name
-  provider_pubkey TEXT NOT NULL          -- this neuron's key, the output's provider (see below)
+  provider_pubkey TEXT NOT NULL          -- this node's key, the output's provider (see below)
   transform       TEXT NOT NULL          -- registry name, 'km_moved'
   params          TEXT NOT NULL          -- JSON, only what differs from the transform's defaults
   tz_from         TEXT NOT NULL          -- 'set' (the zone is the person's) or 'default' (never known: UTC)
@@ -66,7 +66,7 @@ observations: + INDEX idx_obs_observed (stream_name, provider_pubkey, observed_a
   a stream and a provider), so the privacy cascade needs to know which `(stream, provider)` an output is.
 - The index is made after the migration that adds `observed_at`, so a database from before that column opens.
 - The output also has a row in `publications` (no source columns, `cadence_seconds` 86400 as its label) and its `X_pred`
-  publication (source = the output, provider = this neuron's key, always private), as the data-source route makes one
+  publication (source = the output, provider = this node's key, always private), as the data-source route makes one
   for a private stream. So saving, `_pred`, `_networkRunEngine` and the private gates are the existing ones.
 - Inputs are a child table, not JSON, so "which derived streams read this stream" and the privacy rule are one query.
 
@@ -120,7 +120,7 @@ points could change it), the runner holds the cursor. The runner owns windows, t
 privacy. A transform owns only its number. Adding a transform = one file and one `register` line. A transform whose
 trigger is 'day' has a `tz` param.
 
-`DbSeries` returns the `value` of the envelope the neuron saved (`{"stream_name", "timestamp", "value", "seq_num"}`).
+`DbSeries` returns the `value` of the envelope the node saved (`{"stream_name", "timestamp", "value", "seq_num"}`).
 A point that cannot be read (not JSON, no `value`, a NULL value) is still a point, with the value `None`: a page of
 the series stays a page, and a transform ignores it.
 
@@ -185,7 +185,7 @@ points, in the end-to-end task.
 
 A param `tz` of the derived row, an IANA name, so a day is the person's calendar day. It comes from the person's
 browser (decided 2026-12-17): the "Show my code" page sends Intl's `timeZone` as `tz` (the page: 4b; the route:
-4a), and the neuron keeps it as its owner's zone: `derived.set_owner_tz(db, tz)` (ValueError for a name that is no
+4a), and the node keeps it as its owner's zone: `derived.set_owner_tz(db, tz)` (ValueError for a name that is no
 zone, nothing changed) in the `meta` table under `owner_tz`, read by `derived.owner_tz(db)` (None until it is set). No
 `timezonefinder`: nothing is looked up from a point.
 
@@ -201,7 +201,7 @@ says whether it was chosen.
 
 No stored point carries a zone. OwnTracks' booklet lists no `tzname` on a location, and neither app's source writes
 one (iOS `waypointAsJSON`, Android `MessageLocation`); the OwnTracks Recorder adds that field to its own records, and
-Ingest takes the phone's message, not the Recorder's. The neuron's own zone is not used (a container is UTC; the box
+Ingest takes the phone's message, not the Recorder's. The node's own zone is not used (a container is UTC; the box
 may be elsewhere).
 
 It is the home zone, not followed while travelling: a flight does not recut days. Boundaries are "the next local
@@ -223,7 +223,7 @@ meanwhile is seen, and does nothing for a name that is not an active derived str
 2. Computed first. All due windows are computed before one is published: only the last valued window is predicted, so
    the pass has to know which that is, and a transform that raises then changes nothing (no value, no cursor move).
 3. Published in order. A window with a value goes through `publish(stream_name, value, *, timestamp, round_num,
-   predict)`, a sync callable (the neuron's private publish path: `mark_published`, save, ingest, forecast). Every
+   predict)`, a sync callable (the node's private publish path: `mark_published`, save, ingest, forecast). Every
    window but the last valued one has `predict=False` (the engine ingests it for training with no forecast), so a week
    back costs one forecast.
 4. The cursor moves per window, so a failure keeps what was done. A window with no value (`None`) publishes nothing,
@@ -266,7 +266,7 @@ derived_task is None or done()`) and cancelled in its `finally`. It is event-dri
   the routes call it on a stream created, updated or deleted, and when "Show my code" moved a stream to the zone.
 - `_networkDerivedOnce()` returns the seconds to sleep. In one worker thread (`asyncio.to_thread`: the transform's
   reads and the forecast must not hold the loop) it asks each active stream for `next_due`, runs `run_pass` for those
-  due by the neuron's clock (`_utcNow()`, the seam the prediction timing already uses), and the pass's `publish` is
+  due by the node's clock (`_utcNow()`, the seam the prediction timing already uses), and the pass's `publish` is
   `run_coroutine_threadsafe(_networkPublishObservation(...), loop).result(timeout=600)`. A stream that raises is logged
   and the others still run.
 - The spin rule. After the pass it asks `next_due` again and ignores every stream still due (held by `WAIT`, a publish
@@ -297,15 +297,15 @@ transforms (hours at home, left and back, km, sleep, spending, steps) needs it, 
 Same code as the live pass. Cursor NULL: the first window starts at the next local midnight after the stream's FIRST
 stored point (the first, partial day is skipped: its number would be wrong, a window cannot be amended, and a wrong
 first value trains the model). Then every window whose `end + grace <= now` in order, from stored points. On
-creation, after the neuron was down, after a restart and after a long silence it is the same loop, so "missing" means
+creation, after the node was down, after a restart and after a long silence it is the same loop, so "missing" means
 after the cursor. A window looked at and found without a value (silent beyond `quiet_days`, unusable fixes) is final:
 points arriving later than its grace are not counted for it. The raw points stay whole. Counting starts at what the
-neuron stored: it cannot reach for points the relay already replaced.
+node stored: it cannot reach for points the relay already replaced.
 
 ## Privacy
 
 The output publication is private if any input is private, or unknown (no subscription row for it, or for this
-neuron's own streams no publication row): fail closed. `NetworkDB.derived_privacy(inputs, pubkey)` returns `'public'`
+node's own streams no publication row): fail closed. `NetworkDB.derived_privacy(inputs, pubkey)` returns `'public'`
 or `'private'`: private for any private input, any unknown input, no inputs, or a level it does not recognise. An
 input counts only with its own provider: a stream of another provider with a known name is unknown. An unsubscribed
 stream keeps the privacy it had.
@@ -340,12 +340,12 @@ route that refuses writes nothing and wakes nothing.
   the row with its cursor. A 400 for:
   - no body, a transform that is no name, inputs that do not validate (`derived.check_inputs`), an empty input list, a
     `stream_name` or `name` of the wrong type, a transform or params the registry refuses;
-  - this neuron has no network key yet;
+  - this node has no network key yet;
   - a `stream_name` ending `_pred` (the prediction stream of a stream is no stream to derive);
   - an active derived stream of the name (the message points at the update route);
   - a publication of the name that is no derived stream's, deleted or not (never taken over), and the publication of a
     deleted derived stream that a person took by hand since (it is active while its derivation is deleted);
-  - `X_pred` held (active) by anything but `(X, this neuron's key)`: one prediction stream per name, and a `_pred` made
+  - `X_pred` held (active) by anything but `(X, this node's key)`: one prediction stream per name, and a `_pred` made
     by hand is not taken over;
   - no room: `count_active_user_publications() + count_active_subscriptions() >= cap`, the data-source route's
     message. A deleted one made again counts as a new one.
@@ -370,7 +370,7 @@ route that refuses writes nothing and wakes nothing.
 - `POST /api/ingest/code` takes the person's zone: the body's `tz` (`get_json(silent=True)`; none sent, or a body that
   is no object, changes nothing). `derived.set_owner_tz` keeps it and moves the streams that never knew a zone (above);
   the loop is woken if any moved; the answer carries `tz_taken: true`. A value that is no zone never refuses the code,
-  for a browser on an old system can send a name this neuron's tzdata lacks and that person would never get their
+  for a browser on an old system can send a name this node's tzdata lacks and that person would never get their
   code: the code is made as always, the zone is ignored and logged, nothing is changed, and the answer says
   `tz_taken: false`. With no `tz` sent the answer has no `tz_taken`. `POST /api/ingest/code/new` takes no zone.
 
@@ -392,19 +392,19 @@ cuts out of the rendered page and runs in node.
   this browser sets it.` Opened for a row that is no derived stream, the Edit button is back and the line is gone. The line
   is read from the list the page holds, so a reload of the list (after Show my code) rewrites it with the drawer open.
 - **Private.** A small lock (Material icon `lock`, its title says what it means: publications "Private: kept on this
-  neuron, never published.", subscriptions "Private: its data stays on this neuron, and nothing made from it is
+  node, never published.", subscriptions "Private: its data stays on this node, and nothing made from it is
   published.") beside the name of every private row, publications and subscriptions alike. Private is any level but
   `public`, as the data source form reads it, so a row with none counts as public (the column's default).
 - **The nag** ("N of your publication is missing a classification") counts no private row, for classifying is for
   discovery and a private stream is never announced, and no derived row either: its class link is not drawn and the
   nag's button opens the data source form, which a derived stream has none of.
 - **Show my code** sends `{tz}` (Intl's `timeZone`, `Content-Type: application/json`) with its POST to
-  `/api/ingest/code`; the new-code POST sends none. Where the browser gives none, nothing is sent and the neuron
+  `/api/ingest/code`; the new-code POST sends none. Where the browser gives none, nothing is sent and the node
   changes nothing. The answer's `tz_taken: true` reloads the publications (a stream that was on UTC is on the person's
-  zone now and its line says so); `false` shows `This neuron does not know your browser's time zone (X), so your days
+  zone now and its line says so); `false` shows `This node does not know your browser's time zone (X), so your days
   stay as they were.` in the panel, beside the code, which is shown as always.
   The panel's text names where to get OwnTracks (links to the App Store and Google Play, opened in a new tab with
-  `rel="noopener"`), says its points show in about a minute (the neuron asks for a new code's points each minute), and
+  `rel="noopener"`), says its points show in about a minute (the node asks for a new code's points each minute), and
   links to My life, where they then are.
 
 Its values table is the existing one (its Published At is the window end, for a derived stream). My life
@@ -425,7 +425,7 @@ made from `derived.rules` (its `unit` and `grace`, in whole hours or else minute
 | One point in a day | One segment, from the last usable point before the day: counted if its silence is at most `quiet_days` and it is beyond jitter. |
 | A resting night (the overnight case) | Last point at home 21:30, next at 10:00 at work 6 km away: 12.5 h of silence, at most `quiet_days`, so the 6 km count on the day of the 10:00 point. |
 | Phone off for a week | Seven silent windows: no values (over `quiet_days`). The first point after: its silence is longer than `quiet_days`, so the segment is unknown, adds nothing and the point becomes the anchor; the day has a value only if it holds a known segment too, else none. No spike of thousands of km. |
-| Neuron down | Windows after the cursor are computed on the next pass from what was stored. Points the relay replaced while it was down are gone, so a half-down day undercounts. Not detectable from the points, accepted. |
+| Node down | Windows after the cursor are computed on the next pass from what was stored. Points the relay replaced while it was down are gone, so a half-down day undercounts. Not detectable from the points, accepted. |
 | Time zone change | Travel: nothing. A move: the update route, from the next window, which is up to 25 h; no gap, no overlap. A window that waited (WAIT) is cut again from the cursor in the zone it has now. |
 | DST day | A 23 or 25 hour window; the next local midnight rule. |
 | Two phones | Two location streams (`owntracks-<device>-...`, Ingest never interleaves them), two km streams, two predictions. A person's total is a later transform with two inputs; the registry's `arity` and `derived_inputs.position` already allow it. |
@@ -485,7 +485,7 @@ Everything else is in `satorineuron/derived/`: start.py gets about 125 added lin
 - `cascade_privacy` returns the names it turned from public to private (it returned nothing).
 - The routes' departures from the design above: the annotation carries `tz_from` and `cursor` as well; a stream that
   never knew a zone follows the owner's zone when it is first reported (the design said a later change moves none); the
-  create route refuses a `_pred` name, one held by anything but this neuron's own prediction, and a name taken by hand
+  create route refuses a `_pred` name, one held by anything but this node's own prediction, and a name taken by hand
   (deleted or not); `check_inputs` is public so the route and `create` have one validator; `derived.update` is the one
   place that changes params.
 - The owner's zone lives in `derived/create.py` (`set_owner_tz`, `owner_tz`), over `meta`, so `network_db.py` still
@@ -493,7 +493,7 @@ Everything else is in `satorineuron/derived/`: start.py gets about 125 added lin
 
 ## Run live
 
-A neuron started from the worktree by `scripts/users-neuron.sh` (neuron-lite, worker mode, its own config, data and
+A node started from the worktree by `scripts/users-neuron.sh` (neuron-lite, worker mode, its own config, data and
 wallet; the engine's database and models in its own `data` and `models`; live Central and the two live relays; Ingest's
 directory unreachable on purpose, so the rows were seeded: a made-up Ingest key, its `owntracks-ab-location`
 subscription, 82 OwnTracks points over a partial first day, 12 whole days of which one silent, and today's morning). On
@@ -505,12 +505,12 @@ waited in the training queue), 14.09, the last window's value, kept in the predi
 of the same days made apart from the transform (consecutive-fix distances, haversine and equirectangular).
 
 Stopped and started again on the same data: still 12 values (seq 1 to 12), the same single forecast, the same cursor;
-no value, no prediction line, nothing published but the neuron's relay list (`next_due` is 2026-12-18 03:00 UTC, so
+no value, no prediction line, nothing published but the node's relay list (`next_due` is 2026-12-18 03:00 UTC, so
 nothing was due). The loop logs only a skip or a failure, so a pass that finds nothing due leaves no line; no Derived
 warning or error was logged in either run.
 
-From the relays' side (`REQ {"authors": [the neuron's key], "limit": 500}` to both, since the start of the run and from
-the beginning of time, the secret read in code and not printed): each holds 11 events by the neuron's key, ten kind
+From the relays' side (`REQ {"authors": [the node's key], "limit": 500}` to both, since the start of the run and from
+the beginning of time, the secret read in code and not printed): each holds 11 events by the node's key, ten kind
 34601 (the `<name>_pred` of Central's ten predicted streams, seq 1, the engine's forecasts) and one kind 10002 (its
 relay list). The raw JSON of each of the 22 holds none of `owntracks`, `km-per-day`, `km_per_day`, `Km per day`, the
 plain names of the phone's two streams and their `_pred`s, the labels `ingest.label` gives for the four, or the Ingest
@@ -532,7 +532,7 @@ of ab`. It does not say private: no publication row draws its privacy, and `GET 
   `_relayPredict`, also across a 25 h day) and showed a forecast live, nothing more.
 - Not run live, only tested (`tests/test_derived_wiring.py`): a pass at a later window (the next, 12-18 03:00 UTC), the
   loop's wake from an ask answered by a real Ingest, a time-zone update, a DST day.
-- The page's own pieces against a real neuron: it was looked at in a browser on the routes of this branch with a copy of the
+- The page's own pieces against a real node: it was looked at in a browser on the routes of this branch with a copy of the
   seeded database (no Central, no relay), and its functions are tested in node.
 
 None changes a table: each is a constant or a test.

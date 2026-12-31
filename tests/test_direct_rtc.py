@@ -717,7 +717,7 @@ class TestHowALinkEnds:
         publisher.stop()
         await until(lambda: link.state == 'closed')
         [line] = self.told(caplog)
-        assert 'the neuron stopped' in line
+        assert 'the node stopped' in line
         assert True not in silent
         await until(lambda: link.pc.connectionState == 'closed')  # its ICE connection too: closed by us, not by silence
         assert link.pc.silent is False

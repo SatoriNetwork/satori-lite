@@ -1684,7 +1684,7 @@ def register_routes(app):
             whose = 'alias' if (request.get_json(silent=True) or {}).get('key') == 'alias' else 'wallet'
             signer = wallet_manager.alias if whose == 'alias' else wallet_manager.wallet
             if signer is None:
-                return jsonify({'error': 'This neuron has no alias.'}), 400
+                return jsonify({'error': 'This node has no alias.'}), 400
             claimer = _base_claimer()
             status = claimer.airdrop_status(signer.ethAddress)
             if status['claimable'] <= 0:
@@ -1916,7 +1916,7 @@ def register_routes(app):
                 claimer = _base_claimer()
                 if claimer.eth_balance(alias_addr) == 0:
                     return jsonify({'error': (
-                        f"This neuron's alias {alias_addr} has no ETH on Base to pay the gas "
+                        f"This node's alias {alias_addr} has no ETH on Base to pay the gas "
                         f"of staking and of its daily predictions. Send it a little ETH on "
                         f"Base, then stake again.")}), 400
                 if (predictor.current_delegate(wallet_addr).lower() != alias_addr.lower()
@@ -3086,7 +3086,7 @@ def register_routes(app):
                     startup.derivedWakeSync()
             except ValueError:
                 more['tz_taken'] = False
-                logger.warning(f'Show my code: {str(tz)[:60]!r} is no time zone this neuron knows; it was ignored')
+                logger.warning(f'Show my code: {str(tz)[:60]!r} is no time zone this node knows; it was ignored')
         return _ingest_code_answer('ingestShowCode', more)
 
     @app.route('/api/ingest/code/new', methods=['POST'])
@@ -3285,7 +3285,7 @@ def register_routes(app):
             price_per_obs = 0
         if now_private and price_per_obs > 0:
             return jsonify({'error': (
-                'A private stream has no price: it is kept on this neuron '
+                'A private stream has no price: it is kept on this node '
                 'and sold to no one.')}), 400
         # A prediction stream of a prediction stream is no stream to make.
         predicted = now_private and not stream_name.endswith('_pred')
@@ -3293,7 +3293,7 @@ def register_routes(app):
             # One prediction stream per name: taking it over would end the
             # prediction of another provider's stream (api_network_predict).
             if not startup.nostrPubkey:
-                return jsonify({'error': 'This neuron has no network key yet.'}), 400
+                return jsonify({'error': 'This node has no network key yet.'}), 400
             refusal = foreign_prediction_refusal(
                 startup.networkDB, stream_name, startup.nostrPubkey)
             if refusal:
@@ -3493,7 +3493,7 @@ def register_routes(app):
             return jsonify({'error': 'name must be text'}), 400
         pubkey = startup.nostrPubkey
         if not pubkey:
-            return jsonify({'error': 'This neuron has no network key yet.'}), 400
+            return jsonify({'error': 'This node has no network key yet.'}), 400
         if stream_name.endswith('_pred'):
             return jsonify({'error': 'A prediction stream is no stream to derive: its name ends in _pred.'}), 400
         db = startup.networkDB
@@ -3576,7 +3576,7 @@ def register_routes(app):
         try:
             if startup.publishObservation(stream_name, value) is False:
                 return jsonify({'error': (
-                    'The neuron is not connected to the network yet, '
+                    'The node is not connected to the network yet, '
                     'the value was not published. Try again shortly.')}), 503
             return jsonify({'success': True, 'stream_name': stream_name})
         except Exception as e:

@@ -14,7 +14,7 @@ curl -fsSL https://raw.githubusercontent.com/SatoriNetwork/satori-lite/main/inst
 This will:
 1. Pull the Satori Lite Docker image
 2. Install the `satori` command
-3. Start the Satori neuron
+3. Start the Satori node
 
 ## Manual Installation
 
@@ -24,7 +24,7 @@ This will:
 docker pull satorinet/neuron:latest
 ```
 
-### 2. Start the neuron
+### 2. Start the node
 
 ```bash
 docker run -d --name satori \
@@ -53,7 +53,7 @@ Once in the CLI, you can use:
 
 | Command | Description |
 |---------|-------------|
-| `/status` | Show neuron status |
+| `/status` | Show node status |
 | `/balance` | Show the wallet's or the alias's balance |
 | `/streams` | Show stream assignments |
 | `/neuron-logs` | Show recent logs |
@@ -63,21 +63,21 @@ Once in the CLI, you can use:
 | `/pool` | Show pool status |
 | `/clear` | Clear the screen |
 | `/help` | Show all commands |
-| `/exit` | Exit CLI (neuron keeps running) |
+| `/exit` | Exit CLI (node keeps running) |
 
 ### Exit the CLI
 
-Type `/exit` or press `Ctrl+C` to exit the CLI. The neuron continues running in the background.
+Type `/exit` or press `Ctrl+C` to exit the CLI. The node continues running in the background.
 
 ## Managing the Container
 
-### Stop the neuron
+### Stop the node
 
 ```bash
 docker stop satori
 ```
 
-### Start the neuron
+### Start the node
 
 ```bash
 docker start satori
@@ -89,7 +89,7 @@ docker start satori
 docker logs satori
 ```
 
-### Remove the neuron
+### Remove the node
 
 ```bash
 docker stop satori
@@ -104,12 +104,12 @@ docker volume rm satori-data
 
 ## Updating
 
-Neurons installed with `install.sh` or the `satori` command update themselves:
+Nodes installed with `install.sh` or the `satori` command update themselves:
 `satori` starts one small updater container, `satori-updater`
 ([Watchtower](https://github.com/nicholas-fedor/watchtower), the maintained
 fork), which checks for a new image when it starts and then once a day. A new
 image is only taken six hours after it appears, a window to pull a bad one back.
-When there is one it pulls it, recreates the neuron with the same name, ports,
+When there is one it pulls it, recreates the node with the same name, ports,
 settings and data folders, and removes the old image. It only touches containers
 `satori` labeled for it (scope `satori`), and one updater serves every instance.
 To update at once, run `satori restart`. Updates are on or off per instance: run
@@ -118,7 +118,7 @@ choice is kept in `<instance>/auto-update` and holds on later runs; the shared
 updater stays, it just has nothing of yours to update), and
 `SATORI_AUTO_UPDATE=1 satori restart` to turn them back on. Local mode
 (`satori local`) never auto-updates. To follow a different tag (`latest` by
-default), set `SATORI_IMAGE_TAG` when you run `satori`. A neuron started by an
+default), set `SATORI_IMAGE_TAG` when you run `satori`. A node started by an
 older `satori` shows a note in its notification bell: run `install.sh` again to
 get the current launcher.
 

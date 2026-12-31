@@ -119,7 +119,7 @@ def accuracy_words(record, predicting, numeric):
     those are scored). A state the page can place, a headline and a detail."""
     if not predicting:
         return {'state': 'not_predicted', 'headline': 'Not scored',
-                'detail': 'The neuron does not predict this stream.', 'track_record': None}
+                'detail': 'The node does not predict this stream.', 'track_record': None}
     if not numeric:
         return {'state': 'only_numbers', 'headline': 'Not scored',
                 'detail': 'Only streams of numbers are scored.', 'track_record': record}
@@ -311,12 +311,12 @@ def page():
 def data():
     startup = routes.get_startup()
     if startup is None:
-        return jsonify({'error': 'The neuron has not started yet; try again in a minute.'}), 503
+        return jsonify({'error': 'The node has not started yet; try again in a minute.'}), 503
     try:
         return jsonify({'streams': private_streams(startup), 'phone': holding.holds(startup.networkDB)})
     except Exception:
         logger.exception('My life could not read the streams')
-        return jsonify({'error': "Your streams could not be read. The neuron's log says why."}), 500
+        return jsonify({'error': "Your streams could not be read. The node's log says why."}), 500
 
 
 @my_life.route('/api/my-life/place', methods=['POST'])
@@ -325,7 +325,7 @@ def name_place():
     """The person's name for the place at `lat`, `lon`; an empty `name` takes it away."""
     startup = routes.get_startup()
     if startup is None:
-        return jsonify({'error': 'The neuron has not started yet; try again in a minute.'}), 503
+        return jsonify({'error': 'The node has not started yet; try again in a minute.'}), 503
     body = request.get_json(silent=True)
     lat, lon, name = (body.get(k) if isinstance(body, dict) else None for k in ('lat', 'lon', 'name'))
     if not (own.is_number(lat) and own.is_number(lon) and abs(lat) <= 90 and abs(lon) <= 180 and isinstance(name, str)):
@@ -345,7 +345,7 @@ def location_file():
     """Every point held here from the person's phones, their places' names and daily kilometres, as one JSON file."""
     startup = routes.get_startup()
     if startup is None:
-        return jsonify({'error': 'The neuron has not started yet; try again in a minute.'}), 503
+        return jsonify({'error': 'The node has not started yet; try again in a minute.'}), 503
     response = Response(holding.export(startup.networkDB, startup.nostrPubkey), mimetype='application/json')
     day = time.strftime('%Y-%m-%d', time.gmtime())
     response.headers['Content-Disposition'] = f'attachment; filename="phone-location-{day}.json"'
@@ -362,7 +362,7 @@ def location_wipe():
         return jsonify({'error': 'A JSON body is needed'}), 400
     startup = routes.get_startup()
     if startup is None:
-        return jsonify({'error': 'The neuron has not started yet; try again in a minute.'}), 503
+        return jsonify({'error': 'The node has not started yet; try again in a minute.'}), 503
     try:
         replaced = holding.wipe(startup)
     except holding.NotWiped as e:

@@ -1,12 +1,12 @@
 # Satori Network
 
-Satori is a decentralized data stream network built on Nostr. Neurons (clients) discover, subscribe to, predict, and publish data streams across a network of Nostr relays.
+Satori is a decentralized data stream network built on Nostr. Nodes (clients) discover, subscribe to, predict, and publish data streams across a network of Nostr relays.
 
 ## Architecture
 
 ```
 ┌──────────────┐     ┌──────────────┐     ┌──────────────┐
-│   Neuron A   │────▶│  Nostr Relay │◀────│   Neuron B   │
+│    Node A    │────▶│  Nostr Relay │◀────│    Node B    │
 │  (publisher) │     │   (strfry)   │     │ (subscriber) │
 └──────────────┘     └──────────────┘     └──────────────┘
        │                    ▲                     │
@@ -15,10 +15,10 @@ Satori is a decentralized data stream network built on Nostr. Neurons (clients) 
                       └───────────┘
 ```
 
-- **Neurons** connect to multiple relays simultaneously
+- **Nodes** connect to multiple relays simultaneously
 - **Relays** store and forward Nostr events (parameterized replaceable)
-- **Central server** hands each neuron its relays (its relay plan), lists the streams it rewards and says how many a neuron predicts (`streams_a_day`, 10: central counts a peer's first 10 predictions a day); the neuron picks that many in an order its own key fixes, the user's own subscriptions first. Neurons also maintain a local relay list
-- All data flows through Nostr: central reads its own streams' values and the neurons' predictions of them from the relays to score them
+- **Central server** hands each node its relays (its relay plan), lists the streams it rewards and says how many a node predicts (`streams_a_day`, 10: central counts a peer's first 10 predictions a day); the node picks that many in an order its own key fixes, the user's own subscriptions first. Nodes also maintain a local relay list
+- All data flows through Nostr: central reads its own streams' values and the nodes' predictions of them from the relays to score them
 
 ## Nostr Event Kinds
 
@@ -150,26 +150,26 @@ you need no central account and no registration, only a Nostr keypair.
    address: central does not dial private ones.
 
 2. **Get it discovered.** Central builds its relay list from the NIP-65 relay
-   lists (kind 10002) that registered neurons publish. On a neuron that
+   lists (kind 10002) that registered nodes publish. On a node that
    predicts, add your relay URL under **Settings > External Relay
-   Connections**: a predicting neuron stays connected to every relay it knows,
+   Connections**: a predicting node stays connected to every relay it knows,
    announces its prediction streams there, and lists them all in its relay list
    (republished daily). Central picks the relay up at its next daily reload
-   (up to 100 relays, ranked by how many neurons list them).
+   (up to 100 relays, ranked by how many nodes list them).
 
 3. **What is measured.** Central keeps one connection to each relay. Time
    counts only while the relay holds at least one Satori stream announcement
-   (kind 34600), and messages count only when written by registered neurons.
+   (kind 34600), and messages count only when written by registered nodes.
 
 4. **How pay is split.** Every relay connected 20 hours or more on a UTC day
    shares that day's relay pool (0.1% of the daily off-chain reward pool)
    equally. Message
    counts are recorded in the public audit (`/api/v1/audit/relays/latest`) but
    do not change the amount today. A relay the latest daily run paid is also
-   handed to neurons (central's relay plan) for as long as it stays healthy.
+   handed to nodes (central's relay plan) for as long as it stays healthy.
 
 5. **Claim.** The address is the Base address of `02 || your pubkey` (the
-   even-y convention). Use the **Key Normalization Tool** on the neuron
+   even-y convention). Use the **Key Normalization Tool** on the node
    Settings page to turn your relay's Nostr private key into the matching key,
    then import it into Satori GO, MetaMask or any Base wallet. Rewards are
    added to the daily Merkle drop, claimable from that address.
@@ -178,7 +178,7 @@ you need no central account and no registration, only a Nostr keypair.
 
 ### Stream Discovery
 
-Neurons discover streams by connecting to relays and querying for kind 34600 (announcement) events. For each discovered stream, the neuron:
+Nodes discover streams by connecting to relays and querying for kind 34600 (announcement) events. For each discovered stream, the node:
 
 1. Fetches the latest observation (kind 34601) from the relay
 2. Checks freshness using `is_likely_active()` — compares observation age to cadence
@@ -206,11 +206,11 @@ Predicting is decoupled from subscribing — you can subscribe without predictin
 ### Central's Streams
 
 Central lists every stream it rewards, each with its cadence (`streams` in
-`/api/v1/peer/relay-config?for=<nostr pubkey>`, once the neuron is in central's
-rollout; null before). The neuron predicts them all by default, as neurons
+`/api/v1/peer/relay-config?for=<nostr pubkey>`, once the node is in central's
+rollout; null before). The node predicts them all by default, as nodes
 predict every stream over HTTP: the hourly pass (`_networkFollowAssigned` in
 `neuron-lite/start.py`) subscribes to and predicts each one. Which it predicts
-is the neuron's choice: a stream the user unsubscribes from stays unsubscribed,
+is the node's choice: a stream the user unsubscribes from stays unsubscribed,
 also after a restart, and the hourly pass does not take it up again. A stream
 that leaves central's list is unsubscribed, and taken up again if it returns.
 
@@ -252,10 +252,10 @@ Streams with no cadence (None or 0) are never considered stale.
 ### Relay Management
 
 Relays come from two sources:
-- **Central server**: the neuron's own list (`/api/v1/peer/relays?for=<nostr pubkey>`): Satori's own relays first, then each relay the latest daily run paid that is healthy now. The neuron holds the first `keep` of them (`/api/v1/peer/relay-config`) that answer.
+- **Central server**: the node's own list (`/api/v1/peer/relays?for=<nostr pubkey>`): Satori's own relays first, then each relay the latest daily run paid that is healthy now. The node holds the first `keep` of them (`/api/v1/peer/relay-config`) that answer.
 - **Local**: user adds relays manually via the UI
 
-Both are merged. The neuron connects to relays as needed for subscriptions and publishing.
+Both are merged. The node connects to relays as needed for subscriptions and publishing.
 
 ## API Endpoints
 

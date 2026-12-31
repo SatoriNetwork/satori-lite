@@ -91,9 +91,9 @@ def setOnchainAlias(private_key: Optional[str], *, own_alias: str, wallet: Optio
     if alias is not None and alias.ethAddress.lower() == own_alias.lower():
         alias = None
     if alias is None and current is None:
-        raise ValueError('The neuron already uses its own alias for the Satori contract.')
+        raise ValueError('The node already uses its own alias for the Satori contract.')
     if alias is not None and current is not None and alias.ethAddress == current.ethAddress:
-        raise ValueError('That is the alias the neuron uses for the Satori contract now.')
+        raise ValueError('That is the alias the node uses for the Satori contract now.')
     if current is not None:
         os.rename(path, _retiredPath(path))
     if alias is None:

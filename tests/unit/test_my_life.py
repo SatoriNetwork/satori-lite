@@ -858,7 +858,7 @@ def test_the_page_puts_a_streams_words_in_as_text_never_as_markup():
 def test_the_page_shows_not_predicted_and_no_value_in_words():
     page = (TEMPLATES / 'my_life.html').read_text()
     html = render(page, an_answer(predicted=False, latest=None, next=None, accuracy={
-        'state': 'not_predicted', 'headline': 'Not scored', 'detail': 'The neuron does not predict this stream.',
+        'state': 'not_predicted', 'headline': 'Not scored', 'detail': 'The node does not predict this stream.',
         'track_record': None}))
     assert 'Not predicted' in html and 'No value yet' in html and 'Not scored' in html
 
@@ -946,7 +946,7 @@ def test_the_page_shows_what_made_the_next_prediction_under_next_prediction(over
 def test_the_page_says_nothing_of_what_made_it_under_a_stream_that_is_not_predicted():
     page = (TEMPLATES / 'my_life.html').read_text()
     shown = render(page, an_answer(predicted=False, latest=None, next=None, made_with=None, accuracy={
-        'state': 'not_predicted', 'headline': 'Not scored', 'detail': 'The neuron does not predict this stream.',
+        'state': 'not_predicted', 'headline': 'Not scored', 'detail': 'The node does not predict this stream.',
         'track_record': None}))
     assert 'Not predicted' in column_of(shown, 'Next prediction') and 'Made with' not in shown
     assert 'ml-note' not in shown

@@ -180,7 +180,7 @@ def test_the_block_says_the_studys_three_sentences_and_the_confirm(browser):
             'On the phone, turn off Settings > Phone data in the Satori app, or uninstall OwnTracks. Without the phone, '
             'New code cuts off every phone set up before.',
             'Every point held here from your phones, as sent, with your place names and daily kilometres.',
-            'Deletes from this neuron your phones\' points, your place names and your daily kilometres. A relay keeps each phone\'s newest point, encrypted so only this neuron and '
+            'Deletes from this node your phones\' points, your place names and your daily kilometres. A relay keeps each phone\'s newest point, encrypted so only this node and '
             'our server can read it: Wipe puts an empty one in its place. Stop first: a phone still sending puts its '
             'next point here and on the relay again.'):
         assert sentence in re.sub(r' ([,.])', r'\1', said).replace('&gt;', '>')
@@ -665,11 +665,11 @@ def test_new_code_asks_first_and_answers_under_its_button(browser, path):
             ('true', made, NEW_CODE_SAID, 'success', 'u'),
             ('true', '({ok: true, json: async () => ({username: "u", cut_off: false})})',
              'The new code is made, but our server did not take it yet, so phones set up before are not cut off. '
-             'This neuron keeps telling it.', 'warning', 'u'),
+             'This node keeps telling it.', 'warning', 'u'),
             ('true', '({ok: false, json: async () => ({error: "The network is not running yet."})})',
              'The network is not running yet.', 'danger', None),
             ('true', 'Promise.reject("gone")',
-             'No answer from the neuron: the new code may not have been made. Press New code again.', 'danger', None)):
+             'No answer from the node: the new code may not have been made. Press New code again.', 'danger', None)):
         script = f'''const asked = [], posted = [], during = [];
             const confirm = (question) => (asked.push(question), {yes});
             const area = {{line: null, replaceChildren(line) {{ this.line = line; }}, scrollIntoView() {{}}}};

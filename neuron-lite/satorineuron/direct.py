@@ -298,7 +298,7 @@ class Direct:
 
     def stop(self):
         for l in list(self._incoming.values()):
-            self._gone(l, 'the neuron stopped')
+            self._gone(l, 'the node stopped')
 
     # -- helpers ----------------------------------------------------------------------------------------------------------
 

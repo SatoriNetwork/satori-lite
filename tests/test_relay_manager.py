@@ -533,7 +533,7 @@ async def test_with_no_public_url_the_list_is_the_connected_relays(neuron, relay
 
 # ── The Settings page says so when a public relay has no advertised host ──
 
-NO_HOST = ('Advertised host / domain is blank, so this neuron does not list your relay by itself. The network may never '
+NO_HOST = ('Advertised host / domain is blank, so this node does not list your relay by itself. The network may never '
            'find it, and a relay it never finds earns nothing. Enter the public IPv4 address or domain of this machine '
            'there, then press Apply relay mode.')
 
@@ -576,7 +576,7 @@ def test_no_other_relay_setting_gets_that_warning():
 def test_the_public_host_field_says_what_leaving_it_blank_does():
     page = _settings_page()
     field = page[page.index('id="relayPublicHostInput"'):page.index('id="relayModeCardPrivate"')]
-    assert 'Left blank, this neuron does not list your relay by itself.' in field
+    assert 'Left blank, this node does not list your relay by itself.' in field
     assert 'The public IPv4 address or domain of this machine' in field     # Central's relay watcher reaches no IPv6
     assert 'Optional' not in field
 
@@ -655,7 +655,7 @@ def test_a_neuron_never_given_the_value_is_left_as_it_was(monkeypatch, neuron_co
 
 
 NOT_A_HOST = ('Relay: SATORI_RELAY_PUBLIC_HOST is "{}", which is not an IP address or a domain name, so no relay was '
-              'turned on. Start the neuron again with SATORI_RELAY_PUBLIC_HOST set to the public IPv4 address or domain '
+              'turned on. Start the node again with SATORI_RELAY_PUBLIC_HOST set to the public IPv4 address or domain '
               'of this machine.')
 
 
