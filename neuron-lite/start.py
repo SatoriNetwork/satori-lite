@@ -1626,45 +1626,43 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         publishing. Returns {(nostr_pubkey, stream_name): (last_obs_time,
         is_active)}.
         """
-        result = {}
-        latest = {}
-        for i, s in enumerate(streams):
-            key = (s.nostr_pubkey, s.stream_name)
-            if i % self.FRESHNESS_BATCH == 0:
-                latest = {}  # the last batch's are let go first
+        # not publishing, until an observation says otherwise
+        result = dict.fromkeys(
+            ((s.nostr_pubkey, s.stream_name) for s in streams), (None, False))
+        for i in range(0, len(streams), self.FRESHNESS_BATCH):
+            batch = streams[i:i + self.FRESHNESS_BATCH]
+            latest = {}  # the last batch's are let go first
+            try:
+                latest = await client.get_last_observation_events(
+                    [(s.nostr_pubkey, s.stream_name) for s in batch])
+            except Exception as e:
+                logging.warning(f'Network: batch freshness check failed: {e}')
+                break
+            for s in batch:
+                key = (s.nostr_pubkey, s.stream_name)
+                event = latest.get(key)
+                if event is None:
+                    continue
+                obs = client.parse_observation_event(event)
+                if obs and obs.observation:
+                    ts = obs.observation.timestamp
+                    try:
+                        if await asyncio.to_thread(
+                                self.networkDB.is_subscribed,
+                                obs.stream_name, obs.nostr_pubkey):
+                            await self._networkProcessObservation(obs)
+                    except Exception:
+                        pass
+                else:
+                    # Paid stream we can't decrypt: header timestamp still works
+                    ts = event.created_at().as_secs()
+                # A relay's streams are anyone's: one whose time or cadence is
+                # not a number is not active, and the others are still looked
+                # at.
                 try:
-                    latest = await client.get_last_observation_events(
-                        [(a.nostr_pubkey, a.stream_name)
-                         for a in streams[i:i + self.FRESHNESS_BATCH]])
-                except Exception as e:
-                    logging.warning(
-                        f'Network: batch freshness check failed: {e}')
-                    result.update({(a.nostr_pubkey, a.stream_name):
-                                   (None, False) for a in streams[i:]})
-                    break
-            event = latest.get(key)
-            if event is None:
-                result[key] = (None, False)
-                continue
-            obs = client.parse_observation_event(event)
-            if obs and obs.observation:
-                ts = obs.observation.timestamp
-                try:
-                    if await asyncio.to_thread(
-                            self.networkDB.is_subscribed,
-                            obs.stream_name, obs.nostr_pubkey):
-                        await self._networkProcessObservation(obs)
+                    result[key] = (ts, s.is_likely_active(ts))
                 except Exception:
                     pass
-            else:
-                # Paid stream we can't decrypt: header timestamp still works
-                ts = event.created_at().as_secs()
-            # A relay's streams are anyone's: one whose time or cadence is not
-            # a number is not active, and the others are still looked at.
-            try:
-                result[key] = (ts, s.is_likely_active(ts))
-            except Exception:
-                result[key] = (None, False)
         return result
 
     # ── Central's other streams as inputs ────────────────────────────────
