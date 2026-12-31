@@ -249,7 +249,7 @@ After that, restart here uses ${here},
 not what was saved in ${from}.
 EOF
         fi
-        echo "The old container is kept as ${kept}. Do not remove it until your neuron runs with your wallet."
+        echo "The old container is kept as ${kept}. Do not remove it until your node runs with your wallet."
         exit 1
     fi
 
@@ -268,7 +268,7 @@ EOF
     esac
 
     echo "Error: container ${CONTAINER_NAME} keeps its wallet in ${there}, not in ${here}."
-    echo "Restarting from this folder would start the neuron on a different wallet, so nothing was changed."
+    echo "Restarting from this folder would start the node on a different wallet, so nothing was changed."
     from="${there%/${INSTANCE}/wallet}"
     if [ "$from" != "$there" ] && has_keys "$there"; then
         echo "To restart with the same wallet, run restart from its folder:"
@@ -282,7 +282,7 @@ To go on from this folder on purpose and keep the old container, run:
   cd $(quote "$(pwd)") && ${again}
 EOF
     if has_keys "$here"; then
-        echo "That starts the neuron with the wallet in ${here}."
+        echo "That starts the node with the wallet in ${here}."
     else
         echo "That makes a new, empty wallet, because ${here} has no keys."
     fi
@@ -313,7 +313,7 @@ create_container() {
     resolve_auto_update
     resolve_ui_bind
     if ! has_keys "${DATA_DIR}/wallet"; then
-        echo "Note: ${DATA_DIR}/wallet has no keys, so a new wallet will be made there. If you had a neuron before, its keys are in the folder it ran from."
+        echo "Note: ${DATA_DIR}/wallet has no keys, so a new wallet will be made there. If you had a node before, its keys are in the folder it ran from."
     fi
 
     # Pull image only when not in local mode
@@ -373,7 +373,7 @@ create_container() {
 
 # Help
 if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
-    echo "Satori Neuron"
+    echo "Satori Node"
     echo ""
     echo "Usage: satori [local] [instance] [command]"
     echo ""
@@ -406,9 +406,9 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo ""
     echo "Commands:"
     echo "  (none)      Enter interactive CLI"
-    echo "  start       Start the neuron container"
-    echo "  stop        Stop the neuron container"
-    echo "  restart     Pull the latest image and recreate the neuron container"
+    echo "  start       Start the node container"
+    echo "  stop        Stop the node container"
+    echo "  restart     Pull the latest image and recreate the node container"
     echo "  logs        Show container logs"
     echo "  status      Show container status"
     echo "  relay-key   Show the address the relay is paid at, and its private key"
@@ -434,21 +434,21 @@ case "$1" in
     start)
         check_start
         docker start $CONTAINER_NAME
-        echo "Satori neuron ${INSTANCE} started (port ${PORT})"
+        echo "Satori node ${INSTANCE} started (port ${PORT})"
         ;;
     stop)
         docker stop $CONTAINER_NAME 2>/dev/null
-        echo "Satori neuron ${INSTANCE} stopped"
+        echo "Satori node ${INSTANCE} stopped"
         ;;
     restart)
         check_wallet
-        echo "Restarting Satori neuron ${INSTANCE}..."
+        echo "Restarting Satori node ${INSTANCE}..."
         # Stop and remove container
         docker stop $CONTAINER_NAME 2>/dev/null
         docker rm $CONTAINER_NAME 2>/dev/null
         # Create fresh container with latest image
         create_container
-        echo "Satori neuron ${INSTANCE} restarted with latest image (port ${PORT})"
+        echo "Satori node ${INSTANCE} restarted with latest image (port ${PORT})"
         ;;
     logs)
         docker logs $CONTAINER_NAME --tail 100 -f
@@ -458,17 +458,17 @@ case "$1" in
         ;;
     status)
         if docker ps --format '{{.Names}}' | grep -q "^${CONTAINER_NAME}$"; then
-            echo "Satori neuron ${INSTANCE} is running (port ${PORT})"
+            echo "Satori node ${INSTANCE} is running (port ${PORT})"
             docker ps --filter "name=$CONTAINER_NAME" --format "Container: {{.Names}}\nStatus: {{.Status}}\nCreated: {{.CreatedAt}}"
         else
-            echo "Satori neuron ${INSTANCE} is not running"
+            echo "Satori node ${INSTANCE} is not running"
         fi
         ;;
     "")
         # Default: enter CLI
         if ! docker ps --format '{{.Names}}' | grep -q "^${CONTAINER_NAME}$"; then
             check_start
-            echo "Satori neuron ${INSTANCE} is not running. Starting on port ${PORT}..."
+            echo "Satori node ${INSTANCE} is not running. Starting on port ${PORT}..."
             # Try to start existing container, or create new one
             if ! docker start $CONTAINER_NAME 2>/dev/null; then
                 echo "Container not found. Creating..."

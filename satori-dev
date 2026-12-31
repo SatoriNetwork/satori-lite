@@ -80,9 +80,9 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo ""
     echo "Commands:"
     echo "  (none)      Enter interactive CLI"
-    echo "  start       Start the neuron container"
-    echo "  stop        Stop the neuron container"
-    echo "  restart     Restart the neuron container"
+    echo "  start       Start the node container"
+    echo "  stop        Stop the node container"
+    echo "  restart     Restart the node container"
     echo "  watch       Hot-reload: restart on Python file changes (requires fswatch)"
     echo "  logs        Show container logs"
     echo "  status      Show container status"
@@ -115,21 +115,21 @@ fi
 case "$COMMAND" in
     start)
         docker start $CONTAINER_NAME
-        echo "Satori neuron started"
+        echo "Satori node started"
         ;;
     stop)
         docker stop $CONTAINER_NAME 2>/dev/null
         docker rm $CONTAINER_NAME 2>/dev/null
-        echo "Satori neuron stopped and removed"
+        echo "Satori node stopped and removed"
         ;;
     restart)
-        echo "Restarting Satori neuron..."
+        echo "Restarting Satori node..."
         # Stop and remove container
         docker stop $CONTAINER_NAME 2>/dev/null
         docker rm $CONTAINER_NAME 2>/dev/null
         # Create fresh container
         create_container
-        echo "Satori neuron restarted"
+        echo "Satori node restarted"
         ;;
     watch)
         echo "Watching Python source files for changes (restart on save)..."
@@ -175,16 +175,16 @@ case "$COMMAND" in
         ;;
     status)
         if docker ps --format '{{.Names}}' | grep -q "^${CONTAINER_NAME}$"; then
-            echo "Satori neuron is running"
+            echo "Satori node is running"
             docker ps --filter "name=$CONTAINER_NAME" --format "Container: {{.Names}}\nStatus: {{.Status}}\nCreated: {{.CreatedAt}}"
         else
-            echo "Satori neuron is not running"
+            echo "Satori node is not running"
         fi
         ;;
     "")
         # Default: enter CLI
         if ! docker ps --format '{{.Names}}' | grep -q "^${CONTAINER_NAME}$"; then
-            echo "Satori neuron is not running. Starting..."
+            echo "Satori node is not running. Starting..."
             # Try to start existing container, or create new one
             if ! docker start $CONTAINER_NAME 2>/dev/null; then
                 echo "Container not found. Creating..."

@@ -342,7 +342,7 @@ class NeuronCLI:
             shown = [(None, address)]
             onchain = self.wallet_manager.onchainAlias
             if onchain and onchain.ethAddress != address:
-                shown = [("This neuron's alias", address),
+                shown = [("This node's alias", address),
                          ("Satori contract's alias", onchain.ethAddress)]
         except Exception as e:
             return f"Error reading the alias: {e}"
@@ -401,7 +401,7 @@ class NeuronCLI:
         user_input = user_input.strip()
 
         if user_input == "/help":
-            return """Satori Neuron CLI - Available Commands
+            return """Satori Node CLI - Available Commands
 
 Wallet & Alias:
   /balance       - Show the wallet's or the alias's balance (interactive menu)
@@ -455,7 +455,7 @@ System:
         elif user_input == "/clear":
             # ANSI escape code to clear screen and move cursor to top
             console_write("\033[2J\033[H")
-            return "Satori Neuron CLI. Type /help for commands."
+            return "Satori Node CLI. Type /help for commands."
 
         elif user_input in ("/exit", "/quit"):
             return "EXIT_CLI"
@@ -491,7 +491,7 @@ System:
         console_print("     @@@@@@@@@@@@@@@@@@@@")
         console_print("        @@@@@@@@@@@@@@")
         console_print()
-        console_print(f"    Satori Neuron CLI - {VERSION}")
+        console_print(f"    Satori Node CLI - {VERSION}")
         console_print()
 
         options = [
@@ -530,7 +530,7 @@ System:
         console_print("        @@@@@@@@@@@@@@")
         from satorineuron import VERSION
         console_print()
-        console_print("    Satori Neuron CLI")
+        console_print("    Satori Node CLI")
         console_print(f"    Wallet Manager - {VERSION}")
         console_print()
 

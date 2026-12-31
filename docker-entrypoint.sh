@@ -15,11 +15,11 @@ shutdown() {
 trap shutdown SIGTERM SIGINT
 
 # Start the neuron in the background
-echo "Starting Satori Neuron..."
+echo "Starting Satori Node..."
 cd /Satori/Neuron
 python start.py &
 NEURON_PID=$!
-echo "Neuron started with PID $NEURON_PID"
+echo "Node started with PID $NEURON_PID"
 
 # Wait a moment for neuron to initialize
 sleep 2

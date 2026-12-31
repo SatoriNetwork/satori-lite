@@ -105,14 +105,14 @@ if docker ps -a --format '{{.Names}}' | grep -qx satori-1; then
     if [ -z "$WALLET_THERE" ]; then
         MOUNTED="$(wallet_of satori-1)" || fail "could not look at container 'satori-1', so nothing was changed."
         if [ -n "$MOUNTED" ]; then
-            fail "the neuron in container 'satori-1' keeps its wallet in $MOUNTED, mounted another way than this script does, not in $DATA/wallet.
+            fail "the node in container 'satori-1' keeps its wallet in $MOUNTED, mounted another way than this script does, not in $DATA/wallet.
 Going on would restart it with a different wallet, so nothing was changed."
         fi
         KEPT="satori-1-old-$(date +%Y%m%d%H%M%S)"
         TO="$DATA/wallet"
         is_free "$TO" || TO="$DATA/wallet-from-$KEPT"
         echo ""
-        echo "Error: the neuron in container 'satori-1' keeps its wallet in the container itself, not in $DATA/wallet."
+        echo "Error: the node in container 'satori-1' keeps its wallet in the container itself, not in $DATA/wallet."
         echo "Going on would remove that container and its wallet, so nothing was changed."
         if [ "$TO" = "$DATA/wallet" ]; then
             echo "To copy the wallet out and keep the old container, run:"
@@ -128,11 +128,11 @@ Going on would restart it with a different wallet, so nothing was changed."
 Then run this script again.
 EOF
         [ "$TO" = "$DATA/wallet" ] || echo "It will use $DATA/wallet, not what was saved in $TO."
-        echo "The old container is kept as $KEPT. Do not remove it until your neuron runs with your wallet."
+        echo "The old container is kept as $KEPT. Do not remove it until your node runs with your wallet."
         exit 1
     fi
     if [ "$WALLET_THERE" != "$WALLET_HERE" ]; then
-        fail "the neuron in container 'satori-1' keeps its wallet in $WALLET_THERE, not in $DATA/wallet.
+        fail "the node in container 'satori-1' keeps its wallet in $WALLET_THERE, not in $DATA/wallet.
 Going on would restart it with a new, empty wallet, so nothing was changed.
 If you run ./satori or satori.bat from a copy of the repository, update that copy (git pull) and run its restart there.
 To install the satori command for that folder instead, run this script again with SATORI_HOME set to the folder that holds 1/."
@@ -294,7 +294,7 @@ KEEP=""
 
 # Rescue a neuron from an older install: its wallet lives inside the container
 if docker ps -a --format '{{.Names}}' | grep -qx "$LEGACY"; then
-    echo "Found a neuron from an older install (container '$LEGACY')."
+    echo "Found a node from an older install (container '$LEGACY')."
     if has_keys "$DATA/wallet"; then
         echo "  $DATA/wallet already has keys; not copying over them."
     else
@@ -324,7 +324,7 @@ if docker ps -a --format '{{.Names}}' | grep -qx "$LEGACY"; then
     case $? in
         0)
             echo "  Its wallet is the same as the one in $DATA/wallet."
-            echo "  Once your neuron is running with your wallet, you can remove it: docker rm $OLD_NAME" ;;
+            echo "  Once your node is running with your wallet, you can remove it: docker rm $OLD_NAME" ;;
         1) KEEP="The wallet folder in the old container '$OLD_NAME' has files that are missing from $DATA/wallet or differ there. Keep it: do not remove it." ;;
         *) KEEP="No wallet in '$OLD_NAME' could be compared with $DATA/wallet. Keep it: do not remove it." ;;
     esac
@@ -332,9 +332,9 @@ if docker ps -a --format '{{.Names}}' | grep -qx "$LEGACY"; then
 fi
 
 # Start the neuron (pulls the latest image)
-echo "Starting the Satori neuron..."
+echo "Starting the Satori node..."
 cd "$SATORI_HOME" || fail "could not open $SATORI_HOME"
-"$INSTALL_DIR/satori" restart || fail "the neuron did not start. Your files are in $DATA."
+"$INSTALL_DIR/satori" restart || fail "the node did not start. Your files are in $DATA."
 
 echo ""
 echo "Satori installed. Your wallet and data are in: $DATA"

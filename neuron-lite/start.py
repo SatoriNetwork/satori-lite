@@ -4475,7 +4475,7 @@ def getStart() -> Union[StartupDag, None]:
 
 
 if __name__ == "__main__":
-    logging.info("Starting Satori Neuron", color="green")
+    logging.info("Starting Satori Node", color="green")
 
     # Web UI will be started after initialization completes
     # (called from start() or startWorker() methods after reward address sync)
