@@ -122,6 +122,22 @@ async def test_frames_keep_their_order(made, dial):
     assert ch.sent == [str(i) for i in range(300)]
 
 
+async def test_a_message_passes_says_false_to_is_not_sent_to_the_socket(made, dial):
+    asked = []
+
+    def passes(message):
+        asked.append(message)
+        return message != 'no'
+    ws = await link(await made(passes=passes), dial)
+    [ch] = dial.channels
+    for message in ('one', 'no', b'bytes', 'two'):
+        ch.emit('message', message)
+    assert [await asyncio.wait_for(ws.recv(), 5) for _ in range(2)] == ['one', 'two']
+    await ws.send('no')  # what the socket sends is not asked of it
+    await until(lambda: ch.sent == ['no'])
+    assert asked == ['one', 'no', 'two']
+
+
 async def test_only_text_crosses_in_either_direction(made, dial):
     """NIP-01 is text. A binary frame from the channel is not sent on, one from the socket not sent to the channel; the link stays."""
     ws = await link(await made(), dial)

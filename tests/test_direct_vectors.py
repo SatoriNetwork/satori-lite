@@ -71,7 +71,7 @@ class TestAFollowRefreshWhileALinkOpens:
 import time  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
-from satorilib.satori_nostr import SatoriNostr, SatoriNostrConfig  # noqa: E402
+from satorilib.satori_nostr import LinkFrames, SatoriNostr, SatoriNostrConfig  # noqa: E402
 from satorineuron import direct  # noqa: E402
 from satorineuron.direct_bridge import Bridge  # noqa: E402
 
@@ -125,7 +125,8 @@ async def real(peers, strfry):
             publisher.limits = limits
         sent = publisher.sentBy.setdefault(follower.key.pubkey, [])
         fromRelay = publisher.fromRelayBy.setdefault(follower.key.pubkey, [])
-        bridge = await Bridge.open(publisher.key.pubkey, follower.dial)
+        frames = LinkFrames('test')
+        bridge = await Bridge.open(publisher.key.pubkey, follower.dial, passes=frames)
         client = SatoriNostr(SatoriNostrConfig(keys=follower.key.secret, relay_urls=[bridge.url], follow_public=False))
         heard = []
 
@@ -133,7 +134,7 @@ async def real(peers, strfry):
             async for o in client.observations():
                 heard.append(o)
         r = SimpleNamespace(follower=follower, publisher=publisher, bridge=bridge, client=client, heard=heard, sent=sent, fromRelay=fromRelay,
-                            task=None)
+                            frames=frames, task=None)
 
         async def go():
             await client.start()
@@ -165,6 +166,51 @@ def names(frames, ids=None):
 def follows(strfry):
     """The relay's ids of the REQs that follow streams (the personal one asks for `#p`, these for `#d`)."""
     return [q[1] for q in strfry.reqs() if '#d' in q[2]]
+
+
+class TestWhatTheLinksRulePasses:
+    """A follower's bridge passes its client what an honest link sends and nothing else (satorilib's LinkFrames)."""
+
+    async def signed(self, r, value, tags=()):
+        """An observation of stream `a` with `value` and `tags` beside ours, signed by the publisher, its text not escaped."""
+        e = direct.signEvent({'created_at': AT, 'kind': direct.KIND_DATASTREAM_DATA,
+                              'tags': [['d', 'a'], ['stream', 'a'], ['seq', '1'], ['satori', 'observation'], *tags],
+                              'content': json.dumps({'stream_name': 'a', 'timestamp': AT, 'value': value, 'seq_num': 1},
+                                                    ensure_ascii=False)}, r.publisher.key.secret)
+        r.publisher.record(e)
+        await r.go()
+        await r.client.set_followed_streams([(r.publisher.key.pubkey, 'a')])
+        return e
+
+    async def test_an_event_of_non_ascii_near_the_readers_24_kib_comes_whole(self, real, strfry):
+        r = await real(relay=lambda: None)
+        e = await self.signed(r, 'é' * 11_800)
+        assert 23 * 1024 < len(json.dumps(e, separators=(',', ':'), ensure_ascii=False).encode()) <= 24 * 1024
+
+        await until(lambda: r.heard, seconds=10)
+
+        assert [o.observation.value for o in r.heard] == ['é' * 11_800] and r.frames.dropped == 0
+
+    async def test_an_event_whose_tags_hold_more_values_than_ours_ever_do_does_not_reach_the_client(self, real, strfry):
+        r = await real(relay=lambda: None)
+        await self.signed(r, 'x', tags=[['t'] * 121])  # 129 in all
+
+        await until(lambda: r.frames.dropped == 1, seconds=10)
+        await until(lambda: says(r, 'EOSE'))
+        await asyncio.sleep(0.3)
+
+        assert r.heard == []
+
+    async def test_a_subscription_id_holding_half_a_surrogate_pair_is_answered(self, peers, strfry):
+        follower, publisher = peers.party(), peers.party()
+        channel = await follower.dial(publisher.key.pubkey)
+        got = []
+        channel.on('message', got.append)
+
+        channel.send(json.dumps(['REQ', 'f\ud800', {'kinds': [34601]}]))
+
+        await until(lambda: got, seconds=10)
+        assert [json.loads(m) for m in got] == [['EOSE', 'f\ud800']]
 
 
 class TestThePersonalFilter:

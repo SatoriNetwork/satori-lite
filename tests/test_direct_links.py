@@ -645,9 +645,35 @@ class TestOpen:
         assert client.config.relay_urls == [link.bridge.url]
         assert client.config.keys == neuron._networkSecretHex
         assert client.config.follow_public is False and client.config.direct is False
-        assert client.config.link is True  # satorilib holds half as much of a link's unread
+        assert client.config.link is True  # satorilib holds a quarter as much of a link's unread
         assert link.label == link_label(pub(1)) and link.label.startswith('webrtc:npub1')
         assert link.task is not None and not link.task.done()
+
+    async def test_what_no_honest_link_sends_does_not_reach_the_links_client_and_is_told(self, neuron, dialer, caplog):
+        class Channel(Emitter):
+            def send(self, data):
+                pass
+
+            def close(self):
+                pass
+        channel = Channel()
+        neuron._direct.dial = mock.AsyncMock(return_value=channel)
+        follow(neuron, pub(1), 'a')
+        neuron._networkClients = {'ws://a': relay(pub(1))}
+        await dial_pass(neuron)
+        link = neuron._networkLinks[pub(1)]
+        said = f'direct link {link.label}: dropped 1 frames no honest link sends '
+
+        async with connect(link.bridge.url) as ws:  # as the link's client dials it
+            await until(lambda: link.bridge.state == 'open')
+            for message in ('["EVENT","f",[]]', '["EVENT","f",[]]', '["EOSE","f"]'):
+                channel.emit('message', message)
+            assert await asyncio.wait_for(ws.recv(), 3) == '["EOSE","f"]'
+        assert [m for m in caplog.messages if m.startswith(said)] == [said + '(1 in all)']
+
+        await neuron._networkLinkEnd(pub(1))
+
+        assert [m for m in caplog.messages if m.startswith(said)] == [said + '(1 in all)', said + '(2 in all)']
 
     async def test_it_follows_only_its_publishers_streams(self, neuron, dialer):
         follow(neuron, pub(1), 'a', 'b')
@@ -911,7 +937,7 @@ class TestClose:
         caplog.set_level(logging.DEBUG)
         stop = mock.AsyncMock(side_effect=RuntimeError('Client is not running'))
         bridge = mock.Mock(close=mock.AsyncMock())
-        neuron._networkLinks = {pub(1): SimpleNamespace(client=mock.Mock(stop=stop), bridge=bridge, task=None, label=link_label(pub(1)))}
+        neuron._networkLinks = {pub(1): SimpleNamespace(client=mock.Mock(stop=stop), bridge=bridge, frames=mock.Mock(), task=None, label=link_label(pub(1)))}
         await neuron._networkLinkEnd(pub(1))
         bridge.close.assert_awaited_once_with()
         [line] = [r for r in caplog.records if 'Client is not running' in r.getMessage()]
@@ -1276,7 +1302,7 @@ class TestNotARelay:
 
     async def test_sending_the_relay_list_the_connected_list_and_the_prune_never_touch_a_link(self, neuron):
         client = mock.Mock()   # any call on it is noted
-        neuron._networkLinks = {pub(1): SimpleNamespace(client=client, bridge=mock.Mock(), task=None, label=link_label(pub(1)))}
+        neuron._networkLinks = {pub(1): SimpleNamespace(client=client, bridge=mock.Mock(), frames=mock.Mock(), task=None, label=link_label(pub(1)))}
         kept, other = relay(), relay()
         for c in (kept, other):
             c.is_connected = mock.AsyncMock(return_value=True)
@@ -1328,12 +1354,12 @@ class TestTheLoop:
     async def test_the_loop_starts_with_no_links_and_ends_closing_every_one_and_stopping_the_direct(self, neuron):
         calls = []
         loop_of(neuron, calls)
-        stale = SimpleNamespace(client=mock.Mock(), bridge=mock.Mock(), task=None, label=link_label(pub(9)))
+        stale = SimpleNamespace(client=mock.Mock(), bridge=mock.Mock(), frames=mock.Mock(), task=None, label=link_label(pub(9)))
         neuron._networkLinks = {pub(9): stale}
 
         def link():
             task = asyncio.ensure_future(asyncio.Event().wait())
-            c = SimpleNamespace(client=mock.Mock(stop=mock.AsyncMock()), bridge=mock.Mock(close=mock.AsyncMock()), task=task,
+            c = SimpleNamespace(client=mock.Mock(stop=mock.AsyncMock()), bridge=mock.Mock(close=mock.AsyncMock()), frames=mock.Mock(), task=task,
                                 label=link_label(pub(1)))
             return c
         made = [link(), link()]
@@ -1362,7 +1388,8 @@ class TestTheLoop:
         async def dial_pass_(ConfigClass):
             neuron._networkLinks = {pub(1): SimpleNamespace(
                 client=mock.Mock(stop=mock.AsyncMock(side_effect=RuntimeError('Client is not running'))),
-                bridge=mock.Mock(close=mock.AsyncMock(side_effect=OSError('gone'))), task=None, label=link_label(pub(1)))}
+                bridge=mock.Mock(close=mock.AsyncMock(side_effect=OSError('gone'))), frames=mock.Mock(), task=None,
+                label=link_label(pub(1)))}
             calls.append('_networkDirectPass')
         neuron._networkDirectPass = dial_pass_
         task = await one_pass(neuron, calls)

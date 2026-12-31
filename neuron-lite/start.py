@@ -1059,18 +1059,21 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
     async def _networkLinkOpen(self, provider: str, ConfigClass):
         """A link to a publisher: its loopback socket, a client on it following
         this publisher's streams, and the listener that takes what it delivers."""
-        from satorilib.satori_nostr import SatoriNostr
+        from satorilib.satori_nostr import LinkFrames, SatoriNostr
         from satorineuron.direct import link_label
         from satorineuron.direct_bridge import Bridge
         link = SimpleNamespace(
             provider=provider, label=link_label(provider), bridge=None, client=None, task=None, wasUp=False)
+        # what the peer sends that no honest link would is not given to the client
+        link.frames = LinkFrames(link.label)
         try:
             # In the table before the client starts: its drop may come from then on.
             link.bridge = await Bridge.open(
                 provider, self._direct.dial,
                 onDrop=lambda: self._networkLinkDropped(provider),
                 onOpen=lambda: self._networkLinkUp(link),
-                onEnd=lambda why: self._networkLinkDown(link, why))
+                onEnd=lambda why: self._networkLinkDown(link, why),
+                passes=link.frames)
             self._networkLinks[provider] = link
             link.client = SatoriNostr(ConfigClass(
                 keys=self._networkSecretHex,
@@ -1136,6 +1139,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 await close()
             except Exception as e:
                 logging.debug(f'Network: direct link to {link.label}: closing a part of it failed: {e}')
+        link.frames.end()  # says what was not passed and no warning has yet
 
     def _networkRelayLock(self, relay_url: str) -> asyncio.Lock:
         """Held while a relay's client is made or stopped: two connects at once

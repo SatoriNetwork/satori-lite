@@ -7,6 +7,7 @@ an open channel with `.on('message' | 'close')`, `.send(str)` and `.close()`.
 
 - Each socket on the right path makes ONE dial of the peer; on any other path it is closed and nothing is dialled.
 - Its text frames go to the channel and the channel's text messages to it, in order. Nothing else crosses.
+- `passes(message)`, when given, is asked of each of the channel's text messages: one it says False to is not sent to the socket.
 - The channel closing closes the socket; the socket closing closes the channel.
 - One link at a time: a new socket ends the earlier one (nostr-sdk dials again while the old end may still think it is up).
 - A dial that fails closes its socket and counts. `maxFails` in a row, with no link opened between, call `onDrop()` (once for the
@@ -46,10 +47,11 @@ PREFIX = '/webrtc/'
 class Bridge:
     """One link's loopback socket. Made by `await Bridge.open(peer, dial, ...)`; its `url` is what a nostr client is given."""
 
-    def __init__(self, peer, dial, onDrop=None, onOpen=None, onEnd=None, maxFails=3):
+    def __init__(self, peer, dial, onDrop=None, onOpen=None, onEnd=None, maxFails=3, passes=None):
         self.peer = peer
         self.url = None
         self._dial, self._onDrop, self._onOpen, self._onEnd, self._maxFails = dial, onDrop, onOpen, onEnd, maxFails
+        self._passes = passes
         self._fails = 0
         self._closing = False
         self._server = None
@@ -58,8 +60,8 @@ class Bridge:
         self._piping = None  # the handler whose channel is open and carrying frames
 
     @classmethod
-    async def open(cls, peer, dial, onDrop=None, onOpen=None, onEnd=None, maxFails=3):
-        bridge = cls(peer, dial, onDrop, onOpen, onEnd, maxFails)
+    async def open(cls, peer, dial, onDrop=None, onOpen=None, onEnd=None, maxFails=3, passes=None):
+        bridge = cls(peer, dial, onDrop, onOpen, onEnd, maxFails, passes)
         # Loopback needs no keepalive (a loop busy for 20 s must not read as a dead link) and no compression.
         bridge._server = await serve(bridge._handle, '127.0.0.1', 0, ping_interval=None, compression=None, logger=wsLog)
         bridge.url = f'ws://127.0.0.1:{bridge._server.sockets[0].getsockname()[1]}{PREFIX}{peer}'
@@ -123,7 +125,11 @@ class Bridge:
         """Frames both ways until either end closes, and which one it was first (`onEnd`'s why). The channel's side goes through a
         queue: its events are plain calls, and the frames must reach the socket in the order they came."""
         out = asyncio.Queue()
-        channel.on('message', lambda data: out.put_nowait(data) if isinstance(data, str) else None)
+
+        def fromChannel(data):
+            if isinstance(data, str) and (self._passes is None or self._passes(data)):
+                out.put_nowait(data)
+        channel.on('message', fromChannel)
         channel.on('close', lambda *_: out.put_nowait(None))
 
         async def toSocket():
