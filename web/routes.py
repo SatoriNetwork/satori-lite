@@ -58,7 +58,8 @@ from flask import (
     flash,
     jsonify,
     current_app,
-    send_file
+    send_file,
+    Response
 )
 
 logger = logging.getLogger(__name__)
@@ -153,6 +154,25 @@ def _is_ingest_stream(startup, provider_pubkey: str) -> bool:
     from satorineuron import ingest
     key = ingest.ingest_pubkey(startup.networkDB)
     return bool(key) and provider_pubkey == key
+
+
+def _streams_reply(head: dict, rows):
+    """jsonify({**head, 'streams': list(rows)}), written as it is sent: a row
+    is made and serialized when its turn comes."""
+    dumps = current_app.json.dumps
+
+    def pieces():
+        # head's brace is left open for the rows
+        piece = dumps(head, separators=(',', ':'))[:-1] + ',"streams":['
+        comma = ''
+        for row in rows:
+            piece += comma + dumps(row, separators=(',', ':'))
+            comma = ','
+            if len(piece) >= 64 * 1024:
+                yield piece
+                piece = ''
+        yield piece + ']}\n'
+    return Response(pieces(), mimetype='application/json')
 
 
 def _is_central_stream(startup, provider_pubkey: str) -> bool:
@@ -2758,8 +2778,8 @@ def register_routes(app):
             for p in startup.networkDB.get_active_publications()
         }
         my_pubkey = getattr(startup, 'nostrPubkey', None)
-        streams = []
-        for s in startup.networkStreams:
+
+        def row(s):
             s_copy = dict(s)
             s_copy['subscribed'] = startup.networkDB.is_subscribed(
                 s['stream_name'], s['nostr_pubkey'])
@@ -2770,14 +2790,16 @@ def register_routes(app):
                 s_copy['central'] and s_copy['subscribed']
                 and startup.networkDB.is_predicting(
                     s['stream_name'], s['nostr_pubkey']))
-            streams.append(s_copy)
-        return jsonify({
+            return s_copy
+
+        # `discovering` is read before the list: once it says a run is over,
+        # the list and `cut` are that run's.
+        return _streams_reply({
             'connected': connected,
             'discovering': bool(getattr(startup, '_networkDiscovering', False)),
             'cut': list(getattr(startup, 'networkDiscoveryCut', [])),
-            'streams': streams,
             'satori_network': _satori_network_summary(startup),
-        })
+        }, map(row, startup.networkStreams))
 
     @app.route('/api/network/streams/relay', methods=['GET'])
     @login_required
@@ -2794,11 +2816,14 @@ def register_routes(app):
             p['stream_name']
             for p in startup.networkDB.get_active_publications()
         }
-        for s in streams:
+
+        def row(s):
             s['subscribed'] = startup.networkDB.is_subscribed(
                 s['stream_name'], s['nostr_pubkey'])
             s['is_mine'] = s['stream_name'] in my_pub_names
-        return jsonify({'streams': streams, 'cut': cut})
+            return s
+
+        return _streams_reply({'cut': cut}, map(row, streams))
 
     @app.route('/api/network/subscribe', methods=['POST'])
     @login_required

@@ -1,4 +1,6 @@
-"""The routes that serve discovered streams say when a list is cut short."""
+"""The routes that serve discovered streams: they say when a list is cut short,
+and send it a piece at a time."""
+import json
 from types import SimpleNamespace
 from unittest import mock
 
@@ -43,3 +45,51 @@ def test_one_relays_list_says_whether_it_is_cut(client, neuron, cut):
     body = got.get_json()
     assert (got.status_code, body['cut'], [s['name'] for s in body['streams']]
             ) == (200, cut, ['Gold'])
+
+
+LIST, ONE_RELAY = ('/api/network/streams',
+                   '/api/network/streams/relay?url=wss://relay.example')
+
+
+def _discovered(neuron, count):
+    """That many streams of 1 KB, on both routes; every ask of the DB about
+    one is noted."""
+    rows = [{**GOLD, 'stream_name': f's{i}', 'description': 'x' * 1000}
+            for i in range(count)]
+    neuron.networkStreams = rows
+    neuron.discoverRelaySync = lambda url: (rows, False)
+    asked = []
+    is_subscribed = neuron.networkDB.is_subscribed
+    neuron.networkDB.is_subscribed = lambda name, pubkey: (
+        asked.append(name) or is_subscribed(name, pubkey))
+    return asked
+
+
+@pytest.mark.parametrize('path', [LIST, ONE_RELAY])
+def test_a_long_list_is_made_and_sent_a_piece_at_a_time(client, neuron, path):
+    """Rows are made and sent as the reply is read."""
+    asked = _discovered(neuron, 500)
+
+    got = client.get(path, buffered=False)
+    pieces = got.iter_encoded()
+    first = next(pieces)
+
+    assert len(first) < 70_000 and len(asked) < 100
+    body = json.loads(first + b''.join(pieces))
+    assert [s['stream_name'] for s in body['streams']] == [
+        f's{i}' for i in range(500)]
+    assert len(asked) == 500
+
+
+@pytest.mark.parametrize('count', [0, 1, 200])
+@pytest.mark.parametrize('path', [LIST, ONE_RELAY])
+def test_the_body_is_what_jsonify_gives(client, neuron, path, count):
+    _discovered(neuron, count)
+
+    got = client.get(path)
+
+    body = got.get_json()
+    assert got.data == client.application.json.response(body).get_data()
+    assert [s['subscribed'] for s in body['streams']] == [False] * count
+    assert set(body) == ({'connected', 'cut', 'discovering', 'satori_network',
+                          'streams'} if path == LIST else {'cut', 'streams'})
