@@ -21,6 +21,7 @@ import unittest.mock as mock
 
 import pytest
 
+from satorilib.satori_nostr import DiscoveryCut
 from satorilib.satori_nostr.models import (
     DatastreamMetadata, DatastreamObservation, InboundObservation)
 from satorineuron.network_db import NetworkDB
@@ -969,3 +970,49 @@ class TestHuntOnARelayBeingTaken:
         asyncio.run(harness._networkReconcile(mock_config_class()))
         harness._networkConnect.assert_awaited()
         harness._networkDisconnect.assert_not_called()
+
+
+# ── A discovery cut short ────────────────────────────────────────────
+
+class TestDiscoveryCutShort:
+    """A relay with more than a discovery may hold: what it listed is shown,
+    and the relay is told of as cut short, never read as the whole."""
+
+    @pytest.fixture
+    def neuron(self, harness):
+        """Two relays: 'ws://whole' lists all it has, 'ws://part' is cut."""
+        whole = make_mock_client([make_metadata('gold')])
+        part = make_mock_client()
+        part.discover_datastreams.side_effect = DiscoveryCut(
+            'ws://part', [make_metadata('oil'), make_metadata('oil_pred')])
+        clients = {'ws://whole': whole, 'ws://part': part}
+
+        async def connect(relay_url, ConfigClass):
+            return clients[relay_url]
+
+        harness._networkConnect = connect
+        harness._networkDisconnect = mock.AsyncMock()
+        harness.server.getRelays.return_value = [
+            {'relay_url': url} for url in clients]
+        return harness
+
+    def test_a_run_lists_what_was_read_and_names_the_relay_cut(self, neuron):
+        asyncio.run(neuron._networkDiscover(mock_config_class()))
+        assert [(s['stream_name'], s['relay_url'])
+                for s in neuron.networkStreams] == [
+                    ('gold', 'ws://whole'), ('oil', 'ws://part')]
+        assert neuron.networkDiscoveryCut == ['ws://part']
+
+    def test_a_later_whole_run_names_none(self, neuron):
+        neuron.networkDiscoveryCut = ['ws://part']
+        neuron.server.getRelays.return_value = [{'relay_url': 'ws://whole'}]
+        asyncio.run(neuron._networkDiscover(mock_config_class()))
+        assert neuron.networkDiscoveryCut == []
+
+    @pytest.mark.parametrize('relay_url, names, cut', [
+        ('ws://part', ['oil'], True), ('ws://whole', ['gold'], False)])
+    def test_one_relay_says_whether_it_was_cut(
+            self, neuron, relay_url, names, cut):
+        streams, short = asyncio.run(
+            neuron._networkDiscoverRelay(relay_url, mock_config_class()))
+        assert ([s['stream_name'] for s in streams], short) == (names, cut)

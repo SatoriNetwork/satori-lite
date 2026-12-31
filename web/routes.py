@@ -2774,6 +2774,7 @@ def register_routes(app):
         return jsonify({
             'connected': connected,
             'discovering': bool(getattr(startup, '_networkDiscovering', False)),
+            'cut': list(getattr(startup, 'networkDiscoveryCut', [])),
             'streams': streams,
             'satori_network': _satori_network_summary(startup),
         })
@@ -2788,7 +2789,7 @@ def register_routes(app):
         relay_url = request.args.get('url')
         if not relay_url:
             return jsonify({'error': 'Missing url parameter'}), 400
-        streams = startup.discoverRelaySync(relay_url)
+        streams, cut = startup.discoverRelaySync(relay_url)
         my_pub_names = {
             p['stream_name']
             for p in startup.networkDB.get_active_publications()
@@ -2797,7 +2798,7 @@ def register_routes(app):
             s['subscribed'] = startup.networkDB.is_subscribed(
                 s['stream_name'], s['nostr_pubkey'])
             s['is_mine'] = s['stream_name'] in my_pub_names
-        return jsonify({'streams': streams})
+        return jsonify({'streams': streams, 'cut': cut})
 
     @app.route('/api/network/subscribe', methods=['POST'])
     @login_required

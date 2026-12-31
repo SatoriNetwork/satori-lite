@@ -238,6 +238,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self._dataSourceTasks: dict = {}  # stream_name -> (asyncio.Task, the settings it fetches with)
         self._networkFirstRun: bool = True
         self.networkStreams: list = []  # All discovered streams across relays
+        # The relays of that list whose discovery was cut short: more there.
+        self.networkDiscoveryCut: list = []
         self._networkDiscovering: bool = False  # a discovery run is under way
         self.networkDB = self._initNetworkDB()
         self.latestObservationTime: float = 0
@@ -1611,23 +1613,35 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                     except Exception as e:
                         logging.warning(f'Market: paying for {obs.stream_name} failed: {e}')
 
+    # The streams whose latest observations are asked for, and held, at once.
+    FRESHNESS_BATCH = 500
+
     async def _networkCheckFreshnessBatch(self, client, streams) -> dict:
         """Whether each of a relay's streams is publishing, by its latest
         observation there, which is saved when this neuron follows the stream
         and can read it (discovery passes every stream of the relay).
 
-        One relay round trip per 200 providers. Returns {(nostr_pubkey,
-        stream_name): (last_obs_time, is_active)}.
+        Asked FRESHNESS_BATCH streams at a time. One the relay fails to answer
+        ends the asking: its streams and those after it read as not
+        publishing. Returns {(nostr_pubkey, stream_name): (last_obs_time,
+        is_active)}.
         """
-        pairs = [(s.nostr_pubkey, s.stream_name) for s in streams]
-        try:
-            latest = await client.get_last_observation_events(pairs)
-        except Exception as e:
-            logging.warning(f'Network: batch freshness check failed: {e}')
-            latest = {}
         result = {}
-        for s in streams:
+        latest = {}
+        for i, s in enumerate(streams):
             key = (s.nostr_pubkey, s.stream_name)
+            if i % self.FRESHNESS_BATCH == 0:
+                latest = {}  # the last batch's are let go first
+                try:
+                    latest = await client.get_last_observation_events(
+                        [(a.nostr_pubkey, a.stream_name)
+                         for a in streams[i:i + self.FRESHNESS_BATCH]])
+                except Exception as e:
+                    logging.warning(
+                        f'Network: batch freshness check failed: {e}')
+                    result.update({(a.nostr_pubkey, a.stream_name):
+                                   (None, False) for a in streams[i:]})
+                    break
             event = latest.get(key)
             if event is None:
                 result[key] = (None, False)
@@ -3344,6 +3358,16 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 or (isinstance(meta, dict)
                     and bool(meta.get('source_stream_name'))))
 
+    async def _networkCatalog(self, client) -> tuple:
+        """What a relay's discovery lists, and whether it was cut short: then
+        it is only a part of what the relay holds (DiscoveryCut)."""
+        from satorilib.satori_nostr import DiscoveryCut
+        try:
+            return await client.discover_datastreams(limit=None), False
+        except DiscoveryCut as e:
+            logging.warning(f'Network discover: {e}')
+            return e.datastreams, True
+
     async def _networkDiscover(self, ConfigClass):
         """On-demand discovery: connect to all relays, find all streams.
 
@@ -3372,14 +3396,17 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             logging.warning(f'Network discover: could not read added relays: {e}')
 
         all_streams = []
+        cut = []
         for relay_url in relay_urls:
             client = await self._networkConnect(relay_url, ConfigClass)
             if not client:
                 continue
             try:
+                listed, short = await self._networkCatalog(client)
+                if short:
+                    cut.append(relay_url)
                 streams = [
-                    s for s in await client.discover_datastreams(limit=None)
-                    if not self._networkIsPrediction(s)]
+                    s for s in listed if not self._networkIsPrediction(s)]
                 fresh = await self._networkCheckFreshnessBatch(
                     client, streams)
                 for s in streams:
@@ -3399,17 +3426,20 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 await self._networkDisconnect(relay_url)
 
         self.networkStreams = all_streams
+        self.networkDiscoveryCut = cut
 
     async def _networkDiscoverRelay(self, relay_url: str, ConfigClass):
-        """Discover streams on a single relay. Returns list of stream dicts."""
+        """Discover streams on a single relay. Returns list of stream dicts,
+        and whether the discovery was cut short."""
         client = await self._networkConnect(relay_url, ConfigClass)
         if not client:
-            return []
+            return [], False
         result = []
+        short = False
         try:
+            listed, short = await self._networkCatalog(client)
             streams = [
-                s for s in await client.discover_datastreams(limit=None)
-                if not self._networkIsPrediction(s)]
+                s for s in listed if not self._networkIsPrediction(s)]
             fresh = await self._networkCheckFreshnessBatch(client, streams)
             for s in streams:
                 d = s.to_dict()
@@ -3422,19 +3452,20 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 f'Network discover: failed on {relay_url}: {e}')
         if relay_url not in self._neededRelays():
             await self._networkDisconnect(relay_url)
-        return result
+        return result, short
 
-    def discoverRelaySync(self, relay_url: str) -> list:
+    def discoverRelaySync(self, relay_url: str) -> tuple:
         """Discover streams on a single relay from a sync context.
 
-        Blocks until discovery completes and returns the stream list.
+        Blocks until discovery completes and returns the stream list, and
+        whether it was cut short.
         """
         from satorilib.satori_nostr import SatoriNostrConfig
         if not hasattr(self, '_networkSecretHex'):
-            return []
+            return [], False
         loop = getattr(self, '_networkLoop', None)
         if loop is None or loop.is_closed():
-            return []
+            return [], False
         future = asyncio.run_coroutine_threadsafe(
             self._networkDiscoverRelay(relay_url, SatoriNostrConfig), loop)
         return future.result(timeout=30)

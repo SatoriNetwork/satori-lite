@@ -9,6 +9,7 @@ manually set just the attributes needed for testing.
 """
 
 import asyncio
+import gc
 import json
 import os
 import sys
@@ -17,6 +18,7 @@ import threading
 import time
 import types
 import unittest.mock as mock
+import weakref
 from datetime import datetime, timezone
 
 import pytest
@@ -453,6 +455,63 @@ class TestCheckFreshness:
         assert active is True
         assert last_obs == now - 100
         assert harness.networkDB.get_observations('btc-price', 'pub123') == []
+
+
+class TestCheckFreshnessInBatches:
+    """Latest observations are asked for FRESHNESS_BATCH streams at a time."""
+
+    class Event:
+        def __init__(self, at):
+            self.at = at
+
+        def created_at(self):
+            return types.SimpleNamespace(as_secs=lambda: self.at)
+
+    def relay(self, harness, streams, fails_at=None):
+        """A client whose relay has an observation of every stream, and the
+        batches it was asked, with how many of the events given before each
+        were still held."""
+        harness.FRESHNESS_BATCH = 2
+        now = int(time.time())
+        asked, held, given = [], [], []
+        client = mock.MagicMock()
+
+        async def latest(pairs):
+            gc.collect()
+            held.append(sum(1 for event in given if event() is not None))
+            asked.append([name for _, name in pairs])
+            if len(asked) == fails_at:
+                raise ConnectionError('relay gone')
+            events = {key: self.Event(now) for key in pairs}
+            given.extend(weakref.ref(e) for e in events.values())
+            return events
+
+        client.get_last_observation_events = latest
+        client.parse_observation_event = lambda event: None
+        fresh = asyncio.run(
+            harness._networkCheckFreshnessBatch(client, streams))
+        return fresh, asked, held, now
+
+    def test_every_stream_is_asked_and_a_batch_let_go_before_the_next(
+            self, harness):
+        streams = [make_metadata(f's{i}') for i in range(7)]
+
+        fresh, asked, held, now = self.relay(harness, streams)
+
+        assert asked == [['s0', 's1'], ['s2', 's3'], ['s4', 's5'], ['s6']]
+        assert fresh == {('pub123', f's{i}'): (now, True) for i in range(7)}
+        # one event of the last batch is still in the loop's hand
+        assert max(held) <= 1
+
+    def test_a_batch_not_answered_ends_the_asking(self, harness):
+        streams = [make_metadata(f's{i}') for i in range(7)]
+
+        fresh, asked, _, now = self.relay(harness, streams, fails_at=2)
+
+        assert asked == [['s0', 's1'], ['s2', 's3']]
+        assert fresh == {
+            ('pub123', f's{i}'): (now, True) if i < 2 else (None, False)
+            for i in range(7)}
 
 
 # ── TestIsPrediction ─────────────────────────────────────────────────
