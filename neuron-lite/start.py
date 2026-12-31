@@ -1075,7 +1075,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             link.client = SatoriNostr(ConfigClass(
                 keys=self._networkSecretHex,
                 relay_urls=[link.bridge.url],
-                follow_public=False))
+                follow_public=False,
+                link=True))
             # The bridge can give up, and so end the link, at either await below. A
             # client's start() is running only once it returns, so the end made during
             # it could not stop it: end the link again with the client now running (the

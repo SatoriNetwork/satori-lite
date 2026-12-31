@@ -645,6 +645,7 @@ class TestOpen:
         assert client.config.relay_urls == [link.bridge.url]
         assert client.config.keys == neuron._networkSecretHex
         assert client.config.follow_public is False and client.config.direct is False
+        assert client.config.link is True  # satorilib holds half as much of a link's unread
         assert link.label == link_label(pub(1)) and link.label.startswith('webrtc:npub1')
         assert link.task is not None and not link.task.done()
 
