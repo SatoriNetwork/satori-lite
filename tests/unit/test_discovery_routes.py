@@ -93,3 +93,73 @@ def test_the_body_is_what_jsonify_gives(client, neuron, path, count):
     assert [s['subscribed'] for s in body['streams']] == [False] * count
     assert set(body) == ({'connected', 'cut', 'discovering', 'satori_network',
                           'streams'} if path == LIST else {'cut', 'streams'})
+
+
+@pytest.mark.parametrize('path', [LIST, ONE_RELAY])
+def test_a_long_list_is_sent_64_kib_at_a_time(client, neuron, path):
+    """Not a row at a time."""
+    _discovered(neuron, 500)
+
+    pieces = list(client.get(path, buffered=False).iter_encoded())
+
+    assert len(pieces) > 5
+    assert all(len(piece) >= 64 * 1024 for piece in pieces[:-1])
+
+
+def test_a_row_says_what_this_neuron_has_to_do_with_its_stream(client, neuron):
+    mine = {'stream_name': 'gold', 'nostr_pubkey': 'pub_me'}
+    theirs = {'stream_name': 'oil', 'nostr_pubkey': 'pub_central'}
+    neuron.nostrPubkey = 'pub_me'
+    neuron._networkPlan = {'publisher': 'pub_central'}
+    neuron.networkDB.subscribe(theirs, 'wss://relay.example')
+    neuron.networkDB.add_publication('gold')
+    neuron.networkDB.add_publication(
+        'oil_pred', source_stream_name='oil',
+        source_provider_pubkey='pub_central')
+    neuron.networkStreams = [mine, theirs]
+    neuron.discoverRelaySync = lambda url: ([dict(mine), dict(theirs)], False)
+
+    listed = client.get(LIST).get_json()['streams']
+    one_relay = client.get(ONE_RELAY).get_json()['streams']
+
+    assert [(s['subscribed'], s['is_mine'], s['central'], s['predicting'])
+            for s in listed] == [(False, True, False, False),
+                                 (True, False, True, True)]
+    assert [(s['subscribed'], s['is_mine']) for s in one_relay] == [
+        (False, True), (True, False)]
+
+
+class _RunEnds(SimpleNamespace):
+    """A neuron whose discovery run ends as it is asked whether one is under
+    way."""
+
+    @property
+    def _networkDiscovering(self):
+        self.networkStreams = [{**GOLD, 'stream_name': 'found'}]
+        self.networkDiscoveryCut = ['wss://late.example']
+        return False
+
+
+def test_a_run_said_over_is_listed_whole(client, neuron):
+    """The list and `cut` beside `discovering` false are that run's."""
+    ends = _RunEnds(**vars(neuron))
+    with mock.patch('web.routes.get_startup', return_value=ends):
+        body = client.get(LIST).get_json()
+
+    assert (body['discovering'], body['cut'],
+            [s['stream_name'] for s in body['streams']]) == (
+                False, ['wss://late.example'], ['found'])
+
+
+def test_the_list_says_what_this_neuron_is_doing(client, neuron):
+    """Whether it holds a relay and is discovering, and what it has of the
+    Satori Network's streams."""
+    neuron._networkClients = {'wss://relay.example': object()}
+    neuron._networkDiscovering = True
+    summary = {'need': 1, 'predicting': 0, 'spare': 1}
+
+    with mock.patch('web.routes._satori_network_summary', return_value=summary):
+        body = client.get(LIST).get_json()
+
+    assert (body['connected'], body['discovering'],
+            body['satori_network']) == (True, True, summary)

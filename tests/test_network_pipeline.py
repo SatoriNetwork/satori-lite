@@ -503,6 +503,20 @@ class TestCheckFreshnessInBatches:
         # one event of the last batch is still in the loop's hand
         assert max(held) <= 1
 
+    def test_a_batch_is_500_streams(self, harness):
+        asked = []
+        client = mock.MagicMock()
+
+        async def latest(pairs):
+            asked.append(len(pairs))
+            return {}
+
+        client.get_last_observation_events = latest
+        asyncio.run(harness._networkCheckFreshnessBatch(
+            client, [make_metadata(f's{i}') for i in range(501)]))
+
+        assert asked == [500, 1]
+
     def test_a_batch_not_answered_ends_the_asking(self, harness):
         streams = [make_metadata(f's{i}') for i in range(7)]
 

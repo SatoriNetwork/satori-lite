@@ -27,6 +27,7 @@ from satorilib.satori_nostr.models import (
 from satorineuron.network_db import NetworkDB
 
 from tests.neuron_start import start
+from tests.test_central_registration import _started
 
 StartupDag = start.StartupDag
 
@@ -1016,3 +1017,32 @@ class TestDiscoveryCutShort:
         streams, short = asyncio.run(
             neuron._networkDiscoverRelay(relay_url, mock_config_class()))
         assert ([s['stream_name'] for s in streams], short) == (names, cut)
+
+    def test_the_cut_is_in_the_log(self, neuron):
+        with mock.patch.object(start.logging, 'warning') as warned:
+            asyncio.run(neuron._networkDiscover(mock_config_class()))
+        assert any('cut short' in str(c) and 'ws://part' in str(c)
+                   for c in warned.call_args_list)
+
+    @pytest.mark.parametrize('why', ['not reached', 'discovery fails'])
+    def test_one_relay_that_lists_nothing_is_not_said_cut(self, neuron, why):
+        client = make_mock_client()
+        client.discover_datastreams.side_effect = ConnectionError('gone')
+        neuron._networkConnect = mock.AsyncMock(
+            return_value=None if why == 'not reached' else client)
+        assert asyncio.run(neuron._networkDiscoverRelay(
+            'ws://part', mock_config_class())) == ([], False)
+
+    @pytest.mark.parametrize('lacks', ['a key', 'a loop'])
+    def test_one_relay_asked_before_the_network_is_up_is_not_said_cut(
+            self, neuron, lacks):
+        neuron._networkLoop = None
+        if lacks == 'a key':
+            del neuron._networkSecretHex
+        assert neuron.discoverRelaySync('ws://part') == ([], False)
+
+
+def test_a_neuron_that_has_discovered_nothing_names_no_relay_cut(monkeypatch):
+    monkeypatch.setattr(
+        StartupDag, '_initNostrKeys', lambda self: (None, None))
+    assert _started(monkeypatch).networkDiscoveryCut == []
