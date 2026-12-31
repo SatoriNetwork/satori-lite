@@ -33,6 +33,13 @@ connection before gathering starts, so only relayed candidates are made. aioice 
 a server-reflexive candidate under that policy while aioice 0.15 does not, so a strict proof also gives an ICE list that
 holds the TURN server alone.
 
+What a peer can make us hold. After each packet from the peer the wrapper looks at what aiortc holds for it, and ends a link,
+with one warning, that is past HELD_BYTES of messages not yet whole, past HELD_CHUNKS pieces of them (or as many that came after
+one still missing), or past PEER_STREAMS streams or channels.
+An honest link stays far under: it has one channel, and a publisher has no more than direct.MAX_BUFFERED unsent to it. It rides
+aiortc's private `RTCSctpTransport._handle_data`, `_advertised_rwnd`, `_inbound_streams` and `_sack_misordered`, and the tests
+(TestWhatAPeerCanMakeUsHold) go red if they move.
+
 The libraries' log lines: `quietLibraries()`, which start.py calls once at the neuron's own level of logging (not at debug).
 """
 import asyncio
@@ -48,6 +55,9 @@ from aiortc.rtcdtlstransport import RTCCertificate
 log = logging.getLogger(__name__)
 
 DTLS_1_2 = 0xFEFD  # OpenSSL's DTLS1_2_VERSION: pyOpenSSL has no name for it
+HELD_BYTES = 4 * 1024 * 1024  # of a peer's messages not yet whole (module docstring)
+HELD_CHUNKS = 8192  # the pieces they are in: 4 MiB of events of 500 bytes
+PEER_STREAMS = 8  # SCTP streams a peer sends on, and channels it opens
 
 _closing = set()  # the close tasks, held so that the loop's weak reference does not drop one half done
 
@@ -95,6 +105,8 @@ class RtcPeerConnection:
         self._relayOnly = relayOnly
         self._closed = False
         self._gathering = None  # setLocalDescription's task, in which aiortc gathers
+        self._opened = 0  # channels the peer has opened
+        self._pc.on('datachannel', self._peerOpened)
 
     # -- what the core reads ------------------------------------------------------------------------------------------------
 
@@ -150,6 +162,7 @@ class RtcPeerConnection:
     async def setRemoteDescription(self, description):
         await self._pc.setRemoteDescription(RTCSessionDescription(sdp=description.sdp, type=description.type))
         self._policy()
+        self._limit()
 
     def close(self):
         """Closes the connection, which aiortc does in a coroutine: started on the loop this one was made in."""
@@ -178,6 +191,40 @@ class RtcPeerConnection:
             await self._pc.close()
         except Exception as err:
             log.info('direct link: closing a peer connection failed: %s', err)
+
+    # -- what the peer can make us hold -------------------------------------------------------------------------------------
+
+    def _limit(self):
+        """Looks at what aiortc holds for the peer after each packet of its (module docstring). Set on when the peer's
+        description is, on either side of a link: aiortc has its SCTP transport then, and nothing can have come over it."""
+        sctp = self._pc.sctp
+        if sctp is None:  # a description with no data channel
+            return
+        handle = sctp._handle_data
+        window = sctp._advertised_rwnd  # aiortc takes from it each byte it holds, and gives it back with the whole message
+
+        async def handled(data):
+            if self._closed:
+                return  # nothing more is taken in while the close runs
+            await handle(data)
+            streams = sctp._inbound_streams
+            if (window - sctp._advertised_rwnd > HELD_BYTES or len(streams) > PEER_STREAMS
+                    or sum(len(stream.reassembly) for stream in streams.values()) > HELD_CHUNKS
+                    or len(sctp._sack_misordered) > HELD_CHUNKS):
+                self._refuse()
+
+        sctp._handle_data = handled
+
+    def _peerOpened(self, _channel):
+        self._opened += 1
+        if self._opened > PEER_STREAMS:
+            self._refuse()
+
+    def _refuse(self):
+        """Ends a link whose peer had us hold more than an honest one does, and says so once."""
+        if not self._closed:
+            log.warning('direct link: ended: its peer had us hold more for it than an honest link does')
+            self.close()
 
     # -- relay-only ---------------------------------------------------------------------------------------------------------
 
