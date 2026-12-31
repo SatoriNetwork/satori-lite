@@ -158,10 +158,12 @@ Nodes discover streams by connecting to relays and querying for kind 34600 (anno
 
 1. Fetches the latest observation (kind 34601) from the relay
 2. Checks freshness using `is_likely_active()` — compares observation age to cadence
-3. Saves the observation to the local DB if it's new (dedup by event_id)
+3. Saves the observation to the local DB if it follows the stream, can read it, and it's new (dedup by event_id)
 4. Displays the stream in the UI with active/inactive status
 
 Streams with no cadence are always considered active.
+
+A relay with more announcements than one discovery may hold (satorilib's `DiscoveryCut`) lists only the newest of them: the Marketplace says the list is not complete and names the relay.
 
 ### Subscribing
 
@@ -264,7 +266,7 @@ Both are merged. The node connects to relays as needed for subscriptions and pub
 | GET | `/api/network/relays` | `relays`: all relays, merged server + local, each with its `source` (`server`, `local`, `both`). Apart from them (a link is not a relay), `direct`: `{on, off}`, whether direct links are on and, if not, why (`off`: `config`, `no-webrtc`, `failed`, `starting`), and `links`: a row for each direct link, `{peer, label, direction, state}` (`direction` `out` or `in`, `state` `open` or `connecting`) |
 | POST | `/api/network/relay` | Add a relay URL to local DB |
 | DELETE | `/api/network/relay` | Remove a local relay |
-| GET | `/api/network/streams/relay` | Discover streams on a specific relay |
+| GET | `/api/network/streams/relay` | Discover streams on a specific relay; `cut`: the list is only a part |
 
 ## UI
 
