@@ -127,7 +127,7 @@ async def real(peers, strfry):
         fromRelay = publisher.fromRelayBy.setdefault(follower.key.pubkey, [])
         frames = LinkFrames('test')
         bridge = await Bridge.open(publisher.key.pubkey, follower.dial, passes=frames)
-        client = SatoriNostr(SatoriNostrConfig(keys=follower.key.secret, relay_urls=[bridge.url], follow_public=False))
+        client = SatoriNostr(SatoriNostrConfig(keys=follower.key.secret, relay_urls=[bridge.url], follow_public=False, link=True))
         heard = []
 
         async def listen():
@@ -246,65 +246,72 @@ class TestThePersonalFilter:
         me, you, third = r.follower.key.pubkey, r.publisher.key.pubkey, 'ab' * 32
         strfry.events += [obs(r.publisher, 'pub', 1), obs(r.publisher, 'paid-to-me', 2, to=me), obs(r.publisher, 'paid-to-third', 3, to=third)]
         await r.go()
-        await r.client.set_followed_streams([(you, 'pub'), (you, 'paid-to-me'), (you, 'paid-to-third')])
-        await until(lambda: ['EOSE', 'satori-follow'] in r.sent, seconds=10)
+        asked = await follow_streams(r, 'pub', 'paid-to-me', 'paid-to-third')
+        await until(lambda: ['EOSE', asked] in r.sent, seconds=10)
         (follow,) = [q for q in strfry.reqs() if '#d' in q[2]]
         assert follow[2] == {'kinds': [34601], 'authors': [you], '#d': ['paid-to-me', 'paid-to-third', 'pub']}
         assert names(r.fromRelay, follows(strfry)) == ['pub', 'paid-to-me', 'paid-to-third', 'EOSE']
         await until(lambda: r.heard)
         await asyncio.sleep(0.3)
-        assert [o.stream_name for o in r.heard] == ['pub'] and names(r.sent, 'satori-follow') == ['pub', 'EOSE']
+        assert [o.stream_name for o in r.heard] == ['pub'] and names(r.sent, [asked]) == ['pub', 'EOSE']
+
+
+@pytest.fixture(params=[False, True], ids=['a new id', 'the same id'])
+def sameId(request):
+    """How a follower names the request it asks again: SatoriNostr takes a new id each time; a neuron of an earlier release (and
+    any other client of the wire) asks under the same one."""
+    return request.param
 
 
 class TestTheFollowRequestSentAgain:
-    """On each follow change SatoriNostr closes `satori-follow` and asks for it again with the same id (nostr-sdk: CLOSE, REQ). Both
-    go down the one websocket of the link to the relay, and what the relay sent for the first REQ may still be on its way: the
-    follower must not be told it as the second's."""
-
-    async def follow(self, r, *streams):
-        await r.client.set_followed_streams([(r.publisher.key.pubkey, s) for s in streams])
+    """On each follow change SatoriNostr closes the follow request and asks anew (nostr-sdk: CLOSE, REQ). Both go down the one
+    websocket of the link to the relay, and what the relay sent for the first REQ may still be on its way: the follower must not
+    be told it as the second's, under whichever id it asked."""
 
     async def wait_for_reqs(self, strfry, n):
         await until(lambda: len(follows(strfry)) >= n, seconds=10)
 
-    async def test_the_answer_to_the_first_request_that_comes_after_the_second_is_not_the_seconds(self, real, strfry):
+    async def test_the_answer_to_the_first_request_that_comes_after_the_second_is_not_the_seconds(self, real, strfry, sameId):
         """The relay is slow with the first (a long history to scan): the follow changes meanwhile, and its answer to the first,
         EVENT and EOSE, comes after the publisher asked for the second."""
         r = await real()
         strfry.events += [obs(r.publisher, 'a', 1), obs(r.publisher, 'b', 2)]
         await r.go()
         strfry.hold()  # the relay answers when the test lets it: after it has been asked for the second
-        await self.follow(r, 'a')
+        first = await follow_streams(r, 'a')
         await self.wait_for_reqs(strfry, 1)
-        await self.follow(r, 'b')  # CLOSE, then REQ, behind the first's answer
+        second = await follow_streams(r, 'b', sameId=sameId)  # CLOSE, then REQ, behind the first's answer
+        assert (first == second) is sameId
         await self.wait_for_reqs(strfry, 2)
         await strfry.release()
         await until(lambda: names(r.fromRelay, follows(strfry)).count('EOSE') == 2, seconds=10)
         await asyncio.sleep(0.5)
         assert names(r.fromRelay, follows(strfry)) == ['a', 'EOSE', 'b', 'EOSE']  # what the relay sent, in its order
-        assert names(r.sent, 'satori-follow') == ['b', 'EOSE']  # the follower is told the second's answer, once, in its order
+        assert names(r.sent, [first, second]) == ['b', 'EOSE']  # the follower is told the second's answer, once, in its order
+        assert [m[1] for m in r.sent if m[1] in (first, second)] == [second, second]
         assert [o.stream_name for o in r.heard] == ['b']
 
-    async def settled(self, r, strfry):
+    async def settled(self, r, strfry, sameId):
         """The follow is `a`, then `b`, each answered; the relay's id of the first request, which the follower no longer asks."""
         await r.go()
-        await self.follow(r, 'a')
-        await until(lambda: r.sent.count(['EOSE', 'satori-follow']) == 1, seconds=10)
-        await self.follow(r, 'b')
-        await until(lambda: r.sent.count(['EOSE', 'satori-follow']) == 2, seconds=10)
+        first = await follow_streams(r, 'a')
+        await until(lambda: r.sent.count(['EOSE', first]) == 1, seconds=10)
+        second = await follow_streams(r, 'b', sameId=sameId)
+        assert (first == second) is sameId
+        await until(lambda: r.sent.count(['EOSE', second]) == (2 if sameId else 1), seconds=10)
         return follows(strfry)[0]
 
-    async def test_a_closed_the_relay_sends_late_for_the_first_does_not_end_the_seconds_part_of_the_relay(self, real, strfry):
+    async def test_a_closed_the_relay_sends_late_for_the_first_does_not_end_the_seconds_part_of_the_relay(self, real, strfry, sameId):
         r = await real()
-        first = await self.settled(r, strfry)
+        first = await self.settled(r, strfry, sameId)
         await strfry.say('CLOSED', first, 'error: late')
         await asyncio.sleep(0.3)
         await strfry.push(obs(r.publisher, 'b', 5))  # the relay pushes one of the second's stream: still on the relay
         await until(lambda: [o.stream_name for o in r.heard] == ['b'], seconds=5)
 
-    async def test_an_event_the_relay_sends_late_for_the_first_request_is_not_carried_on_the_second(self, real, strfry):
+    async def test_an_event_the_relay_sends_late_for_the_first_request_is_not_carried_on_the_second(self, real, strfry, sameId):
         r = await real()
-        first = await self.settled(r, strfry)
+        first = await self.settled(r, strfry, sameId)
         await strfry.say('EVENT', first, obs(r.publisher, 'a', 7))  # a late one of the first request's answer
         await asyncio.sleep(0.5)
         assert r.heard == []
@@ -312,8 +319,13 @@ class TestTheFollowRequestSentAgain:
 
 # ── two followers of one publisher: seam 4 ──────────────────────────────
 
-async def follow_streams(r, *streams):
+async def follow_streams(r, *streams, sameId=False):
+    """The follower follows these streams of the publisher's; the id its client asks for them under. `sameId`: the one it
+    asked under before."""
+    if sameId:
+        r.client._follows -= 1  # satorilib numbers its follow requests: this one takes the last one's number
     await r.client.set_followed_streams([(r.publisher.key.pubkey, s) for s in streams])
+    return r.client._follow_id
 
 
 def streams_heard(r):
@@ -336,13 +348,13 @@ class TestTwoFollowersOfOnePublisher:
 
     async def test_each_follower_hears_its_own_streams_over_a_link_pipe_and_ids_of_its_own(self, real, strfry):
         a, b = await self.two(real, strfry)
-        await follow_streams(a, 'a')
-        await follow_streams(b, 'b', 'c')
-        await until(lambda: a.sent.count(['EOSE', 'satori-follow']) == 1 and b.sent.count(['EOSE', 'satori-follow']) == 1, seconds=10)
+        ofA = await follow_streams(a, 'a')
+        ofB = await follow_streams(b, 'b', 'c')
+        await until(lambda: a.sent.count(['EOSE', ofA]) == 1 and b.sent.count(['EOSE', ofB]) == 1, seconds=10)
         await until(lambda: len(b.heard) == 2)
         await asyncio.sleep(0.3)
         assert streams_heard(a) == ['a'] and streams_heard(b) == ['b', 'c']
-        assert names(a.sent, 'satori-follow') == ['a', 'EOSE'] and names(b.sent, 'satori-follow') == ['b', 'c', 'EOSE']
+        assert names(a.sent, [ofA]) == ['a', 'EOSE'] and names(b.sent, [ofB]) == ['b', 'c', 'EOSE']
         la, lb = a.publisher._incoming[a.follower.key.pubkey], b.publisher._incoming[b.follower.key.pubkey]
         assert la is not lb and la.pipe is not None and lb.pipe is not None and la.pipe is not lb.pipe
         assert strfry.connections == 2  # a websocket each
@@ -350,9 +362,9 @@ class TestTwoFollowersOfOnePublisher:
 
     async def test_what_is_published_while_both_are_linked_goes_to_the_follower_that_follows_it(self, real, strfry):
         a, b = await self.two(real, strfry)
-        await follow_streams(a, 'a')
-        await follow_streams(b, 'b', 'c')
-        await until(lambda: a.sent.count(['EOSE', 'satori-follow']) == 1 and b.sent.count(['EOSE', 'satori-follow']) == 1, seconds=10)
+        ofA = await follow_streams(a, 'a')
+        ofB = await follow_streams(b, 'b', 'c')
+        await until(lambda: a.sent.count(['EOSE', ofA]) == 1 and b.sent.count(['EOSE', ofB]) == 1, seconds=10)
         await until(lambda: len(b.heard) == 2)
         pub = a.publisher
         pub.record(obs(pub, 'a', 11))  # the ring pushes it to the links that asked
@@ -363,34 +375,39 @@ class TestTwoFollowersOfOnePublisher:
         await asyncio.sleep(0.3)
         assert streams_heard(a) == ['a', 'a', 'a'] and sorted(streams_heard(b)) == ['b', 'b', 'c', 'c']
 
-    async def test_both_changing_what_they_follow_while_the_relay_is_slow_each_hears_only_its_second_request(self, real, strfry):
+    async def test_both_changing_what_they_follow_while_the_relay_is_slow_each_hears_only_its_second_request(self, real, strfry, sameId):
         """The first requests' answers, EVENT and EOSE, come after both second requests are asked: on ids that are the same count
         on two links (`2` and `3` each), nothing the relay sent for one link's first request is told as its second's, or the other's."""
         a, b = await self.two(real, strfry)
         strfry.hold()  # the relay answers when the test lets it: after both second requests have reached it
-        await follow_streams(a, 'a')
-        await follow_streams(b, 'b')
+        firstA = await follow_streams(a, 'a')
+        firstB = await follow_streams(b, 'b')
         await until(lambda: len(follows(strfry)) == 2, seconds=10)
-        await asyncio.gather(follow_streams(a, 'c'), follow_streams(b, 'a'))  # CLOSE then REQ, behind the first's answer
+        secondA, secondB = await asyncio.gather(  # CLOSE then REQ, behind the first's answer
+            follow_streams(a, 'c', sameId=sameId), follow_streams(b, 'a', sameId=sameId))
+        assert (firstA == secondA) is sameId and (firstB == secondB) is sameId
         await until(lambda: len(follows(strfry)) == 4, seconds=10)
         await strfry.release()  # the answers to the first requests, EVENT and EOSE, then the second's
-        await until(lambda: all(r.sent.count(['EOSE', 'satori-follow']) >= 1 for r in (a, b)), seconds=10)
+        await until(lambda: ['EOSE', secondA] in a.sent and ['EOSE', secondB] in b.sent, seconds=10)
         await asyncio.sleep(0.5)
-        assert names(a.sent, 'satori-follow') == ['c', 'EOSE'] and names(b.sent, 'satori-follow') == ['a', 'EOSE']
+        assert names(a.sent, [firstA, secondA]) == ['c', 'EOSE'] and names(b.sent, [firstB, secondB]) == ['a', 'EOSE']
+        assert [m[1] for m in a.sent if m[1] in (firstA, secondA)] == [secondA] * 2
+        assert [m[1] for m in b.sent if m[1] in (firstB, secondB)] == [secondB] * 2
         assert streams_heard(a) == ['c'] and streams_heard(b) == ['a']
 
     async def test_a_frame_the_relay_sends_under_an_id_only_the_other_link_made_is_told_to_no_one(self, real, strfry):
         """b asks again twice (its relay ids go to `4`), a once (`2`). The relay says `4` on a's websocket and `2` on b's (a's id, b's
         closed one), as a relay of another connection's would not: neither follower is told it; `4` on b's websocket is b's."""
         a, b = await self.two(real, strfry)
-        await follow_streams(a, 'a')
+        ofA = await follow_streams(a, 'a')
         for s in ('b', 'c', 'b'):
-            await follow_streams(b, s)
+            ofB = await follow_streams(b, s)
         await until(lambda: len(follows(strfry)) == 4, seconds=10)
-        await until(lambda: a.sent.count(['EOSE', 'satori-follow']) == 1 and b.sent.count(['EOSE', 'satori-follow']) >= 1, seconds=10)
+        await until(lambda: a.sent.count(['EOSE', ofA]) == 1 and ['EOSE', ofB] in b.sent, seconds=10)
         await asyncio.sleep(0.3)
         la, lb = a.publisher._incoming[a.follower.key.pubkey], b.publisher._incoming[b.follower.key.pubkey]
-        assert la.subs['satori-follow'].rid == '2' and lb.subs['satori-follow'].rid == '4'
+        assert la.subs[ofA].rid == '2' and lb.subs[ofB].rid == '4'
+        assert len(la.subs) == len(lb.subs) == 2  # what is addressed to it, and the follow it asks now: each before was closed
         before = (list(a.sent), list(b.sent))
         stray = obs(a.publisher, 'zz', 21)
         await strfry.say('EVENT', '4', stray, to=0)  # a's websocket
@@ -400,7 +417,7 @@ class TestTwoFollowersOfOnePublisher:
         await strfry.say('CLOSED', '2', 'error: not yours', to=1)
         await asyncio.sleep(0.4)
         assert (a.sent, b.sent) == before
-        assert la.subs['satori-follow'].pipe is la.pipe and lb.subs['satori-follow'].pipe is lb.pipe  # no one's part of the relay ended
+        assert la.subs[ofA].pipe is la.pipe and lb.subs[ofB].pipe is lb.pipe  # no one's part of the relay ended
         await strfry.say('EVENT', '4', stray, to=1)  # b's own id
         await until(lambda: 'zz' in streams_heard(b), seconds=5)
         assert 'zz' not in streams_heard(a)
