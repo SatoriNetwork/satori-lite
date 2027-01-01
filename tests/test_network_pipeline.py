@@ -527,6 +527,24 @@ class TestCheckFreshnessInBatches:
             ('pub123', f's{i}'): (now, True) if i < 2 else (None, False)
             for i in range(7)}
 
+    def test_a_stream_with_no_observation_does_not_end_its_batch(
+            self, harness):
+        now = int(time.time())
+        client = mock.MagicMock()
+
+        async def latest(pairs):
+            return {key: self.Event(now) for key in pairs if key[1] != 's1'}
+
+        client.get_last_observation_events = latest
+        client.parse_observation_event = lambda event: None
+
+        fresh = asyncio.run(harness._networkCheckFreshnessBatch(
+            client, [make_metadata(f's{i}') for i in range(4)]))
+
+        assert fresh == {
+            ('pub123', f's{i}'): (None, False) if i == 1 else (now, True)
+            for i in range(4)}
+
 
 # ── TestIsPrediction ─────────────────────────────────────────────────
 
