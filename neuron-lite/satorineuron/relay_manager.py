@@ -31,8 +31,10 @@ LOG_KEEP_BYTES = 10 * 1024 * 1024
 LOG_CHECK_SECONDS = 60
 LOG_TAIL_BYTES = 64 * 1024      # what a status reads of the log for the last event's time
 # The public relay's write policy is the relay bundle's own file, which satorilib holds a copy of: Satori's kinds of
-# event only, and none once the store is full. It reads the store and its cap from the strfry.conf beside it.
+# event only, and none once the store is full. It reads the store and its cap from the strfry.conf beside it. The
+# private relay's policy has its own rule for an event and runs the bundle's, a copy beside it, with that rule.
 BUNDLE_POLICY = Path(satorilib.__file__).parent / 'relay' / 'write-policy.py'
+BUNDLE_POLICY_COPY = 'bundle-policy.py'
 
 
 class LocalRelayManager:
@@ -572,9 +574,11 @@ class LocalRelayManager:
             self._render_strfry_conf(mode, relay_name, relay_description)
         )
         policy_path = self._policy_path(mode)
-        policy_path.write_text(
-            self._render_private_policy(self.startup.nostrPubkey, self.startup.ingestPubkey)
-            if mode == 'private' else BUNDLE_POLICY.read_text())
+        if mode == 'private':
+            (self._mode_dir(mode) / BUNDLE_POLICY_COPY).write_text(BUNDLE_POLICY.read_text())
+            policy_path.write_text(self._render_private_policy(self.startup.nostrPubkey, self.startup.ingestPubkey))
+        else:
+            policy_path.write_text(BUNDLE_POLICY.read_text())
         os.chmod(policy_path, 0o755)
         logging.info(f'Relay: wrote embedded {mode} relay assets', color='blue')
 
@@ -582,17 +586,19 @@ class LocalRelayManager:
         return f'''##\n## Satori Lite managed embedded strfry configuration\n##\n\ndb = "{self._db_dir(mode)}/"\n\ndbParams {{\n    maxreaders = 256\n    mapsize = 8589934592\n    noReadAhead = false\n}}\n\nevents {{\n    maxEventSize = 65536\n    rejectEventsNewerThanSeconds = 900\n    rejectEventsOlderThanSeconds = 94608000\n    rejectEphemeralEventsOlderThanSeconds = 60\n    ephemeralEventsLifetimeSeconds = 300\n    maxNumTags = 2000\n    maxTagValSize = 1024\n}}\n\nrelay {{\n    bind = "0.0.0.0"\n    port = {self._runtime_port(mode)}\n    nofiles = 0\n    realIpHeader = "x-real-ip"\n\n    info {{\n        name = "{relay_name}"\n        description = "{relay_description}"\n        pubkey = "{self.startup.nostrPubkey or ''}"\n        contact = ""\n        icon = ""\n        nips = ""\n    }}\n\n    maxWebsocketPayloadSize = 131072\n    maxReqFilterSize = 200\n    autoPingSeconds = 55\n    enableTcpKeepalive = false\n    queryTimesliceBudgetMicroseconds = 10000\n    maxFilterLimit = 500\n    maxSubsPerConnection = 20\n\n    writePolicy {{\n        plugin = "{self._policy_path(mode)}"\n    }}\n\n    compression {{\n        enabled = true\n        slidingWindow = true\n    }}\n\n    logging {{\n        dumpInAll = false\n        dumpInEvents = false\n        dumpInReqs = false\n        dbScanPerf = false\n        invalidEvents = true\n    }}\n\n    numThreads {{\n        ingester = 3\n        reqWorker = 3\n        reqMonitor = 3\n        negentropy = 2\n    }}\n\n    negentropy {{\n        enabled = true\n        maxSyncEvents = 1000000\n    }}\n}}\n'''
 
     def _render_private_policy(self, pubkey: str, ingest_pubkey: str | None = None) -> str:
-        """The write policy plugin strfry runs for the private relay, a line a request: it takes the owner's events,
-        Ingest's observations, relay lists, what another relay syncs in and predictions of the owner's streams."""
+        """The write policy plugin strfry runs for the private relay: it takes the owner's events, Ingest's
+        observations, relay lists, what another relay syncs in and predictions of the owner's streams. The relay
+        bundle's policy, the copy beside it, asks it about each event and takes none once the store is full."""
         # Ingest's key (central ingest/SPEC.md part 4): its observation kind
         # only, from nothing else of its events. Not known yet: no key.
         ingest_keys = f'{{"{ingest_pubkey.lower()}"}}' if ingest_pubkey else 'set()'
         return f'''#!/usr/bin/env python3
 
+import importlib.util
 import json
+import os
 import subprocess
 import sys
-from typing import Any
 
 
 STRFRY_BIN = "{DEFAULT_STRFRY_BIN}"
@@ -602,6 +608,7 @@ MY_PUBKEYS = {{
 
 INGEST_PUBKEYS = {ingest_keys}
 INGEST_KIND = 34601
+RELAY_LIST_KIND = 10002
 
 ALLOWED_SOURCE_TYPES = {{
     "Stream",
@@ -609,26 +616,8 @@ ALLOWED_SOURCE_TYPES = {{
     "Sync",
 }}
 
-ALLOWED_KINDS = {{
-    10002,
-}}
 
-
-def eprint(message: str) -> None:
-    print(message, file=sys.stderr, flush=True)
-
-
-def respond(event_id: str, action: str, msg: str | None = None) -> None:
-    payload = {{
-        "id": event_id,
-        "action": action,
-    }}
-    if msg:
-        payload["msg"] = msg
-    print(json.dumps(payload, separators=(",", ":")), file=sys.stdout, flush=True)
-
-
-def get_d_tag(event: dict[str, Any]) -> str | None:
+def get_d_tag(event):
     tags = event.get("tags")
     if not isinstance(tags, list):
         return None
@@ -638,34 +627,15 @@ def get_d_tag(event: dict[str, Any]) -> str | None:
     return None
 
 
-def is_prediction_event(event: dict[str, Any]) -> bool:
-    d_tag = get_d_tag(event)
-    return bool(d_tag and d_tag.endswith("_pred"))
-
-
-def source_stream_from_prediction(d_tag: str | None) -> str | None:
-    if not d_tag or not d_tag.endswith("_pred"):
-        return None
-    return d_tag[:-5]
-
-
-def parse_kind(event: dict[str, Any]) -> int | None:
-    kind = event.get("kind")
-    try:
-        return int(kind)
-    except (TypeError, ValueError):
-        return None
-
-
-def relay_has_my_source_stream(source_stream: str) -> bool:
+def relay_has_my_source_stream(source_stream):
     try:
         raw = subprocess.check_output(
-            [STRFRY_BIN, f"--config={self._conf_path('private')}", "export"],
+            [STRFRY_BIN, "--config={self._conf_path('private')}", "export"],
             text=True,
             stderr=subprocess.DEVNULL,
         )
     except Exception as exc:
-        eprint(f"error: failed to query relay db: {{exc}}")
+        print(f"error: failed to query relay db: {{exc}}", file=sys.stderr, flush=True)
         return False
 
     for line in raw.splitlines():
@@ -676,137 +646,57 @@ def relay_has_my_source_stream(source_stream: str) -> bool:
             event = json.loads(line)
         except json.JSONDecodeError:
             continue
-
-        event_pubkey = event.get("pubkey")
-        kind = parse_kind(event)
-        d_tag = get_d_tag(event)
-
-        if event_pubkey not in MY_PUBKEYS:
-            continue
-        if d_tag != source_stream:
-            continue
-        if kind not in {{34600, 34601}}:
-            continue
-
-        return True
+        if (event.get("pubkey") in MY_PUBKEYS and get_d_tag(event) == source_stream
+                and event.get("kind") in (34600, 34601)):
+            return True
 
     return False
 
 
-def accept(event_id: str, reason: str) -> None:
-    eprint(f"accept: {{reason}}")
-    respond(event_id, "accept")
+def refusal(request):
+    # Why the request's event is not stored, or None when it is.
+    event = request["event"]
+    pubkey = event.get("pubkey")
+    if not isinstance(pubkey, str) or not pubkey:
+        return "blocked: missing pubkey"
 
-
-def reject(event_id: str, reason: str) -> None:
-    eprint(f"reject: {{reason}}")
-    respond(event_id, "reject", reason)
-
-
-def handle_request(request: dict[str, Any]) -> None:
-    request_type = request.get("type")
-
-    if request_type == "lookback":
-        return
-
-    if request_type != "new":
-        eprint(f"ignore: unexpected request type={{request_type!r}}")
-        return
-
-    event = request.get("event")
-    if not isinstance(event, dict):
-        eprint("reject: malformed request without event object")
-        return
-
-    event_id = event.get("id")
-    if not isinstance(event_id, str) or not event_id:
-        eprint("reject: missing event id")
-        return
-
-    event_pubkey = event.get("pubkey")
-    if not isinstance(event_pubkey, str) or not event_pubkey:
-        reject(event_id, "blocked: missing pubkey")
-        return
-
-    kind = parse_kind(event)
+    kind = event.get("kind")
     d_tag = get_d_tag(event)
     source_type = request.get("sourceType")
     source_info = request.get("sourceInfo")
 
-    if event_pubkey in MY_PUBKEYS:
-        accept(event_id, f"own pubkey={{event_pubkey[:12]}}")
-        return
+    if pubkey in MY_PUBKEYS:
+        return None
 
-    if event_pubkey in INGEST_PUBKEYS:
+    if pubkey in INGEST_PUBKEYS:
         if kind == INGEST_KIND:
-            accept(event_id, f"Ingest observation pubkey={{event_pubkey[:12]}}")
-        else:
-            reject(event_id, f"blocked: Ingest may publish only kind {{INGEST_KIND}} (kind={{kind}})")
-        return
+            return None
+        return f"blocked: Ingest may publish only kind {{INGEST_KIND}} (kind={{kind}})"
 
-    if kind in ALLOWED_KINDS:
-        accept(event_id, f"allowed kind={{kind}}")
-        return
+    if kind == RELAY_LIST_KIND or source_type in ALLOWED_SOURCE_TYPES:
+        return None
 
-    if source_type in ALLOWED_SOURCE_TYPES:
-        accept(event_id, f"allowed sourceType={{source_type}}")
-        return
-
-    if is_prediction_event(event):
-        source_stream = source_stream_from_prediction(d_tag)
-        if source_stream and relay_has_my_source_stream(source_stream):
-            accept(
-                event_id,
-                f"foreign prediction for owned source stream pubkey={{event_pubkey[:12]}} source={{source_stream}}",
-            )
-            return
-
-        reject(
-            event_id,
-            (
-                "blocked: foreign prediction does not target an owned source stream "
-                f"(pubkey={{event_pubkey[:12]}}, d={{d_tag}}, source={{source_stream}}, "
-                f"sourceType={{source_type}}, sourceInfo={{source_info}})"
-            ),
-        )
-        return
-
-    reject(
-        event_id,
-        (
+    if not (d_tag and d_tag.endswith("_pred")):
+        return (
             "blocked: foreign pubkey may not publish non-prediction streams "
-            f"(pubkey={{event_pubkey[:12]}}, kind={{kind}}, d={{d_tag}}, "
+            f"(pubkey={{pubkey[:12]}}, kind={{kind}}, d={{d_tag}}, "
             f"sourceType={{source_type}}, sourceInfo={{source_info}})"
-        ),
+        )
+
+    source_stream = d_tag[:-5]
+    if source_stream and relay_has_my_source_stream(source_stream):
+        return None
+    return (
+        "blocked: foreign prediction does not target an owned source stream "
+        f"(pubkey={{pubkey[:12]}}, d={{d_tag}}, source={{source_stream}}, "
+        f"sourceType={{source_type}}, sourceInfo={{source_info}})"
     )
 
 
-def main() -> None:
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-
-        try:
-            request = json.loads(line)
-        except json.JSONDecodeError as exc:
-            eprint(f"ignore: invalid json input: {{exc}}")
-            continue
-
-        if not isinstance(request, dict):
-            eprint("ignore: request is not a JSON object")
-            continue
-
-        try:
-            handle_request(request)
-        except Exception as exc:
-            event = request.get("event", {{}})
-            event_id = event.get("id") if isinstance(event, dict) else None
-            eprint(f"error: unexpected exception: {{exc}}")
-            if isinstance(event_id, str) and event_id:
-                reject(event_id, "blocked: internal write policy error")
-
-
 if __name__ == "__main__":
-    main()
+    spec = importlib.util.spec_from_file_location(
+        "bundle_policy", os.path.join(os.path.dirname(os.path.abspath(__file__)), "{BUNDLE_POLICY_COPY}"))
+    bundle_policy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bundle_policy)
+    bundle_policy.main(refusal)
 '''

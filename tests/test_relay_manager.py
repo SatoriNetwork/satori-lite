@@ -97,8 +97,8 @@ def _store(tmp_path, size, mode='public'):
         store.truncate(size)
 
 
-def _new(event_id, kind, source='IP4', pubkey='0' * 64):
-    event = {'id': event_id, 'pubkey': pubkey, 'kind': kind, 'tags': [['d', 'a-stream']]}
+def _new(event_id, kind, source='IP4', pubkey='0' * 64, d='a-stream'):
+    event = {'id': event_id, 'pubkey': pubkey, 'kind': kind, 'tags': [['d', d]]}
     return json.dumps({'type': 'new', 'event': event, 'sourceType': source})
 
 
@@ -171,13 +171,53 @@ def test_private_relay_runs_the_policy_written_beside_its_conf(tmp_path, monkeyp
     assert [answer['action'] for answer in answers] == ['accept', 'reject']
 
 
-def test_private_policy_contains_owner_pubkey_and_owned_stream_guard():
-    manager = LocalRelayManager(DummyStartup())
-    policy = manager._render_private_policy(DummyStartup.nostrPubkey)
-    assert DummyStartup.nostrPubkey in policy
-    assert 'foreign prediction for owned source stream' in policy
-    assert 'foreign prediction does not target an owned source stream' in policy
-    assert 'foreign pubkey may not publish non-prediction streams' in policy
+def test_the_private_relay_takes_a_strangers_prediction_of_a_stream_its_owner_publishes(tmp_path, monkeypatch):
+    """The policy asks strfry what the store holds of the owner's: here a strfry whose export is one announcement."""
+    strfry = tmp_path / 'strfry'
+    held = {'pubkey': DummyStartup.nostrPubkey, 'kind': 34600, 'tags': [['d', 'a-stream']]}
+    strfry.write_text(f"#!/bin/sh\n[ \"$2\" = export ] && echo '{json.dumps(held)}'\n")
+    strfry.chmod(0o755)
+    monkeypatch.setattr(relay_manager, 'DEFAULT_STRFRY_BIN', str(strfry))
+    feed = _relay_policy(tmp_path, monkeypatch, 'private')
+    answers = feed(_new('of-mine', 34601, d='a-stream_pred'), _new('of-anothers', 34601, d='b-stream_pred'),
+                   _new('a-stream', 34601))
+    assert answers[0] == {'id': 'of-mine', 'action': 'accept'}
+    assert [answer['action'] for answer in answers[1:]] == ['reject', 'reject']
+    assert answers[1]['msg'].startswith('blocked: foreign prediction does not target an owned source stream (')
+    assert answers[2]['msg'].startswith('blocked: foreign pubkey may not publish non-prediction streams (')
+
+
+def test_a_line_the_private_policy_cannot_read_lets_nothing_in_and_stops_nothing(tmp_path, monkeypatch):
+    feed = _relay_policy(tmp_path, monkeypatch, 'private')
+    mine = DummyStartup.nostrPubkey
+    answers = feed('not json', '[1, 2]', '{"type": "new"}', '{"type": "new", "event": {"kind": 34601}}',
+                   json.dumps({'type': 'lookback', 'event': {'id': 'old', 'pubkey': mine}}),
+                   _new('no-key', 34601, pubkey=None), _new('next', 34601, pubkey=mine))
+    assert answers == [{'id': 'no-key', 'action': 'reject', 'msg': 'blocked: missing pubkey'},
+                       {'id': 'next', 'action': 'accept'}]
+
+
+def test_the_private_relays_policy_runs_the_relay_bundles_beside_it(tmp_path, monkeypatch):
+    """Its loop and its full store are the bundle's, in a copy that reads the private relay's own conf."""
+    import satorilib
+    _relay_policy(tmp_path, monkeypatch, 'private')
+    assert ((tmp_path / 'private' / 'bundle-policy.py').read_text()
+            == (Path(satorilib.__file__).parent / 'relay' / 'write-policy.py').read_text())
+
+
+def test_a_full_private_relay_refuses_what_it_took_and_says_why(tmp_path, monkeypatch):
+    """It takes a relay list from any key, so a stranger who reaches its port can fill it: full as the public relay
+    is, at 15/16 of its conf's mapsize, and it too stays up."""
+    feed = _relay_policy(tmp_path, monkeypatch, 'private')
+    cap = int(re.search(r'mapsize = (\d+)', (tmp_path / 'private' / 'strfry.conf').read_text()).group(1))
+    taken = ('mine', 'a-list', 'synced')
+    events = [_new('mine', 34600, pubkey=DummyStartup.nostrPubkey), _new('a-list', 10002), _new('synced', 1, source='Sync')]
+    _store(tmp_path, cap // 16 * 15 - 1, 'private')
+    assert feed(*events) == [{'id': event_id, 'action': 'accept'} for event_id in taken]
+    _store(tmp_path, cap // 16 * 15, 'private')
+    assert feed(*events) == [{'id': event_id, 'action': 'reject', 'msg': "error: this relay's store is full"}
+                             for event_id in taken]
+    assert feed(_new('theirs', 34600))[0]['msg'].startswith('blocked: foreign pubkey may not publish')
 
 
 def _logged_in():
@@ -268,6 +308,7 @@ def _policy_of(tmp_path, monkeypatch, startup):
     """The private relay's policy as the manager writes it for `startup`, and a way to run it as strfry does."""
     monkeypatch.setattr(LocalRelayManager, '_mode_dir', lambda self, mode: tmp_path / mode)
     LocalRelayManager(startup)._write_mode_assets('private')
+    _store(tmp_path, 0, 'private')      # strfry makes its store before it asks about an event
     plugin = str(tmp_path / 'private' / 'write-policy.py')
 
     def answer_to(pubkey, kind=34601, source='IP4', tags=(('d', 'a-label'),)):
