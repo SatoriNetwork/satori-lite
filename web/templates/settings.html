@@ -830,8 +830,9 @@
                     <div class="set-help">
                         To run a relay on your own machine, set this as <code style="padding:0; background: none; color: var(--accent-primary);">NOSTR_PUBKEY</code>
                         in the relay's <code style="padding:0; background:none; color: var(--accent-primary);">.env</code>
-                        (any Nostr key you hold works). Relay rewards go to the Base address of that key, shown under
-                        Relay Reward Address below. There is nothing to register: add the relay's URL under
+                        (any Nostr key you hold works). With this key, the relay's pay comes with your node's other rewards.
+                        With a key that is not a node's, it goes to that key's own Base address.
+                        There is nothing to register: add the relay's URL under
                         External Relay Connections, and the Satori Service finds it from the relay list this node publishes.
                     </div>
                 </div>
@@ -1071,20 +1072,24 @@
             </div>
         </div>
 
-        <!-- Relay reward address (Base) -->
+        <!-- Relay pay, and the key's own address (Base) -->
         <div class="col-12">
             <div class="card">
                 <div class="card-header">
                     <h5 class="mb-0">
                         <i class="material-icons align-middle me-2">account_balance</i>
-                        Relay Reward Address (Base)
+                        Relay pay
                     </h5>
                 </div>
                 <div class="card-body">
                     <p class="text-muted mb-3">
-                        The Satori Service pays relay rewards to the Base address of your relay's
-                        Nostr public key (even-y, 0x02 convention). This is the address
-                        the Satori Service lists for your relay.
+                        Nothing to set up: your relay's pay comes with your node's other rewards, at the
+                        same address (your reward address if you set one, else your wallet).
+                    </p>
+                    <p class="text-muted mb-3">
+                        Relay pay used to go to the Base address of the relay's own Nostr key.
+                        What was credited there stays there, and you need that key to claim it.
+                        For this node's key, that address is below.
                     </p>
                     <div class="settings-grid mb-4">
                         <div class="settings-stat">
@@ -1092,7 +1097,7 @@
                             <div class="settings-stat-value font-mono-small" id="evrNostrPubkey">-</div>
                         </div>
                         <div class="settings-stat">
-                            <div class="settings-stat-label">Base Address</div>
+                            <div class="settings-stat-label">Earlier relay pay is at</div>
                             <div class="settings-stat-value font-mono-small" id="evrDerivedAddress">-</div>
                         </div>
                     </div>
@@ -1100,7 +1105,8 @@
 
                     <h6>Key Normalization Tool</h6>
                     <p class="text-muted mb-3">
-                        If you are a relay operator, enter your Nostr private key below
+                        To claim what is at a relay key's own address (earlier pay, or the pay of a relay whose key
+                        is not a node's), enter that Nostr private key below
                         to get the normalized version for importing into a Base wallet such as Satori GO or MetaMask.
                         About half of all keys need normalization so the wallet address
                         matches the one derived from the Nostr pubkey.
@@ -1430,14 +1436,13 @@
         loadCustomRelays();
     }
 
-    // ── Relay reward address (Base, from central) ──────────────
+    // ── This node's key's own Base address ──────────────
     async function loadEvrAddress() {
         try {
             const resp = await fetch('/api/nostr/relay-address');
             const data = await resp.json();
             document.getElementById('evrNostrPubkey').textContent = data.nostr_pubkey || '-';
-            document.getElementById('evrDerivedAddress').textContent =
-                data.address || (data.error ? 'Error' : 'Not listed by the Satori Service');
+            document.getElementById('evrDerivedAddress').textContent = data.address || 'Error';
         } catch (err) {
             document.getElementById('evrDerivedAddress').textContent = 'Error';
         }

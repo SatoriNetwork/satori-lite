@@ -2,9 +2,9 @@
 
 The dashboard and stake page send central the addresses /api/wallet/address
 gives, so those are the Base addresses of the alias and the wallet. The
-settings relay card shows the Base address central pays this node's relay at
-(its /peer/relays entry), and the key normalizer gives the Base address that
-key controls. /api/lender/pay (an Evrmore send to central's addresses) is gone.
+settings relay card shows the Base address of this node's Nostr key, where
+relay pay was credited before it came with the node's rewards, and the key
+normalizer gives the Base address that key controls. /api/lender/pay (an Evrmore send to central's addresses) is gone.
 """
 from unittest import mock
 
@@ -46,21 +46,11 @@ def test_wallet_address_is_base(web):
     assert (r['alias_address'], r['wallet_address']) == (ALIAS, WALLET)
 
 
-def test_relay_address_is_centrals_entry_for_our_nostr_key(web):
+def test_relay_address_is_our_nostr_keys_own_not_what_central_lists(web):
     client, startup = web
-    startup.server.getRelays.return_value = [
-        {'relay_url': 'wss://other', 'nostr_pubkey': 'ab' * 32, 'address': WALLET},
-        {'relay_url': 'ws://ours', 'nostr_pubkey': NOSTR, 'address': RELAY_BASE}]
+    startup.server.getRelays.return_value = [{'relay_url': 'ws://ours', 'nostr_pubkey': NOSTR, 'address': WALLET}]
     r = client.get('/api/nostr/relay-address').get_json()
     assert r == {'nostr_pubkey': NOSTR, 'address': RELAY_BASE}
-
-
-def test_relay_address_none_when_central_does_not_list_us(web):
-    client, startup = web
-    startup.server.getRelays.return_value = [
-        {'relay_url': 'wss://other', 'nostr_pubkey': 'ab' * 32, 'address': WALLET}]
-    r = client.get('/api/nostr/relay-address').get_json()
-    assert r == {'nostr_pubkey': NOSTR, 'address': None}
 
 
 def test_normalized_key_gives_its_base_address(web):

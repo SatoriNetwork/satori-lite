@@ -214,12 +214,22 @@ docker run -d --name satori-1 --restart unless-stopped -p 7777:7777 -e SATORI_RE
 ```
 
 The node turns its public relay on and lists it as `ws://YOUR_IP:7777`. No
-web page is published. The address the relay is paid at, and its private key
-(whoever has the key can take the pay):
+web page is published.
+
+Nothing to set up: your relay's pay comes with your node's other rewards, at
+the same address (your reward address if you set one, else your node's wallet).
+
+Relay pay used to go to the relay key's own address. What was credited there
+stays there, and you need the relay key to claim it. This prints that address
+and the key (whoever has the key can take what is there; an older image calls it
+the pay address):
 
 ```bash
 docker exec satori-1 python /Satori/Neuron/relay_key.py
 ```
+
+To claim it, see "How you are paid" in the
+[relay bundle's README](https://github.com/SatoriNetwork/satori-relay#how-you-are-paid).
 
 Keep `~/satori/1/wallet`: it is enough to get the key back, because the command
 above prints it again from that folder. This line does not update itself:

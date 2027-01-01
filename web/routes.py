@@ -3898,25 +3898,19 @@ def register_routes(app):
         startup.networkDB.delete_relay(relay_url)
         return jsonify({'ok': True})
 
-    # ── Relay reward address ─────────────────────────────────────
+    # ── The relay key's own address ──────────────────────────────
 
     @app.route('/api/nostr/relay-address', methods=['GET'])
     @login_required
     def api_nostr_relay_address():
-        """The Base address central pays this node's relay at: the `address`
-        of central's /peer/relays entry for our Nostr pubkey (None if central
-        doesn't list our relay)."""
+        """The Base address of our Nostr key itself, where relay pay was
+        credited before it came with the node's other rewards."""
         startup = get_startup()
         if not startup or not getattr(startup, 'nostrPubkey', None):
             return jsonify({'error': 'Not ready'}), 503
-        ours = startup.nostrPubkey.lower()
-        try:
-            relays = startup.server.getRelays()
-        except Exception as e:
-            return jsonify({'nostr_pubkey': startup.nostrPubkey, 'error': str(e)}), 502
-        address = next((r.get('address') for r in relays
-                        if (r.get('nostr_pubkey') or '').lower() == ours), None)
-        return jsonify({'nostr_pubkey': startup.nostrPubkey, 'address': address})
+        from satorineuron.base_predict import evm_address_from_pubkey
+        return jsonify({'nostr_pubkey': startup.nostrPubkey,
+                        'address': evm_address_from_pubkey('02' + startup.nostrPubkey)})
 
     @app.route('/api/nostr/normalize-key', methods=['POST'])
     @login_required
@@ -3926,7 +3920,7 @@ def register_routes(app):
         Takes a Nostr secret (hex or nsec) and returns the normalized key
         that produces the even-y (0x02) compressed public key, so the key
         controls the Base address central derives from the Nostr pubkey
-        (`base_address`, where relay rewards are paid).
+        (`base_address`: where a relay whose key is not a node's is paid).
         """
         data = request.get_json(force=True, silent=True) or {}
         secret = (data.get('secret') or '').strip()
@@ -3947,7 +3941,7 @@ def register_routes(app):
                 normalize_nostr_secret)
             from satorineuron.base_predict import evm_address_from_pubkey
             result = normalize_nostr_secret(secret)
-            # the Base address central pays the relay at (same 02+x key)
+            # the Base address central derives from the Nostr pubkey (same 02+x key)
             result['base_address'] = evm_address_from_pubkey(result['evr_compressed'])
             return jsonify(result)
         except Exception as e:

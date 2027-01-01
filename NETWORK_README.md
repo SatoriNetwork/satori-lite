@@ -135,11 +135,13 @@ Known Nostr relays.
 ## Running a Relay
 
 Relay operators earn a share of each day's reward for keeping a relay up.
-The reward goes to the Base address of the relay's own Nostr public key, so
-you need no central account and no registration, only a Nostr keypair.
+A relay run with a node's key is paid with that node's other rewards, at the
+node's reward address if set, else its wallet. A relay run on its own, with its
+own Nostr key, is paid at the Base address of that key: it needs no central
+account and no registration, only a Nostr keypair.
 
-The simplest way is the node itself: it runs a relay for you, lists it so
-Satori finds it, and gives you its pay address and key. See
+The simplest way is the node itself: it runs a relay for you and lists it so
+Satori finds it, and there is nothing to set up for its pay. See
 [A public relay with one line](README.md#a-public-relay-with-one-line).
 
 The relay alone is the relay bundle,

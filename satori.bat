@@ -532,7 +532,7 @@ echo   stop        Stop the node container
 echo   restart     Pull the latest image and recreate the node container
 echo   logs        Show container logs
 echo   status      Show container status
-echo   relay-key   Show the address the relay is paid at, and its private key
+echo   relay-key   Show the relay key, and its own address where earlier relay pay is
 echo   --help      Show this help
 echo.
 echo Examples:
