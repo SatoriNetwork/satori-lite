@@ -65,6 +65,19 @@ def test_public_strfry_conf_listens_on_the_public_port():
     assert 'port = 7777' in conf
 
 
+@pytest.mark.parametrize('ceiling, asked', [
+    (524288, 131072),                 # docker's usual ceiling: the relay bundle's number
+    (relay_manager.resource.RLIM_INFINITY, 131072),
+    (4096, 4096),                     # a lower ceiling: strfry refuses to start on a limit past it
+])
+def test_the_relay_asks_for_the_open_files_of_a_node_a_connection(monkeypatch, ceiling, asked):
+    """Left at docker's 1024 a relay takes no new connection once about 1,000 nodes hold one."""
+    monkeypatch.setattr(relay_manager.resource, 'getrlimit', lambda what: (1024, ceiling))
+    manager = LocalRelayManager(DummyStartup())
+    for mode in ('public', 'private'):
+        assert f'\n    nofiles = {asked}\n' in manager._render_strfry_conf(mode, 'Relay', 'Desc')
+
+
 # ── The public relay stores Satori's events only ─────────────────────
 
 # What Satori's programs write to a relay. 34600-34610 and 25050: satorilib's satori_nostr.models; 10002: a neuron's
