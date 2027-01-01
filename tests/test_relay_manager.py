@@ -77,6 +77,7 @@ def _relay_policy(tmp_path, monkeypatch, mode='public'):
     one process, a line a request. Returns its answers."""
     monkeypatch.setattr(LocalRelayManager, '_mode_dir', lambda self, mode: tmp_path / mode)
     LocalRelayManager(DummyStartup())._write_mode_assets(mode)
+    _store(tmp_path, 0, mode)       # strfry makes its store before it asks about an event
     conf = (tmp_path / mode / 'strfry.conf').read_text()
     plugin = re.search(r'plugin = "(.+)"', conf).group(1)
     assert plugin == str(tmp_path / mode / 'write-policy.py')
@@ -88,6 +89,12 @@ def _relay_policy(tmp_path, monkeypatch, mode='public'):
         assert ran.returncode == 0, ran.stderr
         return [json.loads(answer) for answer in ran.stdout.splitlines()]
     return feed
+
+
+def _store(tmp_path, size, mode='public'):
+    """The mode's store, its file `size` bytes long, none of them on the disk."""
+    with open(tmp_path / mode / 'strfry-db' / 'data.mdb', 'wb') as store:
+        store.truncate(size)
 
 
 def _new(event_id, kind, source='IP4', pubkey='0' * 64):
@@ -130,6 +137,29 @@ def test_a_line_the_public_policy_cannot_read_lets_nothing_in_and_stops_nothing(
                    _new('no-kind', None), _new('text', '34601'), _new('list', [34601]), _new('next', 34601))
     assert [(answer['id'], answer['action']) for answer in answers] == [
         ('no-kind', 'reject'), ('text', 'reject'), ('list', 'reject'), ('next', 'accept')]
+
+
+def test_the_public_relay_runs_the_relay_bundles_policy(tmp_path, monkeypatch):
+    """One write policy for every public Satori relay: the relay bundle's, which satorilib holds a copy of."""
+    import satorilib
+    _relay_policy(tmp_path, monkeypatch)
+    assert ((tmp_path / 'public' / 'write-policy.py').read_text()
+            == (Path(satorilib.__file__).parent / 'relay' / 'write-policy.py').read_text())
+
+
+def test_a_full_public_relay_refuses_every_event_and_says_why(tmp_path, monkeypatch):
+    """Full is the store's file at 15/16 of its cap, the conf's mapsize. At the cap's last page strfry itself stops,
+    and nothing starts a node's relay again."""
+    feed = _relay_policy(tmp_path, monkeypatch)
+    cap = int(re.search(r'mapsize = (\d+)', (tmp_path / 'public' / 'strfry.conf').read_text()).group(1))
+    events = [_new(str(kind), kind) for kind in SATORI_KINDS]
+    _store(tmp_path, cap // 16 * 15 - 1)
+    assert feed(*events) == [{'id': str(kind), 'action': 'accept'} for kind in SATORI_KINDS]
+    _store(tmp_path, cap // 16 * 15)
+    assert feed(*events) == [{'id': str(kind), 'action': 'reject', 'msg': "error: this relay's store is full"}
+                             for kind in SATORI_KINDS]
+    assert feed(_new('other', 1)) == [{'id': 'other', 'action': 'reject',
+                                       'msg': 'blocked: this relay stores only Satori Network events, not kind 1'}]
 
 
 def test_private_relay_runs_the_policy_written_beside_its_conf(tmp_path, monkeypatch):
