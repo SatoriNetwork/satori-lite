@@ -15,7 +15,7 @@ RELAY = 'wss://relay.example.com'
 @pytest.fixture
 def neuron(tmp_path):
     return SimpleNamespace(networkDB=NetworkDB(str(tmp_path / 'network.db')), networkStreams=[], nostrPubkey='pub_me',
-                           discoverRelaySync=mock.Mock(return_value=[]))
+                           discoverRelaySync=mock.Mock(return_value=([], False)))
 
 
 @pytest.fixture
@@ -63,7 +63,7 @@ def test_the_limit_asked_for_is_the_most_that_comes_back(client, neuron):
 
 def test_a_stream_with_nothing_stored_is_empty_and_half_a_name_is_refused(client):
     assert _values(client, stream_name='gold', provider_pubkey='pub_a').get_json() == {
-        'observations': [], 'predictions': []}
+        'observations': [], 'predictions': [], 'observation_count': 0, 'prediction_count': 0}
     assert _values(client, stream_name='gold').status_code == 400
     assert _values(client, provider_pubkey='pub_a').status_code == 400
 
@@ -130,8 +130,8 @@ def test_a_data_source_with_a_url_and_no_parser_is_not_saved(client, neuron):
 def test_a_relays_streams_say_which_are_subscribed_and_which_are_mine(client, neuron):
     neuron.networkDB.subscribe(GOLD, RELAY)
     neuron.networkDB.add_publication('rain')
-    neuron.discoverRelaySync.return_value = [
-        dict(GOLD), {**GOLD, 'nostr_pubkey': 'pub_b'}, {'stream_name': 'rain', 'nostr_pubkey': 'pub_me'}]
+    neuron.discoverRelaySync.return_value = ([
+        dict(GOLD), {**GOLD, 'nostr_pubkey': 'pub_b'}, {'stream_name': 'rain', 'nostr_pubkey': 'pub_me'}], False)
     got = client.get('/api/network/streams/relay', query_string={'url': RELAY}).get_json()['streams']
     assert [(s['nostr_pubkey'], s['subscribed'], s['is_mine']) for s in got] == [
         ('pub_a', True, False), ('pub_b', False, False), ('pub_me', False, True)]

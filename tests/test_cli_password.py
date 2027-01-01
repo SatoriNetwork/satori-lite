@@ -5,10 +5,11 @@ import pty
 import sys
 import tty
 import types
+from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, '/Satori/Neuron')
+sys.path.insert(0, str(Path(__file__).parent.parent / 'neuron-lite'))
 
 
 @pytest.fixture
