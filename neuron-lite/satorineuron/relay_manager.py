@@ -23,6 +23,12 @@ DEFAULT_PRIVATE_PORT = 7171
 STARTUP_WAIT_SECONDS = 10
 STOP_WAIT_SECONDS = 8
 DEFAULT_STRFRY_BIN = '/usr/local/bin/strfry'
+# strfry writes a line to its log for each event, taken or refused: past LOG_MAX_BYTES the log is cut to its last
+# LOG_KEEP_BYTES (the relay bundle's limit: docker keeps 3 files of 10 MB a service), looked at every LOG_CHECK_SECONDS.
+LOG_MAX_BYTES = 30 * 1024 * 1024
+LOG_KEEP_BYTES = 10 * 1024 * 1024
+LOG_CHECK_SECONDS = 60
+LOG_TAIL_BYTES = 64 * 1024      # what a status reads of the log for the last event's time
 
 
 class LocalRelayManager:
@@ -428,12 +434,35 @@ class LocalRelayManager:
                 start_new_session=True,
             )
         self._write_pid(mode, process.pid)
+        threading.Thread(target=self._keep_log_cut, args=(mode, process.pid), daemon=True).start()
         if not self._wait_for_relay(port):
             self._stop_mode_process(mode)
             raise RuntimeError(f'embedded {mode} relay failed health check on port {port}')
         logging.info(
             f'Relay: started embedded {mode} strfry process on port {port}',
             color='green')
+
+    def _keep_log_cut(self, mode: str, pid: int) -> None:
+        """For as long as the relay started as this process runs. A clock, since a relay nobody looks at is written to
+        all the same."""
+        while self._is_process_alive(pid):
+            self._cut_log(mode)
+            time.sleep(LOG_CHECK_SECONDS)
+
+    def _cut_log(self, mode: str) -> None:
+        """Cut in place: strfry holds the file open to append, so its next line lands at the new end."""
+        try:
+            with open(self._log_path(mode), 'r+b') as log:
+                if log.seek(0, os.SEEK_END) <= LOG_MAX_BYTES:
+                    return
+                log.seek(-LOG_KEEP_BYTES, os.SEEK_END)
+                log.readline()      # the rest of the line the cut lands in
+                kept = log.read()
+                log.seek(0)
+                log.write(kept)
+                log.truncate()
+        except OSError:
+            pass                    # no log yet, or one that cannot be written: the next look tries again
 
     @staticmethod
     def _can_bind_port(port: int) -> bool:
@@ -511,12 +540,11 @@ class LocalRelayManager:
         return latest.isoformat().replace('+00:00', 'Z')
 
     def _log_last_event_time(self, mode: str) -> datetime | None:
-        log_path = self._log_path(mode)
-        if not log_path.exists():
-            return None
         try:
-            lines = log_path.read_text(errors='ignore').splitlines()[-200:]
-        except Exception:
+            with open(self._log_path(mode), 'rb') as log:
+                log.seek(max(0, log.seek(0, os.SEEK_END) - LOG_TAIL_BYTES))
+                lines = log.read().decode(errors='ignore').splitlines()
+        except OSError:
             return None
         for line in reversed(lines):
             if 'Inserted event.' not in line and 'Deleting event (d-tag).' not in line:
@@ -547,7 +575,7 @@ class LocalRelayManager:
         logging.info(f'Relay: wrote embedded {mode} relay assets', color='blue')
 
     def _render_strfry_conf(self, mode: str, relay_name: str, relay_description: str) -> str:
-        return f'''##\n## Satori Lite managed embedded strfry configuration\n##\n\ndb = "{self._db_dir(mode)}/"\n\ndbParams {{\n    maxreaders = 256\n    mapsize = 10995116277760\n    noReadAhead = false\n}}\n\nevents {{\n    maxEventSize = 65536\n    rejectEventsNewerThanSeconds = 900\n    rejectEventsOlderThanSeconds = 94608000\n    rejectEphemeralEventsOlderThanSeconds = 60\n    ephemeralEventsLifetimeSeconds = 300\n    maxNumTags = 2000\n    maxTagValSize = 1024\n}}\n\nrelay {{\n    bind = "0.0.0.0"\n    port = {self._runtime_port(mode)}\n    nofiles = 0\n    realIpHeader = "x-real-ip"\n\n    info {{\n        name = "{relay_name}"\n        description = "{relay_description}"\n        pubkey = "{self.startup.nostrPubkey or ''}"\n        contact = ""\n        icon = ""\n        nips = ""\n    }}\n\n    maxWebsocketPayloadSize = 131072\n    maxReqFilterSize = 200\n    autoPingSeconds = 55\n    enableTcpKeepalive = false\n    queryTimesliceBudgetMicroseconds = 10000\n    maxFilterLimit = 500\n    maxSubsPerConnection = 20\n\n    writePolicy {{\n        plugin = "{self._policy_path(mode)}"\n    }}\n\n    compression {{\n        enabled = true\n        slidingWindow = true\n    }}\n\n    logging {{\n        dumpInAll = false\n        dumpInEvents = false\n        dumpInReqs = false\n        dbScanPerf = false\n        invalidEvents = true\n    }}\n\n    numThreads {{\n        ingester = 3\n        reqWorker = 3\n        reqMonitor = 3\n        negentropy = 2\n    }}\n\n    negentropy {{\n        enabled = true\n        maxSyncEvents = 1000000\n    }}\n}}\n'''
+        return f'''##\n## Satori Lite managed embedded strfry configuration\n##\n\ndb = "{self._db_dir(mode)}/"\n\ndbParams {{\n    maxreaders = 256\n    mapsize = 8589934592\n    noReadAhead = false\n}}\n\nevents {{\n    maxEventSize = 65536\n    rejectEventsNewerThanSeconds = 900\n    rejectEventsOlderThanSeconds = 94608000\n    rejectEphemeralEventsOlderThanSeconds = 60\n    ephemeralEventsLifetimeSeconds = 300\n    maxNumTags = 2000\n    maxTagValSize = 1024\n}}\n\nrelay {{\n    bind = "0.0.0.0"\n    port = {self._runtime_port(mode)}\n    nofiles = 0\n    realIpHeader = "x-real-ip"\n\n    info {{\n        name = "{relay_name}"\n        description = "{relay_description}"\n        pubkey = "{self.startup.nostrPubkey or ''}"\n        contact = ""\n        icon = ""\n        nips = ""\n    }}\n\n    maxWebsocketPayloadSize = 131072\n    maxReqFilterSize = 200\n    autoPingSeconds = 55\n    enableTcpKeepalive = false\n    queryTimesliceBudgetMicroseconds = 10000\n    maxFilterLimit = 500\n    maxSubsPerConnection = 20\n\n    writePolicy {{\n        plugin = "{self._policy_path(mode)}"\n    }}\n\n    compression {{\n        enabled = true\n        slidingWindow = true\n    }}\n\n    logging {{\n        dumpInAll = false\n        dumpInEvents = false\n        dumpInReqs = false\n        dbScanPerf = false\n        invalidEvents = true\n    }}\n\n    numThreads {{\n        ingester = 3\n        reqWorker = 3\n        reqMonitor = 3\n        negentropy = 2\n    }}\n\n    negentropy {{\n        enabled = true\n        maxSyncEvents = 1000000\n    }}\n}}\n'''
 
     @staticmethod
     def _render_policy(constants: str, helpers: str, decide: str) -> str:
