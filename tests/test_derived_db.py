@@ -3,6 +3,7 @@ making a derived stream (with the owner's zone it takes) and its privacy, and th
 
 The rules are in docs/derived-streams.md ("Tables", "Privacy", "Time zone").
 """
+import importlib
 import json
 import sqlite3
 from unittest import mock
@@ -511,7 +512,9 @@ class TestOwnerZoneFollows:
             if name == KM:
                 raise ValueError('refused')
             return real(db_, name, params)
-        with mock.patch('satorineuron.derived.create.update', update):
+        # The module by its full name: `derived.create` is the function of that name.
+        module = importlib.import_module('satorineuron.derived.create')
+        with mock.patch.object(module, 'update', update):
             assert derived.set_owner_tz(db, 'Asia/Kolkata') == ['owntracks-cd-km-per-day']
         assert derived.owner_tz(db) == 'Asia/Kolkata'
         assert db.get_derived(KM)['tz_from'] == 'default'

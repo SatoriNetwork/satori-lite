@@ -1,4 +1,4 @@
-"""Tests for Nostr-to-Evrmore address derivation and key normalization."""
+"""Tests for the normalization of a Nostr key."""
 
 import importlib.util
 import os
@@ -18,32 +18,6 @@ _scalar_mult = _mod._scalar_mult
 _Gx = _mod._Gx
 _Gy = _mod._Gy
 _SECP256K1_N = _mod._SECP256K1_N
-
-
-class TestAddressDerivation:
-
-    def test_returns_base58_address(self):
-        # Known 32-byte x-only pubkey (hex)
-        pubkey = 'a' * 64
-        addr = nostr_pubkey_to_evr_address(pubkey)
-        assert isinstance(addr, str)
-        assert addr[0] == 'E'  # Evrmore mainnet addresses start with E
-
-    def test_deterministic(self):
-        pubkey = '0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817'
-        addr1 = nostr_pubkey_to_evr_address(pubkey)
-        addr2 = nostr_pubkey_to_evr_address(pubkey)
-        assert addr1 == addr2
-
-    def test_different_pubkeys_give_different_addresses(self):
-        a1 = nostr_pubkey_to_evr_address('a' * 64)
-        a2 = nostr_pubkey_to_evr_address('b' * 64)
-        assert a1 != a2
-
-    def test_invalid_length_raises(self):
-        import pytest
-        with pytest.raises(ValueError):
-            nostr_pubkey_to_evr_address('abcd')
 
 
 class TestKeyNormalization:

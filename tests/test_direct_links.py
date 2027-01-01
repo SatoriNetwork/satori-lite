@@ -185,9 +185,11 @@ class TestInit:
 
     @pytest.fixture
     def asyncioLog(self, monkeypatch):
-        """asyncio's logger as the process has it, on an image whose aioice is the leaking 0.10 (the test venv's is not), put back."""
+        """asyncio's logger with no filter on it (an earlier test's neuron leaves one), on an image whose aioice is the leaking
+        0.10 (the test venv's is not), put back."""
         logger = logging.getLogger('asyncio')
         filters = list(logger.filters)
+        logger.filters.clear()
         monkeypatch.setattr('importlib.metadata.version', lambda name: '0.10.2')
         yield logger
         logger.filters[:] = filters
