@@ -1493,6 +1493,7 @@ class TestIceDownAtStart:
             await until(lambda: clock.now >= 1800)
         finally:
             await end(task)
+        asked = [t for t in asked if t <= 1800]  # the clock runs on till the poll sees it, and past the hour a pass comes between
         assert asked[0] == 0 and len(asked) >= 20  # at the first pass, and about once a minute after it
         gaps = [b - a for a, b in zip(asked, asked[1:])]
         assert all(60 <= g <= 75 for g in gaps)
