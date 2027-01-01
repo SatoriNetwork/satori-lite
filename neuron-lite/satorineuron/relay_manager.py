@@ -628,29 +628,18 @@ def get_d_tag(event):
 
 
 def relay_has_my_source_stream(source_stream):
+    # One event of the owner's that announces the stream or carries its value, found by strfry's indexes.
+    wanted = {{"authors": sorted(MY_PUBKEYS), "kinds": [34600, 34601], "#d": [source_stream], "limit": 1}}
     try:
-        raw = subprocess.check_output(
-            [STRFRY_BIN, "--config={self._conf_path('private')}", "export"],
+        found = subprocess.check_output(
+            [STRFRY_BIN, "--config={self._conf_path('private')}", "scan", json.dumps(wanted)],
             text=True,
             stderr=subprocess.DEVNULL,
         )
     except Exception as exc:
         print(f"error: failed to query relay db: {{exc}}", file=sys.stderr, flush=True)
         return False
-
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line.startswith("{{"):
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if (event.get("pubkey") in MY_PUBKEYS and get_d_tag(event) == source_stream
-                and event.get("kind") in (34600, 34601)):
-            return True
-
-    return False
+    return bool(found.strip())
 
 
 def refusal(request):

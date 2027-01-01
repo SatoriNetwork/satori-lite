@@ -172,19 +172,31 @@ def test_private_relay_runs_the_policy_written_beside_its_conf(tmp_path, monkeyp
 
 
 def test_the_private_relay_takes_a_strangers_prediction_of_a_stream_its_owner_publishes(tmp_path, monkeypatch):
-    """The policy asks strfry what the store holds of the owner's: here a strfry whose export is one announcement."""
+    """The policy asks strfry for one event of the owner's that announces the stream or carries its value, never for
+    the whole store: here a strfry that answers a scan from three events it holds."""
+    held = [{'pubkey': DummyStartup.nostrPubkey, 'kind': 34600, 'tags': [['d', 'a-stream']]},
+            {'pubkey': 'cd' * 32, 'kind': 34601, 'tags': [['d', 'b-stream']]},
+            {'pubkey': DummyStartup.nostrPubkey, 'kind': 1, 'tags': [['d', 'c-stream']]}]
     strfry = tmp_path / 'strfry'
-    held = {'pubkey': DummyStartup.nostrPubkey, 'kind': 34600, 'tags': [['d', 'a-stream']]}
-    strfry.write_text(f"#!/bin/sh\n[ \"$2\" = export ] && echo '{json.dumps(held)}'\n")
+    strfry.write_text(f"""#!{sys.executable}
+import json, sys
+assert sys.argv[1] == '--config={tmp_path / 'private' / 'strfry.conf'}' and sys.argv[2] == 'scan', sys.argv
+wanted = json.loads(sys.argv[3])
+assert wanted['limit'] == 1
+for event in {held!r}:
+    if event['pubkey'] in wanted['authors'] and event['kind'] in wanted['kinds'] and event['tags'][0][1] in wanted['#d']:
+        print(json.dumps(event))
+""")
     strfry.chmod(0o755)
     monkeypatch.setattr(relay_manager, 'DEFAULT_STRFRY_BIN', str(strfry))
     feed = _relay_policy(tmp_path, monkeypatch, 'private')
     answers = feed(_new('of-mine', 34601, d='a-stream_pred'), _new('of-anothers', 34601, d='b-stream_pred'),
-                   _new('a-stream', 34601))
+                   _new('of-no-stream', 34601, d='c-stream_pred'), _new('a-stream', 34601))
     assert answers[0] == {'id': 'of-mine', 'action': 'accept'}
-    assert [answer['action'] for answer in answers[1:]] == ['reject', 'reject']
-    assert answers[1]['msg'].startswith('blocked: foreign prediction does not target an owned source stream (')
-    assert answers[2]['msg'].startswith('blocked: foreign pubkey may not publish non-prediction streams (')
+    assert [answer['action'] for answer in answers[1:]] == ['reject'] * 3
+    for answer in answers[1:3]:
+        assert answer['msg'].startswith('blocked: foreign prediction does not target an owned source stream (')
+    assert answers[3]['msg'].startswith('blocked: foreign pubkey may not publish non-prediction streams (')
 
 
 def test_a_line_the_private_policy_cannot_read_lets_nothing_in_and_stops_nothing(tmp_path, monkeypatch):
