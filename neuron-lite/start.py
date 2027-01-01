@@ -238,6 +238,9 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         self._dataSourceTasks: dict = {}  # stream_name -> (asyncio.Task, the settings it fetches with)
         self._networkFirstRun: bool = True
         self.networkStreams: list = []  # All discovered streams across relays
+        # The relays that list is not complete for: discovery cut short, or
+        # the freshness check failed.
+        self.networkDiscoveryCut: list = []
         self._networkDiscovering: bool = False  # a discovery run is under way
         self.networkDB = self._initNetworkDB()
         self.latestObservationTime: float = 0
@@ -1059,23 +1062,27 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
     async def _networkLinkOpen(self, provider: str, ConfigClass):
         """A link to a publisher: its loopback socket, a client on it following
         this publisher's streams, and the listener that takes what it delivers."""
-        from satorilib.satori_nostr import SatoriNostr
+        from satorilib.satori_nostr import LinkFrames, SatoriNostr
         from satorineuron.direct import link_label
         from satorineuron.direct_bridge import Bridge
         link = SimpleNamespace(
             provider=provider, label=link_label(provider), bridge=None, client=None, task=None, wasUp=False)
+        # what the peer sends that no honest link would is not given to the client
+        link.frames = LinkFrames(link.label)
         try:
             # In the table before the client starts: its drop may come from then on.
             link.bridge = await Bridge.open(
                 provider, self._direct.dial,
                 onDrop=lambda: self._networkLinkDropped(provider),
                 onOpen=lambda: self._networkLinkUp(link),
-                onEnd=lambda why: self._networkLinkDown(link, why))
+                onEnd=lambda why: self._networkLinkDown(link, why),
+                passes=link.frames)
             self._networkLinks[provider] = link
             link.client = SatoriNostr(ConfigClass(
                 keys=self._networkSecretHex,
                 relay_urls=[link.bridge.url],
-                follow_public=False))
+                follow_public=False,
+                link=True))
             # The bridge can give up, and so end the link, at either await below. A
             # client's start() is running only once it returns, so the end made during
             # it could not stop it: end the link again with the client now running (the
@@ -1135,6 +1142,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 await close()
             except Exception as e:
                 logging.debug(f'Network: direct link to {link.label}: closing a part of it failed: {e}')
+        link.frames.end()  # says what was not passed and no warning has yet
 
     def _networkRelayLock(self, relay_url: str) -> asyncio.Lock:
         """Held while a relay's client is made or stopped: two connects at once
@@ -1606,46 +1614,60 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                     except Exception as e:
                         logging.warning(f'Market: paying for {obs.stream_name} failed: {e}')
 
-    async def _networkCheckFreshnessBatch(self, client, streams) -> dict:
+    # The streams whose latest observations are asked for, and held, at once.
+    FRESHNESS_BATCH = 500
+
+    async def _networkCheckFreshnessBatch(
+            self, client, streams, unanswered=None) -> dict:
         """Whether each of a relay's streams is publishing, by its latest
         observation there, which is saved when this neuron follows the stream
         and can read it (discovery passes every stream of the relay).
 
-        One relay round trip per 200 providers. Returns {(nostr_pubkey,
-        stream_name): (last_obs_time, is_active)}.
+        Asked FRESHNESS_BATCH streams at a time. One the relay fails to answer
+        ends the asking: its streams and those after it read as not
+        publishing, and the failure is added to `unanswered`, a list, where
+        one is given. Returns {(nostr_pubkey, stream_name): (last_obs_time,
+        is_active)}.
         """
-        pairs = [(s.nostr_pubkey, s.stream_name) for s in streams]
-        try:
-            latest = await client.get_last_observation_events(pairs)
-        except Exception as e:
-            logging.warning(f'Network: batch freshness check failed: {e}')
-            latest = {}
-        result = {}
-        for s in streams:
-            key = (s.nostr_pubkey, s.stream_name)
-            event = latest.get(key)
-            if event is None:
-                result[key] = (None, False)
-                continue
-            obs = client.parse_observation_event(event)
-            if obs and obs.observation:
-                ts = obs.observation.timestamp
+        # not publishing, until an observation says otherwise
+        result = dict.fromkeys(
+            ((s.nostr_pubkey, s.stream_name) for s in streams), (None, False))
+        for i in range(0, len(streams), self.FRESHNESS_BATCH):
+            batch = streams[i:i + self.FRESHNESS_BATCH]
+            latest = {}  # the last batch's are let go first
+            try:
+                latest = await client.get_last_observation_events(
+                    [(s.nostr_pubkey, s.stream_name) for s in batch])
+            except Exception as e:
+                logging.warning(f'Network: batch freshness check failed: {e}')
+                if unanswered is not None:
+                    unanswered.append(e)
+                break
+            for s in batch:
+                key = (s.nostr_pubkey, s.stream_name)
+                event = latest.get(key)
+                if event is None:
+                    continue
+                obs = client.parse_observation_event(event)
+                if obs and obs.observation:
+                    ts = obs.observation.timestamp
+                    try:
+                        if await asyncio.to_thread(
+                                self.networkDB.is_subscribed,
+                                obs.stream_name, obs.nostr_pubkey):
+                            await self._networkProcessObservation(obs)
+                    except Exception:
+                        pass
+                else:
+                    # Paid stream we can't decrypt: header timestamp still works
+                    ts = event.created_at().as_secs()
+                # A relay's streams are anyone's: one whose time or cadence is
+                # not a number is not active, and the others are still looked
+                # at.
                 try:
-                    if await asyncio.to_thread(
-                            self.networkDB.is_subscribed,
-                            obs.stream_name, obs.nostr_pubkey):
-                        await self._networkProcessObservation(obs)
+                    result[key] = (ts, s.is_likely_active(ts))
                 except Exception:
                     pass
-            else:
-                # Paid stream we can't decrypt: header timestamp still works
-                ts = event.created_at().as_secs()
-            # A relay's streams are anyone's: one whose time or cadence is not
-            # a number is not active, and the others are still looked at.
-            try:
-                result[key] = (ts, s.is_likely_active(ts))
-            except Exception:
-                result[key] = (None, False)
         return result
 
     # ── Central's other streams as inputs ────────────────────────────────
@@ -3339,6 +3361,16 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 or (isinstance(meta, dict)
                     and bool(meta.get('source_stream_name'))))
 
+    async def _networkCatalog(self, client) -> tuple:
+        """What a relay's discovery lists, and whether it was cut short: then
+        it is only a part of what the relay holds (DiscoveryCut)."""
+        from satorilib.satori_nostr import DiscoveryCut
+        try:
+            return await client.discover_datastreams(limit=None), False
+        except DiscoveryCut as e:
+            logging.warning(f'Network discover: {e}')
+            return e.datastreams, True
+
     async def _networkDiscover(self, ConfigClass):
         """On-demand discovery: connect to all relays, find all streams.
 
@@ -3367,16 +3399,22 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             logging.warning(f'Network discover: could not read added relays: {e}')
 
         all_streams = []
+        cut = []
         for relay_url in relay_urls:
             client = await self._networkConnect(relay_url, ConfigClass)
             if not client:
                 continue
             try:
+                listed, short = await self._networkCatalog(client)
+                if short:
+                    cut.append(relay_url)
                 streams = [
-                    s for s in await client.discover_datastreams(limit=None)
-                    if not self._networkIsPrediction(s)]
+                    s for s in listed if not self._networkIsPrediction(s)]
+                unanswered = []
                 fresh = await self._networkCheckFreshnessBatch(
-                    client, streams)
+                    client, streams, unanswered)
+                if unanswered and not short:
+                    cut.append(relay_url)
                 for s in streams:
                     d = s.to_dict()
                     d['relay_url'] = relay_url
@@ -3394,18 +3432,25 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 await self._networkDisconnect(relay_url)
 
         self.networkStreams = all_streams
+        self.networkDiscoveryCut = cut
 
     async def _networkDiscoverRelay(self, relay_url: str, ConfigClass):
-        """Discover streams on a single relay. Returns list of stream dicts."""
+        """Discover streams on a single relay. Returns list of stream dicts,
+        and whether it is not complete: discovery cut short, or the freshness
+        check failed."""
         client = await self._networkConnect(relay_url, ConfigClass)
         if not client:
-            return []
+            return [], False
         result = []
+        short = False
         try:
+            listed, short = await self._networkCatalog(client)
             streams = [
-                s for s in await client.discover_datastreams(limit=None)
-                if not self._networkIsPrediction(s)]
-            fresh = await self._networkCheckFreshnessBatch(client, streams)
+                s for s in listed if not self._networkIsPrediction(s)]
+            unanswered = []
+            fresh = await self._networkCheckFreshnessBatch(
+                client, streams, unanswered)
+            short = short or bool(unanswered)
             for s in streams:
                 d = s.to_dict()
                 d['relay_url'] = relay_url
@@ -3417,19 +3462,20 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                 f'Network discover: failed on {relay_url}: {e}')
         if relay_url not in self._neededRelays():
             await self._networkDisconnect(relay_url)
-        return result
+        return result, short
 
-    def discoverRelaySync(self, relay_url: str) -> list:
+    def discoverRelaySync(self, relay_url: str) -> tuple:
         """Discover streams on a single relay from a sync context.
 
-        Blocks until discovery completes and returns the stream list.
+        Blocks until discovery completes and returns the stream list, and
+        whether it is not complete.
         """
         from satorilib.satori_nostr import SatoriNostrConfig
         if not hasattr(self, '_networkSecretHex'):
-            return []
+            return [], False
         loop = getattr(self, '_networkLoop', None)
         if loop is None or loop.is_closed():
-            return []
+            return [], False
         future = asyncio.run_coroutine_threadsafe(
             self._networkDiscoverRelay(relay_url, SatoriNostrConfig), loop)
         return future.result(timeout=30)
@@ -4474,7 +4520,7 @@ def getStart() -> Union[StartupDag, None]:
 
 
 if __name__ == "__main__":
-    logging.info("Starting Satori Neuron", color="green")
+    logging.info("Starting Satori Node", color="green")
 
     # Web UI will be started after initialization completes
     # (called from start() or startWorker() methods after reward address sync)

@@ -145,7 +145,7 @@ def test_the_alias_balance_is_the_neurons(menus):
 def test_another_alias_for_the_satori_contract_is_shown_beside_it_both_named(menus):
     out, _ = menus(Manager(onchain=ONCHAIN), 'Check Balance', 'Alias Balance')
     own, contract = out.split("Satori contract's alias:")
-    assert "This neuron's alias:" in own and ALIAS in own
+    assert "This node's alias:" in own and ALIAS in own
     assert ONCHAIN in contract and 'SATORI:  7\n' in contract
 
 

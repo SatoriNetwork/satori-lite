@@ -1173,7 +1173,7 @@ def test_the_doc_quotes_the_panels_line_once_and_the_readme_the_same_line_by_its
     doc = repo_file('docs', 'agent-mcp.md')
     assert [l for l in doc.splitlines() if l.startswith('claude mcp add')] == [line]
     readme = repo_file('mcp-server', 'README.md')
-    assert panel_line(page, "<your neuron's address>", '<the token>', "<its fingerprint>") in readme
+    assert panel_line(page, "<your node's address>", '<the token>', "<its fingerprint>") in readme
     assert line.split(' -- ', 1)[1] in readme
 
 

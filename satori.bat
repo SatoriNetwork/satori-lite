@@ -98,7 +98,7 @@ goto :unknown
     call :resolve_ui_bind
     set "KEYDIR=!DATA_DIR!\wallet"
     call :has_keys
-    if not defined HAS_KEYS echo Note: !DATA_DIR!\wallet has no keys, so a new wallet will be made there. If you had a neuron before, its keys are in the folder it ran from.
+    if not defined HAS_KEYS echo Note: !DATA_DIR!\wallet has no keys, so a new wallet will be made there. If you had a node before, its keys are in the folder it ran from.
 
     if "%LOCAL_MODE%"=="false" (
         echo Pulling latest image...
@@ -330,8 +330,8 @@ call :has_keys
 if not defined HAS_KEYS exit /b 0
 set "AGAIN=!CMD!"
 if "!LOCAL_MODE!"=="true" set "AGAIN=local !AGAIN!"
-echo Error: !HERE! has no keys, but an older Satori neuron left a wallet in !OLD!.
-echo A neuron made here would start on a new, empty wallet, so nothing was changed.
+echo Error: !HERE! has no keys, but an older Satori node left a wallet in !OLD!.
+echo A node made here would start on a new, empty wallet, so nothing was changed.
 echo To use the old wallet, run these one at a time and stop if one fails.
 echo If Docker says there is no container satorineuron, go on.
 call :say_cmd
@@ -424,7 +424,7 @@ exit /b 1
 
 :wallet_elsewhere
 echo Error: container !CONTAINER_NAME! keeps its wallet in !THERE!, not in !HERE!.
-echo Restarting from this folder would start the neuron on a different wallet, so nothing was changed.
+echo Restarting from this folder would start the node on a different wallet, so nothing was changed.
 rem The folder to run from is two up, when the wallet is in its N\wallet
 set "FROM="
 if "!THERE:~1,1!"==":" for %%p in ("!THERE!\..\..") do set "FROM=%%~fp"
@@ -460,7 +460,7 @@ echo   docker stop !CONTAINER_NAME!
 echo   docker rename !CONTAINER_NAME! !KEPT!
 set "TARGET=!cd!"
 call :print_again
-if defined HERE_KEYS echo That starts the neuron with the wallet in !HERE!.
+if defined HERE_KEYS echo That starts the node with the wallet in !HERE!.
 if not defined HERE_KEYS echo That makes a new, empty wallet, because !HERE! has no keys.
 exit /b 1
 
@@ -492,11 +492,11 @@ set "KEYDIR=!HERE!"
 call :has_keys
 if not defined HAS_KEYS echo !HERE! has no keys, so restart would make a new, empty wallet there.
 :inside_end
-echo The old container is kept as !KEPT!. Do not remove it until your neuron runs with your wallet.
+echo The old container is kept as !KEPT!. Do not remove it until your node runs with your wallet.
 exit /b 1
 
 :help
-echo Satori Neuron
+echo Satori Node
 echo.
 echo Usage: satori [local] [instance] [command]
 echo.
@@ -527,12 +527,12 @@ echo   (number)    Instance number (default: 1)
 echo.
 echo Commands:
 echo   (none)      Enter interactive CLI
-echo   start       Start the neuron container
-echo   stop        Stop the neuron container
-echo   restart     Pull the latest image and recreate the neuron container
+echo   start       Start the node container
+echo   stop        Stop the node container
+echo   restart     Pull the latest image and recreate the node container
 echo   logs        Show container logs
 echo   status      Show container status
-echo   relay-key   Show the address the relay is paid at, and its private key
+echo   relay-key   Show the relay key, and its own address where earlier relay pay is
 echo   --help      Show this help
 echo.
 echo Examples:
@@ -553,12 +553,12 @@ exit /b 0
 call :check_start
 if errorlevel 1 exit /b 1
 docker start %CONTAINER_NAME%
-echo Satori neuron %INSTANCE% started (port %PORT%)
+echo Satori node %INSTANCE% started (port %PORT%)
 exit /b 0
 
 :stop
 docker stop %CONTAINER_NAME% 2>nul
-echo Satori neuron %INSTANCE% stopped
+echo Satori node %INSTANCE% stopped
 exit /b 0
 
 :restart
@@ -568,12 +568,12 @@ call :check_wallet
 if errorlevel 1 exit /b 1
 call :check_old_install
 if errorlevel 1 exit /b 1
-echo Restarting Satori neuron %INSTANCE%...
+echo Restarting Satori node %INSTANCE%...
 docker stop %CONTAINER_NAME% 2>nul
 docker rm %CONTAINER_NAME% 2>nul
 call :create_container
 if %errorlevel% neq 0 exit /b 1
-echo Satori neuron %INSTANCE% restarted with latest image (port %PORT%)
+echo Satori node %INSTANCE% restarted with latest image (port %PORT%)
 exit /b 0
 
 :logs
@@ -587,10 +587,10 @@ exit /b %errorlevel%
 :status
 docker ps --format "{{.Names}}" | findstr /r "^%CONTAINER_NAME%$" >nul 2>&1
 if %errorlevel% equ 0 (
-    echo Satori neuron %INSTANCE% is running (port %PORT%)
+    echo Satori node %INSTANCE% is running (port %PORT%)
     docker ps --filter "name=%CONTAINER_NAME%" --format "Container: {{.Names}}\nStatus: {{.Status}}\nCreated: {{.CreatedAt}}"
 ) else (
-    echo Satori neuron %INSTANCE% is not running
+    echo Satori node %INSTANCE% is not running
 )
 exit /b 0
 
@@ -602,7 +602,7 @@ call :check_start
 if errorlevel 1 goto :cli_refused
 call :check_create
 if errorlevel 1 goto :cli_refused
-echo Satori neuron %INSTANCE% is not running. Starting on port %PORT%...
+echo Satori node %INSTANCE% is not running. Starting on port %PORT%...
 
 docker start %CONTAINER_NAME% >nul 2>&1
 if %errorlevel% equ 0 (

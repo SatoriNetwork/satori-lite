@@ -441,7 +441,7 @@ def test_stop_keeps_the_container(box):
     box.container(None)     # its wallet would be lost with it
     code, out = box.run('stop')
     assert code == 0, out
-    assert 'Satori neuron 1 stopped' in out and 'removed' not in out
+    assert 'Satori node 1 stopped' in out and 'removed' not in out
     assert box.calls()[1:] == ['stop satori-1']
 
 
@@ -534,7 +534,7 @@ def test_a_container_that_will_not_start_is_no_new_install(box):
     stopped(box, None)
     box.state('fail-start')
     code, out = box.run()
-    assert 'older Satori neuron' not in out
+    assert 'older Satori node' not in out
 
 
 def test_bare_makes_nothing_in_a_folder_cmd_cannot_handle(box):
@@ -658,7 +658,7 @@ def test_a_neuron_that_has_its_own_folder_is_not_asked_about_the_old_one(box):
     box.container(box.home / '1' / 'wallet')
     code, out = box.run('restart')
     assert code == 0, out
-    assert 'older Satori neuron' not in out and NOTE in out
+    assert 'older Satori node' not in out and NOTE in out
 
 
 @pytest.mark.skipif(WINE, reason="Wine's findstr has no [0-9], so no instance number")
@@ -667,4 +667,4 @@ def test_a_second_instance_is_not_asked_about_the_old_one(box):
     nothing_yet(box)
     code, out = box.run('2', 'restart')
     assert code == 0, out
-    assert 'older Satori neuron' not in out and NOTE in out
+    assert 'older Satori node' not in out and NOTE in out

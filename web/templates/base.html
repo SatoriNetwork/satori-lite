@@ -3,7 +3,7 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
-    <title>{% block title %}Satori Neuron{% endblock %}</title>
+    <title>{% block title %}Satori Node{% endblock %}</title>
     <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='img/satori-logo.svg') }}">
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
@@ -2038,6 +2038,11 @@
             return Promise.resolve(legacy());
         }
 
+        // A time as an exported CSV writes it, in UTC: '2026-12-30 00:00:00', which a spreadsheet reads as a date.
+        function csvTime(date) {
+            return isNaN(date) ? '' : date.toISOString().slice(0, 19).replace('T', ' ');
+        }
+
         // A new code, for a lost phone, cuts off every phone set up before. Every page that offers New code makes it
         // here: asked first, answered in `area`, under its button. Resolves to the new code's answer, else null.
         // `setUp`, from a page that does not show the code, is where a phone is set up with it: the answer links there.
@@ -2059,10 +2064,10 @@
                 const link = setUp && Object.assign(document.createElement('a'), {href: setUp, textContent: 'Set up your phone',
                     className: 'd-block mt-1 fw-semibold text-reset text-decoration-underline'});
                 if (data.cut_off) say('Phones set up before are cut off', 'success', link);
-                else say('The new code is made, but our server did not take it yet, so phones set up before are not cut off. This neuron keeps telling it.', 'warning', link);
+                else say('The new code is made, but our server did not take it yet, so phones set up before are not cut off. This node keeps telling it.', 'warning', link);
                 return data;
             } catch (err) {
-                say('No answer from the neuron: the new code may not have been made. Press New code again.', 'danger');
+                say('No answer from the node: the new code may not have been made. Press New code again.', 'danger');
                 return null;
             } finally {
                 button.disabled = false;

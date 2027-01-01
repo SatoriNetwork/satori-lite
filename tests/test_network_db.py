@@ -1024,7 +1024,7 @@ class TestSharedRefusals:
     def test_a_prediction_stream_of_another_providers_stream_is_refused_with_what_to_do(self, db):
         db.add_publication('btc_pred', source_stream_name='btc', source_provider_pubkey='other')
         assert _mod.foreign_prediction_refusal(db, 'btc', 'me') == (
-            'This neuron already predicts a stream named btc from another provider. Stop predicting that one first.')
+            'This node already predicts a stream named btc from another provider. Stop predicting that one first.')
 
     def test_a_prediction_stream_that_was_stopped_is_no_refusal(self, db):
         db.add_publication('btc_pred', source_stream_name='btc', source_provider_pubkey='other')

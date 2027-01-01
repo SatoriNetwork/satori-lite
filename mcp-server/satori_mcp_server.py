@@ -92,7 +92,7 @@ def _address() -> str:
     except ValueError:
         ok = False
     if not ok:
-        raise NeuronError("SATORI_NEURON_URL must be the neuron's address like https://localhost:24601: http or "
+        raise NeuronError("SATORI_NEURON_URL must be the node's address like https://localhost:24601: http or "
                           "https, a host and a port, nothing else (no name or password in it, no path).")
     return f"{parts.scheme}://{parts.netloc}"
 
@@ -105,7 +105,7 @@ def _fingerprint() -> Optional[str]:
     hexed = raw.replace(":", "")
     if not re.fullmatch(r"[0-9a-fA-F]{64}", hexed):
         raise NeuronError("SATORI_NEURON_FINGERPRINT is not a SHA-256 fingerprint: it is 64 hex digits, with or "
-                          "without colons: the neuron logs it at start, and its /remote-access page says how to read it. Nothing "
+                          "without colons: the node logs it at start, and its /remote-access page says how to read it. Nothing "
                           "was sent.")
     return hexed.lower()
 
@@ -127,7 +127,7 @@ def _token() -> str:
     token = os.environ.get("SATORI_AGENT_TOKEN", "").strip()
     if not token:
         raise NeuronError('No agent token is set, so no request was made. The person makes one with "Connect my '
-                          "agent\" on the neuron's Pub/Sub page and gives it to this MCP server as "
+                          "agent\" on the node's Pub/Sub page and gives it to this MCP server as "
                           "SATORI_AGENT_TOKEN.")
     return token
 
@@ -155,12 +155,12 @@ def _session(address: str, fingerprint: Optional[str]) -> requests.Session:
     loopback = trusted_without_fingerprint(address)
     if parts.scheme == "http" and not loopback:
         raise NeuronError(f"SATORI_NEURON_URL is http:// to {parts.hostname}: the token would cross the network "
-                          "in the clear. The neuron serves https: use https:// and set SATORI_NEURON_FINGERPRINT. "
+                          "in the clear. The node serves https: use https:// and set SATORI_NEURON_FINGERPRINT. "
                           "Nothing was sent.")
     if parts.scheme == "https" and not fingerprint and not loopback:
-        raise NeuronError(f"The neuron at {address} is not on this computer and its certificate is its own, so it "
+        raise NeuronError(f"The node at {address} is not on this computer and its certificate is its own, so it "
                           "cannot be checked without its fingerprint. Set SATORI_NEURON_FINGERPRINT to its certificate's "
-                          "SHA-256: the neuron logs it at start, and its /remote-access page says how to read it. "
+                          "SHA-256: the node logs it at start, and its /remote-access page says how to read it. "
                           "Nothing was sent.")
     session = requests.Session()
     session.trust_env = False        # no proxy and no .netrc: the token goes to the address and nowhere else
@@ -190,39 +190,39 @@ def _ask(method: str, path: str, *, params: Optional[dict] = None, body: Optiona
             json=body, headers={"Authorization": "Bearer " + token}, timeout=read_timeout, allow_redirects=False)
     except requests.exceptions.SSLError as e:
         if "did not match" in str(e):
-            raise NeuronError(f"The certificate of the neuron at {address} does not match "
-                              "SATORI_NEURON_FINGERPRINT. It is not the neuron the fingerprint is of (or its "
+            raise NeuronError(f"The certificate of the node at {address} does not match "
+                              "SATORI_NEURON_FINGERPRINT. It is not the node the fingerprint is of (or its "
                               "certificate was made again). Nothing was sent, so the token did not leave.") from None
-        raise NeuronError(f"Could not make a secure connection to the neuron at {address} ({type(e).__name__}). "
+        raise NeuronError(f"Could not make a secure connection to the node at {address} ({type(e).__name__}). "
                           "Nothing was sent.") from None
     except requests.exceptions.Timeout:
         if method == "POST":
-            raise NeuronError(f"The neuron did not answer in {read_timeout:g} s. The value may still land: look at "
+            raise NeuronError(f"The node did not answer in {read_timeout:g} s. The value may still land: look at "
                               "stream_history before logging it again.") from None
-        raise NeuronError(f"The neuron at {address} did not answer in {read_timeout:g} s "
+        raise NeuronError(f"The node at {address} did not answer in {read_timeout:g} s "
                           "(SATORI_MCP_TIMEOUT sets the wait).") from None
     except requests.exceptions.ConnectionError:
-        raise NeuronError(f"Could not reach the neuron at {address}: is it running, and is SATORI_NEURON_URL the "
+        raise NeuronError(f"Could not reach the node at {address}: is it running, and is SATORI_NEURON_URL the "
                           "address it has?") from None
     except requests.exceptions.RequestException as e:
-        raise NeuronError(f"The request to the neuron at {address} failed ({type(e).__name__}).") from None
+        raise NeuronError(f"The request to the node at {address} failed ({type(e).__name__}).") from None
     finally:
         session.close()
 
     if 300 <= response.status_code < 400:
-        raise NeuronError(f"The neuron answered {response.status_code}, a redirect, and it was not followed: the "
+        raise NeuronError(f"The node answered {response.status_code}, a redirect, and it was not followed: the "
                           "token goes to the address in SATORI_NEURON_URL and nowhere else. Check that address "
-                          "(http where the neuron serves https?).")
+                          "(http where the node serves https?).")
     try:
         data = response.json()
     except ValueError:
-        raise NeuronError(f"The neuron at {address} answered {response.status_code} with something that is not "
-                          "JSON: is SATORI_NEURON_URL the neuron's address?") from None
+        raise NeuronError(f"The node at {address} answered {response.status_code} with something that is not "
+                          "JSON: is SATORI_NEURON_URL the node's address?") from None
     if not isinstance(data, dict):
-        raise NeuronError(f"The neuron answered {response.status_code} with JSON that is not an object.")
+        raise NeuronError(f"The node answered {response.status_code} with JSON that is not an object.")
     if response.status_code == 401:
-        raise NeuronError(f"The neuron refused the token ({_words(data, 401)}). The person makes a new one with "
-                          '"Connect my agent" on the neuron\'s Pub/Sub page and gives it to this MCP server as '
+        raise NeuronError(f"The node refused the token ({_words(data, 401)}). The person makes a new one with "
+                          '"Connect my agent" on the node\'s Pub/Sub page and gives it to this MCP server as '
                           "SATORI_AGENT_TOKEN.")
     if response.status_code >= 400:
         raise NeuronError(_words(data, response.status_code))
@@ -263,7 +263,7 @@ def _code_facts(mounts: list) -> list:
 
 def _instructions(container: str, image: str, policy: str, code: list) -> str:
     name = shlex.quote(container)
-    lines = [f"You may change this neuron's own code. It runs in the container {name} "
+    lines = [f"You may change this node's own code. It runs in the container {name} "
              f"(image {image}, restart policy {policy or 'none'}).", "", "Its code, and where each part is:"]
     for part in code:
         lines.append(f"  {part['path']}: " + (f"mounted from the host folder {part['host_source']}"
@@ -271,9 +271,9 @@ def _instructions(container: str, image: str, policy: str, code: list) -> str:
     lines += ["",
               f"Read a file: docker exec {name} cat <file>. Change baked code: docker cp {name}:<file> out of the "
               f"container, edit it, docker cp it back. Mounted code is edited in its host folder. Then docker "
-              f"restart {name}, and call list_streams to see the neuron answer on the new code. Straight after a "
-              "restart the neuron may take up to 10 minutes to answer: it waits out its last connection to the Satori "
-              "Service first, and until then list_streams says it could not reach the neuron, which is not a break. "
+              f"restart {name}, and call list_streams to see the node answer on the new code. Straight after a "
+              "restart the node may take up to 10 minutes to answer: it waits out its last connection to the Satori "
+              "Service first, and until then list_streams says it could not reach the node, which is not a break. "
               f"docker logs {name} shows \"Server connected recently, waiting N minutes\" while it waits.", ""]
     if any(part["where"] == "baked" for part in code):
         lines.append(f"What lasts: an edit to baked code survives docker restart {name} and is lost when the "
@@ -298,8 +298,8 @@ def _neuron_code() -> dict:
     try:
         ps = _docker("ps", "--filter", f"publish={port}", "--format", "{{.Names}}")
     except FileNotFoundError:
-        return _not_found("no_docker", f"docker is not on this computer's PATH, so the container the neuron runs "
-                          f"in cannot be looked up. If the neuron runs in docker, put docker on PATH. If it runs "
+        return _not_found("no_docker", f"docker is not on this computer's PATH, so the container the node runs "
+                          f"in cannot be looked up. If the node runs in docker, put docker on PATH. If it runs "
                           f"another way or on another computer, there is no container to change here. Check "
                           f"SATORI_NEURON_URL: it is {address}.")
     except subprocess.TimeoutExpired:
@@ -310,11 +310,11 @@ def _neuron_code() -> dict:
     names = [line.strip() for line in ps.stdout.splitlines() if line.strip()]
     if not names:
         return _not_found("no_container", f"No docker container publishes port {port}, the port of "
-                          f"SATORI_NEURON_URL ({address}), so the neuron's container was not found. If the neuron "
+                          f"SATORI_NEURON_URL ({address}), so the node's container was not found. If the node "
                           "runs in a container on another port, set SATORI_NEURON_URL to its address.")
     if len(names) > 1:
         return _not_found("several", f"Several containers publish port {port}: {', '.join(names)}. None was "
-                          "chosen: ask the person which one is the neuron, and set SATORI_NEURON_URL to the "
+                          "chosen: ask the person which one is the node, and set SATORI_NEURON_URL to the "
                           "address of that one.")
     name = names[0]
     try:
@@ -341,10 +341,10 @@ def _neuron_code() -> dict:
 
 @mcp.tool()
 async def change_neuron_code() -> dict[str, Any]:
-    """Says whether you may change this neuron's own code, and how: which docker container it runs in, where each
+    """Says whether you may change this node's own code, and how: which docker container it runs in, where each
     part of its code lives (baked into the image, or mounted from a host folder), how to read, edit and restart it,
-    and what lasts an update. Read it before you change the neuron's code. It asks docker on this computer and the
-    neuron nothing, and it needs no token."""
+    and what lasts an update. Read it before you change the node's code. It asks docker on this computer and the
+    node nothing, and it needs no token."""
     return await asyncio.to_thread(_neuron_code)
 
 
@@ -355,8 +355,8 @@ async def list_streams(
         kind: Annotated[Optional[str], Field(description="Only streams of this kind: raw, derived, prediction, "
                                              "mine, subscribed or network. Leave out for the person's own.")] = None
 ) -> dict[str, Any]:
-    """List the streams this person's neuron holds: for each, its name, who provides it, its kind, whether it is
-    private, how many values it holds, when the newest was observed, and whether the neuron predicts it (a derived
+    """List the streams this person's node holds: for each, its name, who provides it, its kind, whether it is
+    private, how many values it holds, when the newest was observed, and whether the node predicts it (a derived
     stream says what it is derived from). The Satori Network's own streams are many and not the person's, so they
     are left out unless kind is network."""
     return await asyncio.to_thread(_ask, "GET", "/api/own/streams", params={"kind": kind})
@@ -366,7 +366,7 @@ async def list_streams(
 async def stream_history(
         stream: Annotated[str, Field(description="The stream's name, as list_streams gives it.")],
         provider: Annotated[Optional[str], Field(description="The provider's key, from list_streams. Needed only "
-                                                 "when the neuron holds that name from more than one.")] = None,
+                                                 "when the node holds that name from more than one.")] = None,
         limit: Annotated[Optional[int], Field(description="How many values to return, 1 to 1000 (default 100).")] = None,
         before: Annotated[Optional[int], Field(description="Only values observed before this time (seconds since "
                                                "1970): the next page after one that was cut.")] = None
@@ -381,13 +381,13 @@ async def stream_history(
 async def stream_predictions(
         stream: Annotated[str, Field(description="The stream's name, as list_streams gives it.")],
         provider: Annotated[Optional[str], Field(description="The provider's key, from list_streams. Needed only "
-                                                 "when the neuron holds that name from more than one.")] = None,
+                                                 "when the node holds that name from more than one.")] = None,
         limit: Annotated[Optional[int], Field(description="How many predictions to return, 1 to 1000 "
                                               "(default 50).")] = None
 ) -> dict[str, Any]:
-    """Read what the neuron predicted of a stream and how those predictions scored: each forecast with the value
+    """Read what the node predicted of a stream and how those predictions scored: each forecast with the value
     it aimed at (the next one, or for a stream judged further ahead, the first from the hour it followed plus that
-    horizon; null while it has not come, or when the neuron missed it), and a track record against simply repeating the last value (skill above 0
+    horizon; null while it has not come, or when the node missed it), and a track record against simply repeating the last value (skill above 0
     is better). There is no confidence number: confidence is null and confidence_note says where how sure is read instead. Do not
     make one up."""
     return await asyncio.to_thread(_ask, "GET", "/api/own/predictions",
@@ -422,9 +422,9 @@ async def log_value(
                       Field(description="When it happened, in seconds since 1970. Leave out for now.")] = None
 ) -> dict[str, Any]:
     """Log one value into a private stream of the person's. The first log to a new name makes the stream, and the
-    neuron then forecasts it; the stream is private, so nothing leaves the neuron. A name that is public, derived,
-    deleted or one the neuron fills itself is refused, in words you can act on: pick another name. The answer can
-    take minutes (the neuron may be training). If it times out the value may still land: look at stream_history
+    node then forecasts it; the stream is private, so nothing leaves the node. A name that is public, derived,
+    deleted or one the node fills itself is refused, in words you can act on: pick another name. The answer can
+    take minutes (the node may be training). If it times out the value may still land: look at stream_history
     before logging it again."""
     body = {"stream": stream, "value": value}
     if at is not None:

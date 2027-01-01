@@ -65,7 +65,7 @@ def foreign_prediction_refusal(db: "NetworkDB", stream_name: str, provider_pubke
     a stream of another provider's, else None. One prediction stream per name: taking it over would silently end the
     other's prediction."""
     if db.prediction_source(stream_name + '_pred') not in (provider_pubkey, None):
-        return (f'This neuron already predicts a stream named {stream_name} from another provider. '
+        return (f'This node already predicts a stream named {stream_name} from another provider. '
                 f'Stop predicting that one first.')
     return None
 
@@ -805,6 +805,13 @@ class NetworkDB:
             (stream_name, provider_pubkey)).fetchone()
         return row[0]
 
+    def prediction_count(self, stream_name: str, provider_pubkey: str) -> int:
+        """How many predictions are held for a stream."""
+        row = self._get_conn().execute(
+            "SELECT COUNT(*) FROM predictions WHERE stream_name = ? AND provider_pubkey = ?",
+            (stream_name, provider_pubkey)).fetchone()
+        return row[0]
+
     def is_locally_stale(self, stream_name: str, provider_pubkey: str,
                          cadence_seconds: int,
                          multiplier: float = 1.5) -> bool:
@@ -1102,19 +1109,19 @@ class NetworkDB:
     def get_predictions(self, stream_name: str,
                         provider_pubkey: str = None,
                         limit: int = 100) -> list[dict]:
-        """Return recent predictions for a stream."""
+        """Return recent predictions for a stream, the newest first (the last stored, of many saved in one second)."""
         conn = self._get_conn()
         if provider_pubkey:
             rows = conn.execute("""
                 SELECT * FROM predictions
                 WHERE stream_name = ? AND provider_pubkey = ?
-                ORDER BY created_at DESC LIMIT ?
+                ORDER BY created_at DESC, id DESC LIMIT ?
             """, (stream_name, provider_pubkey, limit)).fetchall()
         else:
             rows = conn.execute("""
                 SELECT * FROM predictions
                 WHERE stream_name = ?
-                ORDER BY created_at DESC LIMIT ?
+                ORDER BY created_at DESC, id DESC LIMIT ?
             """, (stream_name, limit)).fetchall()
         return [dict(r) for r in rows]
 

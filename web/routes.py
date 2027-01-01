@@ -58,7 +58,8 @@ from flask import (
     flash,
     jsonify,
     current_app,
-    send_file
+    send_file,
+    Response
 )
 
 logger = logging.getLogger(__name__)
@@ -153,6 +154,25 @@ def _is_ingest_stream(startup, provider_pubkey: str) -> bool:
     from satorineuron import ingest
     key = ingest.ingest_pubkey(startup.networkDB)
     return bool(key) and provider_pubkey == key
+
+
+def _streams_reply(head: dict, rows):
+    """jsonify({**head, 'streams': list(rows)}), written as it is sent: a row
+    is made and serialized when its turn comes."""
+    dumps = current_app.json.dumps
+
+    def pieces():
+        # head's brace is left open for the rows
+        piece = dumps(head, separators=(',', ':'))[:-1] + ',"streams":['
+        comma = ''
+        for row in rows:
+            piece += comma + dumps(row, separators=(',', ':'))
+            comma = ','
+            if len(piece) >= 64 * 1024:
+                yield piece
+                piece = ''
+        yield piece + ']}\n'
+    return Response(pieces(), mimetype='application/json')
 
 
 def _is_central_stream(startup, provider_pubkey: str) -> bool:
@@ -1684,7 +1704,7 @@ def register_routes(app):
             whose = 'alias' if (request.get_json(silent=True) or {}).get('key') == 'alias' else 'wallet'
             signer = wallet_manager.alias if whose == 'alias' else wallet_manager.wallet
             if signer is None:
-                return jsonify({'error': 'This neuron has no alias.'}), 400
+                return jsonify({'error': 'This node has no alias.'}), 400
             claimer = _base_claimer()
             status = claimer.airdrop_status(signer.ethAddress)
             if status['claimable'] <= 0:
@@ -1916,7 +1936,7 @@ def register_routes(app):
                 claimer = _base_claimer()
                 if claimer.eth_balance(alias_addr) == 0:
                     return jsonify({'error': (
-                        f"This neuron's alias {alias_addr} has no ETH on Base to pay the gas "
+                        f"This node's alias {alias_addr} has no ETH on Base to pay the gas "
                         f"of staking and of its daily predictions. Send it a little ETH on "
                         f"Base, then stake again.")}), 400
                 if (predictor.current_delegate(wallet_addr).lower() != alias_addr.lower()
@@ -2758,8 +2778,8 @@ def register_routes(app):
             for p in startup.networkDB.get_active_publications()
         }
         my_pubkey = getattr(startup, 'nostrPubkey', None)
-        streams = []
-        for s in startup.networkStreams:
+
+        def row(s):
             s_copy = dict(s)
             s_copy['subscribed'] = startup.networkDB.is_subscribed(
                 s['stream_name'], s['nostr_pubkey'])
@@ -2770,13 +2790,16 @@ def register_routes(app):
                 s_copy['central'] and s_copy['subscribed']
                 and startup.networkDB.is_predicting(
                     s['stream_name'], s['nostr_pubkey']))
-            streams.append(s_copy)
-        return jsonify({
+            return s_copy
+
+        # `discovering` is read before the list: once it says a run is over,
+        # the list and `cut` are that run's.
+        return _streams_reply({
             'connected': connected,
             'discovering': bool(getattr(startup, '_networkDiscovering', False)),
-            'streams': streams,
+            'cut': list(getattr(startup, 'networkDiscoveryCut', [])),
             'satori_network': _satori_network_summary(startup),
-        })
+        }, map(row, startup.networkStreams))
 
     @app.route('/api/network/streams/relay', methods=['GET'])
     @login_required
@@ -2788,16 +2811,19 @@ def register_routes(app):
         relay_url = request.args.get('url')
         if not relay_url:
             return jsonify({'error': 'Missing url parameter'}), 400
-        streams = startup.discoverRelaySync(relay_url)
+        streams, cut = startup.discoverRelaySync(relay_url)
         my_pub_names = {
             p['stream_name']
             for p in startup.networkDB.get_active_publications()
         }
-        for s in streams:
+
+        def row(s):
             s['subscribed'] = startup.networkDB.is_subscribed(
                 s['stream_name'], s['nostr_pubkey'])
             s['is_mine'] = s['stream_name'] in my_pub_names
-        return jsonify({'streams': streams})
+            return s
+
+        return _streams_reply({'cut': cut}, map(row, streams))
 
     @app.route('/api/network/subscribe', methods=['POST'])
     @login_required
@@ -3021,10 +3047,15 @@ def register_routes(app):
             subs = startup.networkDB.get_all()
         else:
             subs = startup.networkDB.get_active()
-        # Annotate each subscription with prediction status
+        # Annotate each subscription with prediction status, and with its latest value and this neuron's forecast
         for sub in subs:
             sub['predicting'] = startup.networkDB.is_predicting(
                 sub['stream_name'], sub['provider_pubkey'])
+            latest = startup.networkDB.get_observations(sub['stream_name'], sub['provider_pubkey'], limit=1)
+            sub['latest'] = latest[0]['value'] if latest else None
+            made = sub['predicting'] and startup.networkDB.get_predictions(
+                sub['stream_name'], sub['provider_pubkey'], limit=1)
+            sub['forecast'] = made[0]['value'] if made else None
             sub['central'] = _is_central_stream(startup, sub['provider_pubkey'])
             sub['ingest'] = _is_ingest_stream(startup, sub['provider_pubkey'])
         return jsonify({
@@ -3081,7 +3112,7 @@ def register_routes(app):
                     startup.derivedWakeSync()
             except ValueError:
                 more['tz_taken'] = False
-                logger.warning(f'Show my code: {str(tz)[:60]!r} is no time zone this neuron knows; it was ignored')
+                logger.warning(f'Show my code: {str(tz)[:60]!r} is no time zone this node knows; it was ignored')
         return _ingest_code_answer('ingestShowCode', more)
 
     @app.route('/api/ingest/code/new', methods=['POST'])
@@ -3131,6 +3162,8 @@ def register_routes(app):
         return jsonify({
             'observations': observations,
             'predictions': predictions,
+            'observation_count': startup.networkDB.observation_count(stream_name, provider_pubkey),
+            'prediction_count': startup.networkDB.prediction_count(stream_name, provider_pubkey),
         })
 
     @app.route('/api/network/publications', methods=['GET'])
@@ -3278,7 +3311,7 @@ def register_routes(app):
             price_per_obs = 0
         if now_private and price_per_obs > 0:
             return jsonify({'error': (
-                'A private stream has no price: it is kept on this neuron '
+                'A private stream has no price: it is kept on this node '
                 'and sold to no one.')}), 400
         # A prediction stream of a prediction stream is no stream to make.
         predicted = now_private and not stream_name.endswith('_pred')
@@ -3286,7 +3319,7 @@ def register_routes(app):
             # One prediction stream per name: taking it over would end the
             # prediction of another provider's stream (api_network_predict).
             if not startup.nostrPubkey:
-                return jsonify({'error': 'This neuron has no network key yet.'}), 400
+                return jsonify({'error': 'This node has no network key yet.'}), 400
             refusal = foreign_prediction_refusal(
                 startup.networkDB, stream_name, startup.nostrPubkey)
             if refusal:
@@ -3486,7 +3519,7 @@ def register_routes(app):
             return jsonify({'error': 'name must be text'}), 400
         pubkey = startup.nostrPubkey
         if not pubkey:
-            return jsonify({'error': 'This neuron has no network key yet.'}), 400
+            return jsonify({'error': 'This node has no network key yet.'}), 400
         if stream_name.endswith('_pred'):
             return jsonify({'error': 'A prediction stream is no stream to derive: its name ends in _pred.'}), 400
         db = startup.networkDB
@@ -3569,7 +3602,7 @@ def register_routes(app):
         try:
             if startup.publishObservation(stream_name, value) is False:
                 return jsonify({'error': (
-                    'The neuron is not connected to the network yet, '
+                    'The node is not connected to the network yet, '
                     'the value was not published. Try again shortly.')}), 503
             return jsonify({'success': True, 'stream_name': stream_name})
         except Exception as e:
@@ -3865,25 +3898,19 @@ def register_routes(app):
         startup.networkDB.delete_relay(relay_url)
         return jsonify({'ok': True})
 
-    # ── Relay reward address ─────────────────────────────────────
+    # ── The relay key's own address ──────────────────────────────
 
     @app.route('/api/nostr/relay-address', methods=['GET'])
     @login_required
     def api_nostr_relay_address():
-        """The Base address central pays this node's relay at: the `address`
-        of central's /peer/relays entry for our Nostr pubkey (None if central
-        doesn't list our relay)."""
+        """The Base address of our Nostr key itself, where relay pay was
+        credited before it came with the node's other rewards."""
         startup = get_startup()
         if not startup or not getattr(startup, 'nostrPubkey', None):
             return jsonify({'error': 'Not ready'}), 503
-        ours = startup.nostrPubkey.lower()
-        try:
-            relays = startup.server.getRelays()
-        except Exception as e:
-            return jsonify({'nostr_pubkey': startup.nostrPubkey, 'error': str(e)}), 502
-        address = next((r.get('address') for r in relays
-                        if (r.get('nostr_pubkey') or '').lower() == ours), None)
-        return jsonify({'nostr_pubkey': startup.nostrPubkey, 'address': address})
+        from satorineuron.base_predict import evm_address_from_pubkey
+        return jsonify({'nostr_pubkey': startup.nostrPubkey,
+                        'address': evm_address_from_pubkey('02' + startup.nostrPubkey)})
 
     @app.route('/api/nostr/normalize-key', methods=['POST'])
     @login_required
@@ -3893,7 +3920,7 @@ def register_routes(app):
         Takes a Nostr secret (hex or nsec) and returns the normalized key
         that produces the even-y (0x02) compressed public key, so the key
         controls the Base address central derives from the Nostr pubkey
-        (`base_address`, where relay rewards are paid).
+        (`base_address`: where a relay whose key is not a node's is paid).
         """
         data = request.get_json(force=True, silent=True) or {}
         secret = (data.get('secret') or '').strip()
@@ -3914,7 +3941,7 @@ def register_routes(app):
                 normalize_nostr_secret)
             from satorineuron.base_predict import evm_address_from_pubkey
             result = normalize_nostr_secret(secret)
-            # the Base address central pays the relay at (same 02+x key)
+            # the Base address central derives from the Nostr pubkey (same 02+x key)
             result['base_address'] = evm_address_from_pubkey(result['evr_compressed'])
             return jsonify(result)
         except Exception as e:

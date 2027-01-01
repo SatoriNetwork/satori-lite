@@ -651,6 +651,20 @@
     }
     .mkt-pub-action[disabled] { cursor: not-allowed; opacity: 0.6; }
 
+    .mkt-cut {
+        align-items: flex-start;
+        gap: 0.6rem;
+        margin: 0 0 1rem;
+        padding: 0.75rem 1rem;
+        border: 1px solid rgba(245,158,11,0.45);
+        border-radius: 10px;
+        background: rgba(245,158,11,0.08);
+        color: var(--text-primary);
+        font-size: 0.85rem;
+        overflow-wrap: anywhere;
+    }
+    .mkt-cut .material-icons { font-size: 20px; color: #f59e0b; }
+
     /* ── Empty + loading states ──────────────────────────── */
     .mkt-empty {
         text-align: center;
@@ -977,6 +991,11 @@
             <div id="mktSubLine"></div>
         </div>
 
+        <!-- Relays whose list is only a part (cut of /api/network/streams) -->
+        <div id="mktCut" class="mkt-cut" style="display:none;" role="status">
+            <i class="material-icons">warning_amber</i><span id="mktCutText"></span>
+        </div>
+
         <!-- Grid / states -->
         <div id="mktGrid" class="mkt-grid"></div>
         <div id="mktDiscover" class="mkt-discover" style="display:none;" role="status" aria-live="polite">
@@ -1179,6 +1198,7 @@
         allStreams = data.streams || [];
         networkSummary = data.satori_network || null;
         discovering = !!data.discovering;
+        showCut(data.cut || []);
         updateConnState(!!data.connected);
     }
 
@@ -1218,6 +1238,15 @@
         btn.classList.remove('is-loading');
         stopDiscoverAnimation();
         renderStreams();
+    }
+
+    function showCut(relays) {
+        const names = relays.map(url => url.replace(/^wss?:\/\//, '')).join(', ');
+        document.getElementById('mktCutText').textContent = names
+            ? 'This list is not complete. This node could not read everything on ' + names
+              + ', so some streams there may be missing.'
+            : '';
+        document.getElementById('mktCut').style.display = names ? 'flex' : 'none';
     }
 
     function updateConnState(isOn) {

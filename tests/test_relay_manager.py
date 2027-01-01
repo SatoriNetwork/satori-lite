@@ -7,11 +7,14 @@ import re
 import socket
 import subprocess
 import sys
+import time
 import urllib.request
+from pathlib import Path
 import pytest
 from unittest import mock
 from unittest.mock import patch
 
+from satorineuron import relay_manager
 from satorineuron.relay_manager import LocalRelayManager
 from tests.test_direct_links import end, keys, loop_of, neuron  # noqa: F401  (keys and neuron are fixtures)
 from tests.test_direct_links_page import needs_node, run
@@ -62,6 +65,19 @@ def test_public_strfry_conf_listens_on_the_public_port():
     assert 'port = 7777' in conf
 
 
+@pytest.mark.parametrize('ceiling, asked', [
+    (524288, 131072),                 # docker's usual ceiling: the relay bundle's number
+    (relay_manager.resource.RLIM_INFINITY, 131072),
+    (4096, 4096),                     # a lower ceiling: strfry refuses to start on a limit past it
+])
+def test_the_relay_asks_for_the_open_files_of_a_node_a_connection(monkeypatch, ceiling, asked):
+    """Left at docker's 1024 a relay takes no new connection once about 1,000 nodes hold one."""
+    monkeypatch.setattr(relay_manager.resource, 'getrlimit', lambda what: (1024, ceiling))
+    manager = LocalRelayManager(DummyStartup())
+    for mode in ('public', 'private'):
+        assert f'\n    nofiles = {asked}\n' in manager._render_strfry_conf(mode, 'Relay', 'Desc')
+
+
 # ── The public relay stores Satori's events only ─────────────────────
 
 # What Satori's programs write to a relay. 34600-34610 and 25050: satorilib's satori_nostr.models; 10002: a neuron's
@@ -74,6 +90,7 @@ def _relay_policy(tmp_path, monkeypatch, mode='public'):
     one process, a line a request. Returns its answers."""
     monkeypatch.setattr(LocalRelayManager, '_mode_dir', lambda self, mode: tmp_path / mode)
     LocalRelayManager(DummyStartup())._write_mode_assets(mode)
+    _store(tmp_path, 0, mode)       # strfry makes its store before it asks about an event
     conf = (tmp_path / mode / 'strfry.conf').read_text()
     plugin = re.search(r'plugin = "(.+)"', conf).group(1)
     assert plugin == str(tmp_path / mode / 'write-policy.py')
@@ -87,8 +104,14 @@ def _relay_policy(tmp_path, monkeypatch, mode='public'):
     return feed
 
 
-def _new(event_id, kind, source='IP4', pubkey='0' * 64):
-    event = {'id': event_id, 'pubkey': pubkey, 'kind': kind, 'tags': [['d', 'a-stream']]}
+def _store(tmp_path, size, mode='public'):
+    """The mode's store, its file `size` bytes long, none of them on the disk."""
+    with open(tmp_path / mode / 'strfry-db' / 'data.mdb', 'wb') as store:
+        store.truncate(size)
+
+
+def _new(event_id, kind, source='IP4', pubkey='0' * 64, d='a-stream'):
+    event = {'id': event_id, 'pubkey': pubkey, 'kind': kind, 'tags': [['d', d]]}
     return json.dumps({'type': 'new', 'event': event, 'sourceType': source})
 
 
@@ -129,6 +152,29 @@ def test_a_line_the_public_policy_cannot_read_lets_nothing_in_and_stops_nothing(
         ('no-kind', 'reject'), ('text', 'reject'), ('list', 'reject'), ('next', 'accept')]
 
 
+def test_the_public_relay_runs_the_relay_bundles_policy(tmp_path, monkeypatch):
+    """One write policy for every public Satori relay: the relay bundle's, which satorilib holds a copy of."""
+    import satorilib
+    _relay_policy(tmp_path, monkeypatch)
+    assert ((tmp_path / 'public' / 'write-policy.py').read_text()
+            == (Path(satorilib.__file__).parent / 'relay' / 'write-policy.py').read_text())
+
+
+def test_a_full_public_relay_refuses_every_event_and_says_why(tmp_path, monkeypatch):
+    """Full is the store's file at 15/16 of its cap, the conf's mapsize. At the cap's last page strfry itself stops,
+    and nothing starts a node's relay again."""
+    feed = _relay_policy(tmp_path, monkeypatch)
+    cap = int(re.search(r'mapsize = (\d+)', (tmp_path / 'public' / 'strfry.conf').read_text()).group(1))
+    events = [_new(str(kind), kind) for kind in SATORI_KINDS]
+    _store(tmp_path, cap // 16 * 15 - 1)
+    assert feed(*events) == [{'id': str(kind), 'action': 'accept'} for kind in SATORI_KINDS]
+    _store(tmp_path, cap // 16 * 15)
+    assert feed(*events) == [{'id': str(kind), 'action': 'reject', 'msg': "error: this relay's store is full"}
+                             for kind in SATORI_KINDS]
+    assert feed(_new('other', 1)) == [{'id': 'other', 'action': 'reject',
+                                       'msg': 'blocked: this relay stores only Satori Network events, not kind 1'}]
+
+
 def test_private_relay_runs_the_policy_written_beside_its_conf(tmp_path, monkeypatch):
     """The private relay's conf names, as strfry's write policy plugin, the
     file the manager writes in the mode's folder; run as strfry runs it, it
@@ -138,13 +184,65 @@ def test_private_relay_runs_the_policy_written_beside_its_conf(tmp_path, monkeyp
     assert [answer['action'] for answer in answers] == ['accept', 'reject']
 
 
-def test_private_policy_contains_owner_pubkey_and_owned_stream_guard():
-    manager = LocalRelayManager(DummyStartup())
-    policy = manager._render_private_policy(DummyStartup.nostrPubkey)
-    assert DummyStartup.nostrPubkey in policy
-    assert 'foreign prediction for owned source stream' in policy
-    assert 'foreign prediction does not target an owned source stream' in policy
-    assert 'foreign pubkey may not publish non-prediction streams' in policy
+def test_the_private_relay_takes_a_strangers_prediction_of_a_stream_its_owner_publishes(tmp_path, monkeypatch):
+    """The policy asks strfry for one event of the owner's that announces the stream or carries its value, never for
+    the whole store: here a strfry that answers a scan from three events it holds."""
+    held = [{'pubkey': DummyStartup.nostrPubkey, 'kind': 34600, 'tags': [['d', 'a-stream']]},
+            {'pubkey': 'cd' * 32, 'kind': 34601, 'tags': [['d', 'b-stream']]},
+            {'pubkey': DummyStartup.nostrPubkey, 'kind': 1, 'tags': [['d', 'c-stream']]}]
+    strfry = tmp_path / 'strfry'
+    strfry.write_text(f"""#!{sys.executable}
+import json, sys
+assert sys.argv[1] == '--config={tmp_path / 'private' / 'strfry.conf'}' and sys.argv[2] == 'scan', sys.argv
+wanted = json.loads(sys.argv[3])
+assert wanted['limit'] == 1
+for event in {held!r}:
+    if event['pubkey'] in wanted['authors'] and event['kind'] in wanted['kinds'] and event['tags'][0][1] in wanted['#d']:
+        print(json.dumps(event))
+""")
+    strfry.chmod(0o755)
+    monkeypatch.setattr(relay_manager, 'DEFAULT_STRFRY_BIN', str(strfry))
+    feed = _relay_policy(tmp_path, monkeypatch, 'private')
+    answers = feed(_new('of-mine', 34601, d='a-stream_pred'), _new('of-anothers', 34601, d='b-stream_pred'),
+                   _new('of-no-stream', 34601, d='c-stream_pred'), _new('a-stream', 34601))
+    assert answers[0] == {'id': 'of-mine', 'action': 'accept'}
+    assert [answer['action'] for answer in answers[1:]] == ['reject'] * 3
+    for answer in answers[1:3]:
+        assert answer['msg'].startswith('blocked: foreign prediction does not target an owned source stream (')
+    assert answers[3]['msg'].startswith('blocked: foreign pubkey may not publish non-prediction streams (')
+
+
+def test_a_line_the_private_policy_cannot_read_lets_nothing_in_and_stops_nothing(tmp_path, monkeypatch):
+    feed = _relay_policy(tmp_path, monkeypatch, 'private')
+    mine = DummyStartup.nostrPubkey
+    answers = feed('not json', '[1, 2]', '{"type": "new"}', '{"type": "new", "event": {"kind": 34601}}',
+                   json.dumps({'type': 'lookback', 'event': {'id': 'old', 'pubkey': mine}}),
+                   _new('no-key', 34601, pubkey=None), _new('next', 34601, pubkey=mine))
+    assert answers == [{'id': 'no-key', 'action': 'reject', 'msg': 'blocked: missing pubkey'},
+                       {'id': 'next', 'action': 'accept'}]
+
+
+def test_the_private_relays_policy_runs_the_relay_bundles_beside_it(tmp_path, monkeypatch):
+    """Its loop and its full store are the bundle's, in a copy that reads the private relay's own conf."""
+    import satorilib
+    _relay_policy(tmp_path, monkeypatch, 'private')
+    assert ((tmp_path / 'private' / 'bundle-policy.py').read_text()
+            == (Path(satorilib.__file__).parent / 'relay' / 'write-policy.py').read_text())
+
+
+def test_a_full_private_relay_refuses_what_it_took_and_says_why(tmp_path, monkeypatch):
+    """It takes a relay list from any key, so a stranger who reaches its port can fill it: full as the public relay
+    is, at 15/16 of its conf's mapsize, and it too stays up."""
+    feed = _relay_policy(tmp_path, monkeypatch, 'private')
+    cap = int(re.search(r'mapsize = (\d+)', (tmp_path / 'private' / 'strfry.conf').read_text()).group(1))
+    taken = ('mine', 'a-list', 'synced')
+    events = [_new('mine', 34600, pubkey=DummyStartup.nostrPubkey), _new('a-list', 10002), _new('synced', 1, source='Sync')]
+    _store(tmp_path, cap // 16 * 15 - 1, 'private')
+    assert feed(*events) == [{'id': event_id, 'action': 'accept'} for event_id in taken]
+    _store(tmp_path, cap // 16 * 15, 'private')
+    assert feed(*events) == [{'id': event_id, 'action': 'reject', 'msg': "error: this relay's store is full"}
+                             for event_id in taken]
+    assert feed(_new('theirs', 34600))[0]['msg'].startswith('blocked: foreign pubkey may not publish')
 
 
 def _logged_in():
@@ -197,8 +295,6 @@ def test_a_relay_that_has_exited_is_not_alive(tmp_path):
     """A process this one started stays a zombie until waited for, and a
     zombie answers a signal: it counted as running, and stopping it waited
     its full eight seconds."""
-    import sys
-    import time
     child = subprocess.Popen([sys.executable, '-c', 'pass'])
     pid = child.pid
     deadline = time.time() + 5
@@ -237,6 +333,7 @@ def _policy_of(tmp_path, monkeypatch, startup):
     """The private relay's policy as the manager writes it for `startup`, and a way to run it as strfry does."""
     monkeypatch.setattr(LocalRelayManager, '_mode_dir', lambda self, mode: tmp_path / mode)
     LocalRelayManager(startup)._write_mode_assets('private')
+    _store(tmp_path, 0, 'private')      # strfry makes its store before it asks about an event
     plugin = str(tmp_path / 'private' / 'write-policy.py')
 
     def answer_to(pubkey, kind=34601, source='IP4', tags=(('d', 'a-label'),)):
@@ -599,7 +696,7 @@ async def test_with_no_public_url_the_list_is_the_connected_relays(neuron, relay
 
 # ── The Settings page says so when a public relay has no advertised host ──
 
-NO_HOST = ('Advertised host / domain is blank, so this neuron does not list your relay by itself. The network may never '
+NO_HOST = ('Advertised host / domain is blank, so this node does not list your relay by itself. The network may never '
            'find it, and a relay it never finds earns nothing. Enter the public IPv4 address or domain of this machine '
            'there, then press Apply relay mode.')
 
@@ -642,7 +739,7 @@ def test_no_other_relay_setting_gets_that_warning():
 def test_the_public_host_field_says_what_leaving_it_blank_does():
     page = _settings_page()
     field = page[page.index('id="relayPublicHostInput"'):page.index('id="relayModeCardPrivate"')]
-    assert 'Left blank, this neuron does not list your relay by itself.' in field
+    assert 'Left blank, this node does not list your relay by itself.' in field
     assert 'The public IPv4 address or domain of this machine' in field     # Central's relay watcher reaches no IPv6
     assert 'Optional' not in field
 
@@ -721,7 +818,7 @@ def test_a_neuron_never_given_the_value_is_left_as_it_was(monkeypatch, neuron_co
 
 
 NOT_A_HOST = ('Relay: SATORI_RELAY_PUBLIC_HOST is "{}", which is not an IP address or a domain name, so no relay was '
-              'turned on. Start the neuron again with SATORI_RELAY_PUBLIC_HOST set to the public IPv4 address or domain '
+              'turned on. Start the node again with SATORI_RELAY_PUBLIC_HOST set to the public IPv4 address or domain '
               'of this machine.')
 
 
@@ -755,15 +852,26 @@ def test_why_is_in_docker_logs_at_once():
 # over a relay that went on to run, until Refresh was pressed.
 
 # Stands in for strfry. `runs` listens a moment after its start and takes a moment to go; `exits` is a relay that fails at
-# once; `silent` one that never answers.
+# once; `silent` one that never answers; `talks` runs and writes a numbered line every few ms, as strfry logs each event.
 STAND_IN = """
-import http.server, re, signal, sys, time
+import http.server, re, signal, sys, threading, time
 if HOW == 'exits':
     sys.exit(1)
 if HOW == 'silent':
     time.sleep(60)
 port = int(re.search(r'port = ([0-9]+)', open(sys.argv[1].split('=', 1)[1]).read()).group(1))
 signal.signal(signal.SIGTERM, lambda *a: (time.sleep(0.5), sys.exit(0)))
+
+
+def talk(n=0):
+    while True:
+        print(f'line {n:06d} ' + 'x' * 80, flush=True)
+        n += 1
+        time.sleep(0.002)
+
+
+if HOW == 'talks':
+    threading.Thread(target=talk, daemon=True).start()
 time.sleep(0.5)
 
 
@@ -858,3 +966,117 @@ def test_a_relay_that_does_not_come_up_is_answered_as_a_failure(relay_page, monk
     assert relay_page.card(answer.get_json()['status']) == 'Relay Error'
     # and it still is on the next read: Refresh, or the page opened again
     assert relay_page.refresh()['last_error'] == answer.get_json()['error']
+
+
+# ── The relay's disk has a cap ───────────────────────────────────────
+# Anyone can write to a relay, a private one too (a relay list or a prediction, of any key), so what a writer grows is
+# bounded: the store by strfry's mapsize, the relay bundle's own, and strfry's log, a line for each event taken or refused,
+# by a cut to its last lines.
+
+@pytest.mark.parametrize('mode', ['public', 'private'])
+def test_the_store_stops_where_the_bundles_does(mode):
+    """One cap for every Satori relay, said in the relay bundle's strfry.conf, which satorilib holds a copy of."""
+    import satorilib
+    bundle = (Path(satorilib.__file__).parent / 'relay' / 'strfry.conf').read_text()
+    conf = LocalRelayManager(DummyStartup())._render_strfry_conf(mode, 'Relay', 'Desc')
+    cap = re.findall(r'^ *mapsize = (\d+)$', bundle, re.M)
+    assert len(cap) == 1 and re.findall(r'^ *mapsize = (\d+)$', conf, re.M) == cap
+
+
+INSERTED = '2026-12-31 10:00:00.250 (  12.001s) [Writer          ]INFO| Inserted event. id=ab levId=7\n'
+REFUSED = '2026-12-31 10:00:01.000 (  13.001s) [Writer          ]INFO| [ab] write policy blocked event\n'
+
+
+def _log_of(tmp_path, monkeypatch, mode='public'):
+    """A manager whose relay folders are under tmp_path, and the path of that mode's log."""
+    monkeypatch.setattr(LocalRelayManager, '_mode_dir', lambda self, mode: tmp_path / mode)
+    manager = LocalRelayManager(DummyStartup())
+    manager._ensure_mode_dir(mode)
+    return manager, tmp_path / mode / 'strfry.log'
+
+
+def test_the_last_event_is_read_from_the_logs_last_bytes(tmp_path, monkeypatch):
+    """The settings page's status reads the log's last LOG_TAIL_BYTES, however long the log: an event within them is
+    found, one before them is not looked for. Read whole, each status cost the log's size."""
+    manager, log = _log_of(tmp_path, monkeypatch)
+    log.write_bytes(b'\xff no text\n' + INSERTED.encode())     # a young relay's log, shorter than that, and a byte that is no text
+    assert manager.status()['last_event_at'] == '2026-12-31T10:00:00.250000Z'
+    room = relay_manager.LOG_TAIL_BYTES - len(INSERTED)
+    refused = REFUSED * (room // len(REFUSED) - 1)
+    log.write_text(INSERTED + refused + 'x' * (room - len(refused) - 1) + '\n')
+    assert log.stat().st_size == relay_manager.LOG_TAIL_BYTES
+    assert manager.status()['last_event_at'] == '2026-12-31T10:00:00.250000Z'
+    with open(log, 'a') as more:
+        more.write(REFUSED)     # the event's line is no longer whole in those bytes
+    assert manager.status()['last_event_at'] is None
+
+
+def test_a_log_past_its_cap_is_cut_to_its_last_whole_lines(tmp_path, monkeypatch):
+    manager, log = _log_of(tmp_path, monkeypatch)
+    monkeypatch.setattr(relay_manager, 'LOG_MAX_BYTES', 5000)
+    monkeypatch.setattr(relay_manager, 'LOG_KEEP_BYTES', 1005)
+    lines = [f'line {n:04d}\n' for n in range(600)]     # 10 bytes each
+    log.write_text(''.join(lines[:500]))
+    manager._cut_log('public')
+    assert log.read_text() == ''.join(lines[:500])      # at the cap, not past it
+    log.write_text(''.join(lines))
+    manager._cut_log('public')
+    assert log.read_text() == ''.join(lines[-100:])     # the last 1005 bytes begin inside line 499, which goes
+    manager._cut_log('private')                         # no log yet: nothing to do
+
+
+def _until(true, seconds=30):
+    deadline = time.time() + seconds
+    while not true():
+        assert time.time() < deadline, 'waited too long'
+        time.sleep(0.02)
+
+
+def _numbers(log):
+    """The number of each line the talking stand-in wrote; a line that is not whole is an error."""
+    return [int(re.fullmatch(r'line (\d+) x+', line).group(1)) for line in log.read_text().splitlines()]
+
+
+def test_a_cut_under_a_relay_that_writes_leaves_whole_lines_in_order(relay_page, tmp_path, monkeypatch):
+    """strfry holds its log open for as long as it runs. It was opened to append, so what it writes after a cut lands at
+    the new end; opened any other way it would go on where it was, past a hole of NUL bytes as long as all that was cut."""
+    monkeypatch.setattr(relay_manager, 'LOG_MAX_BYTES', 20_000)
+    monkeypatch.setattr(relay_manager, 'LOG_KEEP_BYTES', 5_000)
+    manager, log = relay_page.manager, tmp_path / 'public' / 'strfry.log'
+    relay_page.stand_in('talks')
+    manager.persist_mode('public')
+    manager.ensure_state()
+    _until(lambda: log.stat().st_size > 20_000)
+    manager._cut_log('public')
+    cut = log.stat().st_size
+    assert cut < 20_000
+    _until(lambda: log.stat().st_size > cut + 2_000)
+    numbers = _numbers(log)
+    assert numbers[0] > 0 and numbers == sorted(set(numbers))
+
+
+@pytest.mark.parametrize('mode', ['public', 'private'])
+def test_a_running_relays_log_is_cut_on_a_clock_and_a_stopped_ones_is_left(relay_page, tmp_path, monkeypatch, mode):
+    """Nothing else in the manager runs on a clock, and a relay nobody looks at is written to all the same: from its start
+    to its stop a relay's log is looked at every LOG_CHECK_SECONDS. The first look cuts a log grown before there was a cap."""
+    monkeypatch.setattr(relay_manager, 'LOG_MAX_BYTES', 20_000)
+    monkeypatch.setattr(relay_manager, 'LOG_KEEP_BYTES', 5_000)
+    monkeypatch.setattr(relay_manager, 'LOG_CHECK_SECONDS', 0.05)
+    manager, log = relay_page.manager, tmp_path / mode / 'strfry.log'
+    log.parent.mkdir()
+    log.write_text('an old line\n' * 10_000)
+    relay_page.stand_in('talks')
+    manager.persist_mode(mode)
+    manager.ensure_state()
+
+    def first():
+        with open(log) as lines:
+            return lines.readline()
+    _until(lambda: log.stat().st_size < 20_000)         # the old log, cut
+    _until(lambda: first().startswith('line '))         # cut again, past the old lines
+    seen = first()
+    _until(lambda: first() > seen)                      # and again
+    manager.stop_all()
+    log.write_text('an old line\n' * 10_000)
+    time.sleep(0.5)
+    assert log.stat().st_size == 120_000

@@ -717,7 +717,7 @@ class TestHowALinkEnds:
         publisher.stop()
         await until(lambda: link.state == 'closed')
         [line] = self.told(caplog)
-        assert 'the neuron stopped' in line
+        assert 'the node stopped' in line
         assert True not in silent
         await until(lambda: link.pc.connectionState == 'closed')  # its ICE connection too: closed by us, not by silence
         assert link.pc.silent is False
@@ -785,6 +785,158 @@ class TestDtls:
         from aiortc.rtcdtlstransport import SRTP_AES128_CM_SHA1_80, RTCCertificate
         RTCCertificate.generateCertificate()._create_ssl_context(srtp_profiles=[SRTP_AES128_CM_SHA1_80])
         assert caps == []  # nothing patched on aiortc's classes: a plain RTCPeerConnection beside ours is as it was
+
+
+# --- what a peer can make us hold -----------------------------------------------------------------------------------------
+
+from aiortc import rtcsctptransport as rtcsctp  # noqa: E402
+
+PIECE = 19_000  # characters of an event of a stream's past near a reader's limit
+
+
+@pytest.fixture(params=['the peer dials', 'we dial'])
+async def linked(stunPort, request):
+    """Two connections of ours with a link's one channel between them: `us`, whose holding is in question, and `peer`, which
+    a test makes misbehave. `got` is what reached us, `closes` our channel's end."""
+    dialer, answerer = RtcPeerConnection({'iceServers': []}), RtcPeerConnection({'iceServers': []})
+    loop = asyncio.get_running_loop()
+    opened, there = loop.create_future(), loop.create_future()
+    got, closes = [], []
+
+    def listen(channel):
+        if channel.label == direct.CHANNEL and request.param == 'the peer dials':
+            channel.on('message', got.append)
+            channel.on('close', lambda: closes.append(True))
+        if not there.done():
+            there.set_result(channel)
+
+    channel = dialer.createDataChannel(direct.CHANNEL)
+    channel.on('open', lambda: opened.done() or opened.set_result(True))
+    if request.param == 'we dial':
+        channel.on('message', got.append)
+        channel.on('close', lambda: closes.append(True))
+    answerer.on('datachannel', listen)
+    await dialer.setLocalDescription(await dialer.createOffer())
+    await answerer.setRemoteDescription(dialer.localDescription)
+    await answerer.setLocalDescription(await answerer.createAnswer())
+    await dialer.setRemoteDescription(answerer.localDescription)
+    await asyncio.wait_for(asyncio.gather(opened, there), 10)
+    ends = [(answerer, there.result()), (dialer, channel)]  # us and our channel, then the peer and its
+    (us, ours), (peer, theirs) = ends if request.param == 'the peer dials' else ends[::-1]
+    yield SimpleNamespace(us=us, ours=ours, peer=peer, theirs=theirs, got=got, closes=closes, sctp=peer._pc.sctp)
+    dialer.close()
+    answerer.close()
+    await until(lambda: dialer.connectionState == answerer.connectionState == 'closed', 10)
+
+
+def sends(sctp, change):
+    """Each DATA chunk the peer sends goes through `change(chunk)` first, which says whether it goes at all."""
+    send = sctp._send_chunk
+
+    async def changed(chunk):
+        if not isinstance(chunk, rtcsctp.DataChunk) or change(chunk):
+            await send(chunk)
+    sctp._send_chunk = changed
+
+
+def without(flags):
+    """A change for `sends`: a chunk goes without these marks."""
+    def change(chunk):
+        chunk.flags &= ~flags
+        return True
+    return change
+
+
+async def paced(linked, message, times):
+    """The peer sends `message`, `times` times or till we have ended the link, no faster than its channel takes it: as a
+    publisher does, which never has more than MAX_BUFFERED unsent."""
+    for _ in range(times):
+        if linked.us._closed:
+            return
+        linked.theirs.send(message)
+        await until(lambda: linked.us._closed or linked.theirs.bufferedAmount <= direct.MAX_BUFFERED, 30)
+
+
+def held(pc):
+    """(bytes, chunks) aiortc holds of messages not whole, on a connection of ours."""
+    chunks = [c for stream in pc._pc.sctp._inbound_streams.values() for c in stream.reassembly]
+    return sum(len(c.user_data) for c in chunks), len(chunks)
+
+
+class TestWhatAPeerCanMakeUsHold:
+    """The wrapper's bounds on what aiortc holds for a peer (direct_rtc.py)."""
+
+    @staticmethod
+    def told(caplog):
+        return [r.getMessage() for r in caplog.records if r.name == 'satorineuron.direct_rtc' and r.levelno == logging.WARNING]
+
+    async def ended(self, linked, caplog):
+        """The link is over: said once, our channel's end told (the core ends the link on it) and the peer's too."""
+        await until(lambda: linked.us.connectionState == 'closed' and linked.closes, 30)
+        await until(lambda: linked.theirs.readyState == 'closed', 30)
+        assert self.told(caplog) == ['direct link: ended: its peer had us hold more for it than an honest link does']
+
+    @pytest.mark.parametrize('lost', [False, True], ids=['all arrives', 'a piece lost on the way'])
+    async def test_a_burst_of_a_streams_past_arrives_whole(self, linked, caplog, lost):
+        if lost:  # one chunk of the middle of it, and its first retransmission
+            seen = {'count': 0, 'tsn': None, 'left': 2}
+
+            def lose(chunk):
+                seen['count'] += 1
+                if seen['count'] == 3000:
+                    seen['tsn'] = chunk.tsn
+                if chunk.tsn == seen['tsn'] and seen['left']:
+                    seen['left'] -= 1
+                    return False
+                return True
+            sends(linked.sctp, lose)
+        past = [f'{n:04d}' + 'p' * (PIECE - 4) for n in range(500)]
+        for piece in past:
+            await paced(linked, piece, 1)
+        await until(lambda: len(linked.got) == len(past), 60)
+        assert linked.got == past
+        assert linked.us.connectionState == 'connected' and not self.told(caplog)
+        if lost:
+            assert seen['left'] == 0
+
+    async def test_a_message_never_finished_ends_the_link(self, linked, caplog):
+        sends(linked.sctp, without(rtcsctp.SCTP_DATA_LAST_FRAG))
+        await paced(linked, 'p' * 65536, 4 * direct_rtc.HELD_BYTES // 65536)
+        await self.ended(linked, caplog)
+        assert direct_rtc.HELD_BYTES < held(linked.us)[0] <= direct_rtc.HELD_BYTES + 65536 and not linked.got
+
+    async def test_pieces_by_the_thousand_end_the_link_however_small(self, linked, caplog, monkeypatch):
+        monkeypatch.setattr(direct_rtc, 'HELD_CHUNKS', 100)
+        sends(linked.sctp, without(rtcsctp.SCTP_DATA_FIRST_FRAG | rtcsctp.SCTP_DATA_LAST_FRAG))
+        await paced(linked, 'p', 400)
+        await self.ended(linked, caplog)
+        size, chunks = held(linked.us)
+        assert 100 < chunks <= 110 and size == chunks
+
+    async def test_whole_messages_past_a_piece_that_never_comes_end_the_link(self, linked, caplog, monkeypatch):
+        """The chunks that came after one still missing count against HELD_CHUNKS too."""
+        monkeypatch.setattr(direct_rtc, 'HELD_CHUNKS', 100)
+        linked.sctp._local_tsn = rtcsctp.tsn_plus_one(linked.sctp._local_tsn)
+        await paced(linked, 'p', 400)
+        await self.ended(linked, caplog)
+        assert held(linked.us) == (0, 0) and len(linked.got) > 90
+
+    async def test_streams_by_the_dozen_end_the_link(self, linked, caplog):
+        for stream in range(101, 101 + 2 * direct_rtc.PEER_STREAMS, 2):
+            await linked.sctp._send(stream, rtcsctp.WEBRTC_STRING, b'p')
+        await self.ended(linked, caplog)
+
+    async def test_channels_opened_and_closed_again_and_again_end_the_link(self, linked, caplog):
+        """A channel that is closed leaves no stream behind, so they are counted as they are opened."""
+        for n in range(direct_rtc.PEER_STREAMS + 1):
+            channel = linked.peer.createDataChannel(str(n))
+            await until(lambda: channel.readyState == 'open' or linked.us._closed, 10)
+            if linked.us._closed:
+                break
+            channel.close()
+            await until(lambda: channel.readyState == 'closed' or linked.us._closed, 10)
+        await self.ended(linked, caplog)
+        assert len(linked.us._pc.sctp._inbound_streams) <= direct_rtc.PEER_STREAMS  # not by the count of streams
 
 
 class TestRelayOnly:

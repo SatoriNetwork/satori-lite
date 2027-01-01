@@ -171,7 +171,7 @@ def wipe_relay(db, secret_hex: str, base_url: str, post=None, now: int | None = 
         raise IngestError("the wipe's answer names no streams") from None
     key = ingest_pubkey(db)
     if {r["stream_name"] for r in db.get_all() if r["provider_pubkey"] == key} - replaced:
-        raise IngestError("Ingest did not replace every stream this neuron has from it")
+        raise IngestError("Ingest did not replace every stream this node has from it")
 
 
 # ── The answer ───────────────────────────────────────────────────────

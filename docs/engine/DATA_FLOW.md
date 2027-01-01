@@ -1,6 +1,6 @@
 # AI Prediction Engine — Data Flow
 
-How observation data moves through the neuron: where it comes from, how a
+How observation data moves through the node: where it comes from, how a
 timestamp/value pair becomes a row in a dataframe, how predictions are made,
 and how they get back out for scoring.
 
@@ -11,7 +11,7 @@ and how they get back out for scoring.
 
 ## TL;DR — there are two engines, not one
 
-The neuron runs **two completely separate prediction systems** at the same
+The node runs **two completely separate prediction systems** at the same
 time. They share no code, no dataframe, and no model state.
 
 | | Path A — Relay (live) | Path B — Central (batch) |
@@ -111,9 +111,9 @@ delayedEngine()        # sleeps 6h, then buildEngine()
 - **Subsequent polls**: every 11 hours.
 - `observations = server.getObservationsBatch(storage=...)` — one observation per
   stream, the latest snapshot. ~74 streams in a typical batch.
-- **Not while central's streams reach the neuron over relays** (`_networkCentralsOverRelays`:
+- **Not while central's streams reach the node over relays** (`_networkCentralsOverRelays`:
   central lists streams for it, names their publisher key, and a held relay of its plan answers).
-  The neuron then predicts its own streams of central's over relays (Path A), and a batch from
+  The node then predicts its own streams of central's over relays (Path A), and a batch from
   here, all streams at once, would take the places central counts (a peer's first 10 of the day).
   The loop looks at this every hour, so the poll is back within the hour when no held relay
   answers, and it runs as before against a central that lists no streams (an older one).
@@ -275,12 +275,12 @@ stream's cadence. The one game today, daily, has a target delay of 24 hours.
 
 **The game's rules come from central** (`/peer/relay-config`: `game_types`, the
 rules of each game type in seconds; `default_game`; and on each stream its
-`games`, the default one first). The neuron keeps them in its plan and predicts
+`games`, the default one first). The node keeps them in its plan and predicts
 a stream by its first game (`_networkGameRules` in `neuron-lite/start.py`):
 
 - `target_delay_seconds` is the model's horizon (`_networkHorizon`).
 - `period_seconds` is how often it predicts: once a period, on the first value
-  at or after the neuron's own place in it (`_networkPredictionDue`; the daily
+  at or after the node's own place in it (`_networkPredictionDue`; the daily
   game on an hourly stream: once a UTC day, from its hour). A place is as long
   as `prediction_window_seconds`, or the stream's cadence when that is longer,
   so a stream slower than an hour is predicted too.
@@ -420,7 +420,7 @@ last value on the stream's past (its own check, or `beatsLastValue` on a copy):
    the engine without it (`tasks/research-2026-12-24`). Where the streams a
    search finds do better still, it is used with them (below).
 2. `AUTO_EXTRAS`, only where the default model gives the last value: ETS, then
-   `NeighboursAdapter` where the stream has a horizon and the neuron holds other
+   `NeighboursAdapter` where the stream has a horizon and the node holds other
    streams, then TimesFM where the stream has 350 values and the machine can
    hold the model. `XgbTreesAdapter` was tried there on 2026-12-05 and left out:
    where it forecast on the real streams its error was 1.12 of the last value's.
@@ -465,7 +465,7 @@ model; on 96 random walks and 20 currencies it was level. With ETS on the newest
 0.974 to 0.968, and level on the walks and currencies.
 
 **No choice of adapter.** Every stream is on "Automatic" (`auto`, the default model above and what it tries beside it).
-The page's choice was taken out on 2026-12-20: a chosen adapter left the neuron without the other models, the inputs
+The page's choice was taken out on 2026-12-20: a chosen adapter left the node without the other models, the inputs
 and the exploring. One once saved (`engine.preferred_adapter`) is not read. For development, `SATORI_ADAPTER` in the
 environment names one of `ADAPTER_REGISTRY`, among them `xgboost` (`XgbTreesAdapter`: the
 XGBoost model beside the default one, the lower error of those that pass), ETS,
@@ -483,7 +483,7 @@ one of Chronos, which does not train either (`adapters/pretrained.py`).
 **Other streams as inputs** (`adapters/neighbours/neighbours.py`, `NeighboursAdapter`).
 For a stream with a horizon: a ridge with no constant on the stream's own 12
 changes (the default model's) and on the changes over the last 1, 2, 3 and 24
-hours of up to 3 other streams the neuron holds. `Engine.otherStreams` hands
+hours of up to 3 other streams the node holds. `Engine.otherStreams` hands
 it the values of the other models in `streamModels` (`NeighboursAdapter.others`;
 `ChronosAdapter.others` is the same).
 A neighbour's value counts only if it is at least 30 minutes older than the row
@@ -542,8 +542,8 @@ to 0.969 of the last value's. It is made anew at each training turn of the
 stream, as the other extras are.
 
 **Where the other streams come from** (`neuron-lite/satorineuron/explore.py`,
-`StartupDag._networkExploreOnce`). The streams a neuron predicts have models, and
-their values are handed over as they are. The rest of central's list the neuron
+`StartupDag._networkExploreOnce`). The streams a node predicts have models, and
+their values are handed over as they are. The rest of central's list the node
 gets to know by reading their past from the relays it holds, one stream every
 10 minutes, and the past of the streams it predicts the same way. Central is
 not asked: the streams' publisher keeps each stream's past on the relays of
@@ -555,7 +555,7 @@ cadences, packed), the newest 5,500 cadences of a stream. A look
 the first relay held that has it, then in one request the pieces that do not
 hold what they held when last taken, and keeps the values that are not within
 30 s of one already held: so a value that came live is not kept twice, and a
-hole (hours the neuron was off) is filled. A stream is due again after a
+hole (hours the node was off) is filled. A stream is due again after a
 week, or after a day when no relay held had its history or not all of it came.
 At a step with no stream due, the stream looked at longest ago is looked at
 again once that is a day ago (the index and the piece that grew): where the
@@ -567,16 +567,16 @@ The values are kept in the engine's store and on the engine's hands with no
 model (`Engine.holdInput`, `Engine.inputs`). A stream that a model in use takes
 as an input is followed on the relays as an input alone (`_networkInputs`,
 `_networkTakeInput`): no subscription row, no prediction, outside the stream
-cap, and for a week after a model last used it. Only a neuron on central's
+cap, and for a week after a model last used it. Only a node on central's
 relay plan with the engine on "Automatic" explores.
 
-**What neurons tell each other through central** (`_networkReportInputs`,
-`explore.inUse`, `explore.toReport`). A neuron tells central which inputs the
+**What nodes tell each other through central** (`_networkReportInputs`,
+`explore.inUse`, `explore.toReport`). A node tells central which inputs the
 models of the streams it predicts forecast with (`POST /api/v1/inputs/report`,
 with its login): when that changes, and again each week while in use, never
 at every step. A restart takes nothing back: a report is taken back only by a
-model that is there and takes no input, or when the neuron no longer predicts
-the stream. With the inputs goes what the neuron measured (satorilib
+model that is there and takes no input, or when the node no longer predicts
+the stream. With the inputs goes what the node measured (satorilib
 `reportInputs(uses, more)`; an older central is told the inputs alone):
 `error`, the model's check with its inputs over its check without them
 (`NeighboursAdapter.adds`: the same ridge on the stream's own past alone, or
@@ -589,12 +589,12 @@ that pass the chance level, by name). A stream with a profile is told though
 its model takes no input, once and again each week.
 
 Central makes a score of each pair (central-lite `src/utils/inputs.py`): what
-the reports claim, the neurons paid at one address counted as one voice, and
-central's own record of how the neurons that use the input did on the
+the reports claim, the nodes paid at one address counted as one voice, and
+central's own record of how the nodes that use the input did on the
 contests since (`input_proofs`), which counts for more with each target and
 can take a score under 0. It hands back, on a stream of its list, `inputs`
 (the names with a score above 0) and `input_scores` (each one's score, lead
-and sign). A neuron uses them for one thing, the order of its reading
+and sign). A node uses them for one thing, the order of its reading
 (`explore.hints`, `explore.scores`, `explore.nextLook`): after the streams it
 predicts and the inputs its models use come the hinted inputs of the streams
 it predicts, the highest score first, then the streams one step further (the
@@ -602,7 +602,7 @@ inputs hinted for those inputs, and the streams hinted to take one of its
 streams as an input), then the rest, those with a score under 0 last. A
 stream with a minus score is still read and still searched: a hint may add a
 try, it never removes one. Whether a model takes a hinted stream is still
-decided by its own check on the neuron's own data.
+decided by its own check on the node's own data.
 
 **When TimesFM loads** (`adapters/timesfm/timesfm_adapter.py`). Building the
 adapter loads nothing, and until the model is there its forecast is the last
@@ -611,7 +611,7 @@ value. The model loads in a thread of its own the first time a stream asks
 default model and ETS both gave the last value, or one with TimesFM chosen.
 The machine needs 4 GB of free memory, swap not counted, the less of the
 machine's and of what the container's limit leaves (`freeMemoryGigs`); it is
-looked at again after a random wait of up to 60 s, as neurons on one machine
+looked at again after a random wait of up to 60 s, as nodes on one machine
 all see the same free memory. Loading takes about 2.1 GB at its peak and holds
 1.3 GB. A trial check right after loading (40 forecasts in one call) must take
 at most 15 s, else TimesFM is off until the next start. A load that failed is
@@ -649,7 +649,7 @@ core at the rate of the 40), after that one for each new record row. No lock is
 held meanwhile, and it steps aside for predictions between batches.
 
 **Chronos with other streams** (chronos-with-inputs, 2026-12-26,
-`StreamModel._withInputs`). On "Automatic", a stream with a horizon on a neuron
+`StreamModel._withInputs`). On "Automatic", a stream with a horizon on a node
 that holds other streams is searched with `NeighboursAdapter.fit` at most once
 in 24 h (`CHRONOS_INPUTS_EVERY`), whatever the search gives; it was measured at
 once a week. Where the search is in use, Chronos is checked again with the up to
@@ -671,7 +671,7 @@ alone where it had passed alone, else by the default model. The verdict file
 (`ChronosAdapter.joblib`) keeps the inputs, whether Chronos alone passed, the
 time and horizon of the search and the two errors beside the range; one with
 only the range still loads. An adapter named by `SATORI_ADAPTER` reads the
-stream alone. The neuron follows these inputs and tells central of them as it
+stream alone. The node follows these inputs and tells central of them as it
 does for `NeighboursAdapter`. Measured on 9 weather streams the error over the
 last value's went from 0.908 to 0.768 where the search finds streams; on 40
 daily streams it was level (0.555 alone, 0.564), so the stream's own check
@@ -680,7 +680,7 @@ decides.
 **History.** One of central's streams with under 200 values
 (`StartupDag.BACKFILL_BELOW`) gets up to 1000 from central's
 `/api/v1/observations/history` when its relay model is made: only those older
-than the neuron's own, as central's row of an hour and the published value can be
+than the node's own, as central's row of an hour and the published value can be
 seconds apart. A relay model joins the training queue as it is made.
 
 ### B.10 Predictions — storage and submission
@@ -846,7 +846,7 @@ once on first startup per node; subsequent restarts hit the sentinel and skip.
 | `engine-lite/adapters/xgboost/preprocess.py` | `xgbDataPreprocess` — XGB DataFrame preprocessing |
 | `engine-lite/adapters/starter/starter_model.py` | `StarterAdapter` — simple-stats fallback (≤10 rows) |
 | `engine-lite/adapters/ets/ets_model.py` | `ETSAdapter` — Holt-Winters (statsmodels), refits on every predict |
-| `engine-lite/adapters/neighbours/neighbours.py` | `NeighboursAdapter`: other streams the neuron holds as inputs, found by a search |
+| `engine-lite/adapters/neighbours/neighbours.py` | `NeighboursAdapter`: other streams the node holds as inputs, found by a search |
 | `engine-lite/satoriengine/veda/training/queue_manager.py` | Shared single-worker training queue |
 | `engine-lite/testground/engine_testground.py` | End-to-end playground: ingest → normalize → persist → engine → predict |
 | `engine-lite/testground/central_batch_sample.json` | Captured 74-observation batch for offline testing |

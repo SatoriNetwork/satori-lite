@@ -14,7 +14,7 @@ that predicts the target stream.
 
 ## 1. Motivation and idea
 
-The Satori network rewards neurons for accurate next-value predictions on data
+The Satori network rewards nodes for accurate next-value predictions on data
 streams (MAE scoring). Today every stream is
 predicted univariately: each `StreamModel` sees only its own
 `[date_time, value, id]` history, and every active adapter (Starter, ETS, XGB,
@@ -373,7 +373,7 @@ publish overwrites the previous event. Consequences:
   is the only one-shot query, and it returns a single event a (publisher,
   stream).
 - `_backfillRelayHistory` (`start.py:1146`), despite the name, reads the
-  neuron's own local `networkDB` SQLite (history captured live while
+  node's own local `networkDB` SQLite (history captured live while
   subscribed), not relays.
 - strfry's negentropy sync is enabled in the embedded relay config but unused
   by application code, and it could only sync what relays hold anyway (the
@@ -395,7 +395,7 @@ not at subscribe time):
 - Free unencrypted streams: `subscribe_datastream` + listen; no payment, no
   approval. These are the v1 candidate pool.
 - Paid streams (`price_per_obs > 0`): delivered NIP-04-encrypted per
-  subscriber, paid for by a voucher on the neuron's Base payment channel
+  subscriber, paid for by a voucher on the node's Base payment channel
   (`market.received`, `start.py`). Every peer observation costs real SATORI; feature acquisition
   has a marginal cost that the accuracy gain must beat. Exclude from the
   auto-pool in v1.
@@ -437,11 +437,11 @@ max-pairwise-correlation filter can dedupe later).
 > its publisher as an index and packed pieces that any reader fetches (built for central's streams: satorilib
 > `satori_nostr/models.py`, central-lite `stream_publisher/history.py`). No request is sent and nobody
 > answers, so one publisher serves any number of readers. If the request and answer sketch below is ever
-> built, read its kinds as 34611 (request) and 24611 (chunks). A neuron that publishes its own stream could
+> built, read its kinds as 34611 (request) and 24611 (chunks). A node that publishes its own stream could
 > also store its past with 34610, which would make this sketch unnecessary.
 
 Why this is the right lever: the relays cannot serve history (replaceable
-events), but the *publishing neuron* keeps everything it ever published in its
+events), but the *publishing node* keeps everything it ever published in its
 own networkDB (`_networkPublishObservation` saves each observation locally
 under its own pubkey before broadcasting). The transport and crypto plumbing
 for encrypted request/response DMs already exists: kind-34609 access requests
@@ -476,7 +476,7 @@ reassemble -> verify seq continuity -> save_observation() dedup
 - **Recent-window by default, not full history.** No consumer in the engine
   can use unbounded depth: TimesFM reads at most its 512-point context, the
   head's training matrix is bounded by overlap with the target's own history,
-  and correlation selection needs ~30-60 overlapping points. So the neuron's
+  and correlation selection needs ~30-60 overlapping points. So the node's
   default request is simply the last ~1,000 rows (2x TimesFM context, ~2
   chunks); `from_seq` paging exists for the rare deeper pull (offline
   backtests, archival), not the normal path. This keeps publisher-side load
@@ -530,7 +530,7 @@ reassemble -> verify seq continuity -> save_observation() dedup
 
 This turns the warm-pool cold-start from "wait ~2 months for a daily stream"
 into "one request/response round trip", and it also fixes ordinary gap
-recovery after neuron downtime, which today loses observations permanently.
+recovery after node downtime, which today loses observations permanently.
 
 ### 5.2 Cycling: do targets wait on each other?
 

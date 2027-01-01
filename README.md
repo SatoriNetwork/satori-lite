@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-Satori Lite is a streamlined distribution of the Satori Network neuron, designed
+Satori Lite is a streamlined distribution of the Satori Network node, designed
 to run a complete prediction node with a minimal footprint. It bundles a
 forecasting engine, an Evrmore wallet, a stream relay, and a local web
 interface into a single deployable unit suitable for individual operators,
@@ -11,22 +11,22 @@ research deployments, and integration testing.
 The project is composed of two repositories that are intended to be used
 together:
 
-- [satori-lite](https://github.com/SatoriNetwork/satori-lite) — the neuron, the
+- [satori-lite](https://github.com/SatoriNetwork/satori-lite) — the node, the
   AI engine, the embedded relay tooling, and the operator-facing web and CLI
   interfaces.
 - [satorilib](https://github.com/SatoriNetwork/satorilib) — the shared Python
   library providing wallets, server clients, datastream concepts, transport
-  adapters, and the Nostr-based publish/subscribe stack used by the neuron.
+  adapters, and the Nostr-based publish/subscribe stack used by the node.
 
 ## Overview
 
-A Satori neuron consumes public datastreams, trains models against them, and
+A Satori node consumes public datastreams, trains models against them, and
 publishes its own predictions back to the network as new datastreams. Satori
 Lite preserves this end-to-end behavior while removing infrastructure that is
 not required for an individual node, producing a build that is easier to
 operate, audit, and extend.
 
-The neuron is organized as three cooperating components:
+The node is organized as three cooperating components:
 
 - **neuron-lite** — process supervisor, configuration, wallet management,
   scheduling, scoring, and the operator interfaces (CLI and web UI).
@@ -39,14 +39,14 @@ The neuron is organized as three cooperating components:
 
 ```
 satori-lite/
-  neuron-lite/         Neuron runtime, CLI, scheduling, wallet, scoring
+  neuron-lite/         Node runtime, CLI, scheduling, wallet, scoring
   engine-lite/         Forecasting engine, adapters, storage, model code
-  lib-lite/            Vendored subset of satorilib used by the neuron
+  lib-lite/            Vendored subset of satorilib used by the node
   web/                 Operator web interface (Flask application)
   docs/                Architecture, guides, and plans
   migrations/          Schema migrations for local persistence
   tests/               Unit, integration, and performance test suites
-  Dockerfile           Container build for the full neuron
+  Dockerfile           Container build for the full node
   docker-compose.local.yml
   requirements.txt
 ```
@@ -54,12 +54,12 @@ satori-lite/
 The companion `satorilib` repository provides the wider library surface,
 including additional transports, the Nostr datastream stack
 (`satorilib.satori_nostr`), payment-channel primitives, and modules that are
-not required by the lightweight neuron build but are available for advanced
+not required by the lightweight node build but are available for advanced
 deployments.
 
 ## Key Components
 
-### Neuron (`neuron-lite`)
+### Node (`neuron-lite`)
 
 - Startup orchestration via a directed acyclic graph of initialization steps.
 - The two keys: the alias (made at startup) and the wallet (made at wallet
@@ -73,7 +73,7 @@ deployments.
 
 - Model training and continuous retraining for assigned datastreams.
 - Pluggable adapters for data acquisition and storage backends.
-- Prediction emission as first-class datastreams consumable by other neurons.
+- Prediction emission as first-class datastreams consumable by other nodes.
 
 ### Shared Library (`satorilib`)
 
@@ -88,12 +88,12 @@ deployments.
 
 ### The alias and the wallet
 
-The neuron holds two keys:
+The node holds two keys:
 
 - the **alias**: its automated signing key. It is made at startup with no
-  input and kept unencrypted, so the neuron works with nobody present. It
+  input and kept unencrypted, so the node works with nobody present. It
   acts for the wallet with the Satori Network (register, login, predictions)
-  and signs the neuron's Base predictions and payment-channel vouchers.
+  and signs the node's Base predictions and payment-channel vouchers.
 - the **wallet**: the person's own key, which holds the funds (the SATORI,
   the stake, the claims). It is made at wallet setup and encrypted with the
   person's password.
@@ -101,7 +101,7 @@ The neuron holds two keys:
 Key files, in the keys folder (`/Satori/Neuron/wallet` in the image): a new
 install writes `alias.yaml` (the alias) and `wallet.yaml` (the wallet). An
 install from before the rename keeps `wallet.yaml` (the alias) and
-`vault.yaml` (the wallet), and the neuron never moves or renames them. The
+`vault.yaml` (the wallet), and the node never moves or renames them. The
 two layouts are told apart only by `alias.yaml`: present, the new layout;
 absent with `wallet.yaml` present, the older one (`config.keyFiles()`).
 Download and import of the wallet zip carry both files of the layout in use,
@@ -142,7 +142,7 @@ The link (the message and its signature; nothing secret) is kept in
   the wallet stakes with it and it sends the daily Base prediction and pays
   its gas, while the alias keeps the Satori Network. Register then reports
   the alias as `offchain` and that one as `onchain`, each with its link.
-  "Use this neuron's alias" hands the job back; a replaced key is renamed
+  "Use this node's alias" hands the job back; a replaced key is renamed
   `onchain-alias.retired-<time>.yaml`, never deleted. After a change, stake
   again (the stake is with the alias it had).
 - **Login** (`POST /api/v1/auth/login`, satorilib's `SatoriServerClient` and
@@ -152,10 +152,10 @@ The link (the message and its signature; nothing secret) is kept in
   recovers the signer and compares it with the Ethereum address of
   `alias-pubkey`.
 
-The neuron image must be built with satorilib `base-upgrade` (with
+The node image must be built with satorilib `base-upgrade` (with
 `satorilib.wallet.link`), and it needs a central that accepts this form of
 register and login: central's `base-upgrade` branch. The two deploy
-together: central first, or at the same time, never the neuron first.
+together: central first, or at the same time, never the node first.
 
 ## Installation
 
@@ -192,9 +192,9 @@ docker build \
 A Compose file (`docker-compose.local.yml`) is included for local development
 and exposes the web interface on port `24601`.
 
-## Running the Neuron
+## Running the Node
 
-After installation, start the neuron from the `neuron-lite` directory:
+After installation, start the node from the `neuron-lite` directory:
 
 ```bash
 python neuron-lite/start.py
@@ -213,20 +213,30 @@ public IPv4 address or domain in place of `YOUR_IP`:
 docker run -d --name satori-1 --restart unless-stopped -p 7777:7777 -e SATORI_RELAY_PUBLIC_HOST=YOUR_IP -v ~/satori/1/config:/Satori/Neuron/config -v ~/satori/1/wallet:/Satori/Neuron/wallet -v ~/satori/1/models:/Satori/models -v ~/satori/1/data:/Satori/Engine/db satorinet/satori-lite:latest
 ```
 
-The neuron turns its public relay on and lists it as `ws://YOUR_IP:7777`. No
-web page is published. The address the relay is paid at, and its private key
-(whoever has the key can take the pay):
+The node turns its public relay on and lists it as `ws://YOUR_IP:7777`. No
+web page is published.
+
+Nothing to set up: your relay's pay comes with your node's other rewards, at
+the same address (your reward address if you set one, else your node's wallet).
+
+Relay pay used to go to the relay key's own address. What was credited there
+stays there, and you need the relay key to claim it. This prints that address
+and the key (whoever has the key can take what is there; an older image calls it
+the pay address):
 
 ```bash
 docker exec satori-1 python /Satori/Neuron/relay_key.py
 ```
+
+To claim it, see "How you are paid" in the
+[relay bundle's README](https://github.com/SatoriNetwork/satori-relay#how-you-are-paid).
 
 Keep `~/satori/1/wallet`: it is enough to get the key back, because the command
 above prints it again from that folder. This line does not update itself:
 `docker pull satorinet/satori-lite:latest && docker rm -f satori-1`, then the
 line again.
 
-The installer does the same and keeps the neuron updated (see below). Its web
+The installer does the same and keeps the node updated (see below). Its web
 page opens on the server's localhost only, unless `SATORI_UI_BIND` says
 otherwise:
 
@@ -239,17 +249,17 @@ cd ~/satori && satori relay-key
 in Settings afterwards stays. A value with no host in it, `YOUR_IP` left as it is
 for one, turns nothing on, and `docker logs satori-1` says so. The `docker run`
 line then needs `docker rm -f satori-1` before you run it again.
-A neuron started again within 10 minutes of its last start waits out the rest of
+A node started again within 10 minutes of its last start waits out the rest of
 them before it opens anything, and `docker logs satori-1` says how long.
 
 ### Updates
 
-Neurons installed with `install.sh` or the `satori` command update themselves:
+Nodes installed with `install.sh` or the `satori` command update themselves:
 `satori` starts one small updater container, `satori-updater`
 ([Watchtower](https://github.com/nicholas-fedor/watchtower), the maintained
 fork), which checks for a new image when it starts and then once a day. A new
 image is only taken six hours after it appears, a window to pull a bad one back.
-When there is one it pulls it, recreates the neuron with the same name, ports,
+When there is one it pulls it, recreates the node with the same name, ports,
 settings and data folders, and removes the old image. It only touches containers
 `satori` labeled for it (scope `satori`), and one updater serves every instance.
 To update at once, run `satori restart`. Updates are on or off per instance: run
@@ -258,20 +268,20 @@ choice is kept in `<instance>/auto-update` and holds on later runs; the shared
 updater stays, it just has nothing of yours to update), and
 `SATORI_AUTO_UPDATE=1 satori restart` to turn them back on. Local mode
 (`satori local`) never auto-updates. To follow a different tag (`latest` by
-default), set `SATORI_IMAGE_TAG` when you run `satori`. A neuron started by an
+default), set `SATORI_IMAGE_TAG` when you run `satori`. A node started by an
 older `satori` shows a note in its notification bell: run `install.sh` again to
 get the current launcher.
 
 ### Opening the web interface from another computer
 
 The web interface is served over HTTPS, so the passphrase and keys cross the
-network encrypted. The neuron makes its own certificate on its first start
+network encrypted. The node makes its own certificate on its first start
 (`config/ui-cert.pem`, kept through restarts and updates), so a browser warns
 about it once. Plain HTTP on the same port is sent to the `https://` address.
 The page `/remote-access` (linked from the login page) walks through both of
 these:
 
-- **Check the certificate, then go on.** On the machine the neuron runs on, in
+- **Check the certificate, then go on.** On the machine the node runs on, in
   the folder you run
   `satori` from (`1` is the instance number):
 
@@ -279,10 +289,10 @@ these:
   openssl x509 -in ./1/config/ui-cert.pem -noout -fingerprint -sha256
   ```
 
-  The neuron also logs it at start (`docker logs satori-1 2>&1 | grep
+  The node also logs it at start (`docker logs satori-1 2>&1 | grep
   fingerprint`). Compare it with the SHA-256 fingerprint the browser shows for
   the certificate; if they match, go on. If the warning comes back later
-  without the neuron's certificate having changed, don't enter the passphrase.
+  without the node's certificate having changed, don't enter the passphrase.
 - **Or come through an SSH tunnel.** On your own computer:
 
   ```bash
@@ -297,12 +307,12 @@ these:
   `./1/ui-bind`, so later restarts keep it, and `SATORI_UI_BIND=0.0.0.0` opens
   it again (an older `satori` script needs it on every restart).
 
-A neuron behind a proxy of its own that already does HTTPS (nginx, Caddy) can
+A node behind a proxy of its own that already does HTTPS (nginx, Caddy) can
 either point the proxy at `https://localhost:24601` without verifying the
 certificate, or set `ui https: false` in `config/config.yaml` and restart to
 serve plain HTTP to the proxy.
 
-The login page asks for the wallet's passphrase. A neuron can be told to unlock
+The login page asks for the wallet's passphrase. A node can be told to unlock
 by itself instead: write the passphrase and `auto login: true` in
 `config/config.yaml` and restart.
 
@@ -327,7 +337,7 @@ python neuron-lite/cli.py
 
 Configuration is layered and resolved in the following order:
 
-1. Built-in defaults shipped with the neuron.
+1. Built-in defaults shipped with the node.
 2. YAML configuration files under `neuron-lite/config/`.
 3. Environment variables.
 4. Command-line flags supplied to `start.py`.
@@ -345,7 +355,7 @@ pytest tests/                  # the suite
 pytest tests/unit/             # fast, isolated tests (also `-m unit`)
 ```
 
-The tests import satorilib, the neuron and the engine as the image does
+The tests import satorilib, the node and the engine as the image does
 (`PYTHONPATH` in `Dockerfile`): `../satorilib/src`, `neuron-lite` and
 `engine-lite` on the path. Central's own suite tests its API in process.
 
@@ -365,7 +375,7 @@ Contributions are welcome. Before submitting a pull request, please:
 1. Open an issue describing the proposed change.
 2. Ensure the relevant test suites pass locally.
 3. Follow the existing module layout and avoid introducing dependencies that
-   would expand the lightweight footprint of the neuron.
+   would expand the lightweight footprint of the node.
 
 For changes that affect shared primitives (wallets, server clients, stream
 concepts, transports), please open the corresponding pull request against the

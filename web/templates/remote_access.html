@@ -65,10 +65,10 @@
 {% block content %}
 <div class="ra-stage">
     <div class="ra-card">
-        <h1>Opening your neuron from another computer</h1>
+        <h1>Opening your node from another computer</h1>
         <p>
             This page is served over HTTPS, so your passphrase and keys cross the network
-            encrypted. Your neuron made its own certificate for that, and no authority your
+            encrypted. Your node made its own certificate for that, and no authority your
             browser knows signed it, so the browser warns you the first time
             (&ldquo;Your connection is not private&rdquo;). There are two safe ways past
             the warning.
@@ -77,10 +77,10 @@
         <h2>1. Check the certificate, then go on</h2>
         <ol>
             <li>
-                On the machine your neuron runs on, in the folder you run <code>satori</code> from, print your
-                neuron's certificate fingerprint:
+                On the machine your node runs on, in the folder you run <code>satori</code> from, print your
+                node's certificate fingerprint:
                 <span class="ra-cmd">openssl x509 -in ./{{ instance }}/config/ui-cert.pem -noout -fingerprint -sha256</span>
-                The neuron's log has it too:
+                The node's log has it too:
                 <span class="ra-cmd">docker logs satori-{{ instance }} 2>&amp;1 | grep fingerprint</span>
             </li>
             <li>
@@ -94,11 +94,11 @@
             </li>
             <li>
                 If they don't match, or the warning comes back later when you haven't reset your
-                neuron, someone may be between you and your neuron. <strong>Don't enter your
+                node, someone may be between you and your node. <strong>Don't enter your
                 passphrase.</strong>
             </li>
         </ol>
-        <p>On the computer the neuron runs on, nothing can come between you, so you can go on without checking.</p>
+        <p>On the computer the node runs on, nothing can come between you, so you can go on without checking.</p>
 
         <h2>2. Or come through an SSH tunnel</h2>
         <p>
@@ -111,7 +111,7 @@
             and through the tunnel you can go on without checking the fingerprint.
         </p>
         <p>
-            With the tunnel, the port needn't be open to the internet at all. Restart the neuron
+            With the tunnel, the port needn't be open to the internet at all. Restart the node
             with it closed, and only that machine itself (so your tunnel) can reach this page:
         </p>
         <span class="ra-cmd">SATORI_UI_BIND=127.0.0.1 ./satori {{ instance }} restart</span>
@@ -127,7 +127,7 @@
             satorinet.io/download.
         </p>
 
-        <a class="ra-back" href="{{ url_for('index') }}">&larr; Back to your neuron</a>
+        <a class="ra-back" href="{{ url_for('index') }}">&larr; Back to your node</a>
     </div>
 </div>
 {% endblock %}

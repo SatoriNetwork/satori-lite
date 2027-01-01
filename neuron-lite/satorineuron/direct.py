@@ -298,7 +298,7 @@ class Direct:
 
     def stop(self):
         for l in list(self._incoming.values()):
-            self._gone(l, 'the neuron stopped')
+            self._gone(l, 'the node stopped')
 
     # -- helpers ----------------------------------------------------------------------------------------------------------
 
@@ -524,7 +524,13 @@ class Direct:
             return
         if link.channel.bufferedAmount > MAX_BUFFERED:  # a peer that does not read: what we queue for it is ours to hold, REQ after REQ
             return self._gone(link, f'it does not read: over {MAX_BUFFERED} bytes unsent')
-        link.channel.send(json.dumps(msg, separators=(',', ':')))
+        # As UTF-8, not escaped: a follower takes a message of so many bytes at most, and an event near that keeps its size.
+        text = json.dumps(msg, separators=(',', ':'), ensure_ascii=False)
+        try:
+            text.encode()
+        except UnicodeEncodeError:  # half a surrogate pair, in a follower's subscription id: escaped, as it came
+            text = json.dumps(msg, separators=(',', ':'))
+        link.channel.send(text)
 
     def _stopLink(self, link):
         """Whatever runs for a link ends: its worker, its timers, its websocket to the relay."""

@@ -2,6 +2,7 @@ import ipaddress
 import json
 import os
 import re
+import resource
 import shutil
 import signal
 import socket
@@ -14,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import satorilib
 from satorineuron import config
 from satorineuron import logging
 
@@ -23,6 +25,27 @@ DEFAULT_PRIVATE_PORT = 7171
 STARTUP_WAIT_SECONDS = 10
 STOP_WAIT_SECONDS = 8
 DEFAULT_STRFRY_BIN = '/usr/local/bin/strfry'
+# strfry writes a line to its log for each event, taken or refused: past LOG_MAX_BYTES the log is cut to its last
+# LOG_KEEP_BYTES (the relay bundle's limit: docker keeps 3 files of 10 MB a service), looked at every LOG_CHECK_SECONDS.
+LOG_MAX_BYTES = 30 * 1024 * 1024
+LOG_KEEP_BYTES = 10 * 1024 * 1024
+LOG_CHECK_SECONDS = 60
+LOG_TAIL_BYTES = 64 * 1024      # what a status reads of the log for the last event's time
+# The public relay's write policy is the relay bundle's own file, which satorilib holds a copy of: Satori's kinds of
+# event only, and none once the store is full. It reads the store and its cap from the strfry.conf beside it. The
+# private relay's policy has its own rule for an event and runs the bundle's, a copy beside it, with that rule.
+BUNDLE_POLICY = Path(satorilib.__file__).parent / 'relay' / 'write-policy.py'
+BUNDLE_POLICY_COPY = 'bundle-policy.py'
+# strfry holds one open file for each connected node, and docker starts a container at 1024 on many hosts: at that
+# limit a relay takes a new connection only as an old one drops. The relay bundle's compose sets this many.
+OPEN_FILES = 131072
+
+
+def open_files() -> int:
+    """The open files strfry asks for: OPEN_FILES, or this process's ceiling when that is lower, since strfry
+    refuses to start on a limit past the ceiling."""
+    ceiling = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    return OPEN_FILES if ceiling == resource.RLIM_INFINITY else min(OPEN_FILES, ceiling)
 
 
 class LocalRelayManager:
@@ -52,7 +75,7 @@ class LocalRelayManager:
         if not host:
             logging.error(
                 f'Relay: SATORI_RELAY_PUBLIC_HOST is "{given}", which is not an IP address or a domain name, so no relay '
-                'was turned on. Start the neuron again with SATORI_RELAY_PUBLIC_HOST set to the public IPv4 address or domain '
+                'was turned on. Start the node again with SATORI_RELAY_PUBLIC_HOST set to the public IPv4 address or domain '
                 'of this machine.', print=True)
             sys.stdout.flush()      # to `docker logs` now
             return
@@ -220,7 +243,7 @@ class LocalRelayManager:
         found = shutil.which('strfry') or (
             DEFAULT_STRFRY_BIN if Path(DEFAULT_STRFRY_BIN).exists() else None)
         if found is None:
-            raise RuntimeError('embedded strfry binary is missing from the neuron image')
+            raise RuntimeError('embedded strfry binary is missing from the node image')
         return found
 
     def status(self) -> dict[str, Any]:
@@ -326,11 +349,11 @@ class LocalRelayManager:
         conflicts = {'public': None, 'private': None}
         if self.public_port != self.default_public_port:
             conflicts['public'] = (
-                f'embedded public relay port {self.public_port} requires recreating the neuron container; '
+                f'embedded public relay port {self.public_port} requires recreating the node container; '
                 f'current published port is {self.default_public_port}')
         if self.private_port != self.default_private_port:
             conflicts['private'] = (
-                f'embedded private relay port {self.private_port} requires recreating the neuron container; '
+                f'embedded private relay port {self.private_port} requires recreating the node container; '
                 f'current published port is {self.default_private_port}')
         return conflicts
 
@@ -445,12 +468,35 @@ class LocalRelayManager:
                 start_new_session=True,
             )
         self._write_pid(mode, process.pid)
+        threading.Thread(target=self._keep_log_cut, args=(mode, process.pid), daemon=True).start()
         if not self._wait_for_relay(port):
             self._stop_mode_process(mode)
             raise RuntimeError(f'embedded {mode} relay failed health check on port {port}')
         logging.info(
             f'Relay: started embedded {mode} strfry process on port {port}',
             color='green')
+
+    def _keep_log_cut(self, mode: str, pid: int) -> None:
+        """For as long as the relay started as this process runs. A clock, since a relay nobody looks at is written to
+        all the same."""
+        while self._is_process_alive(pid):
+            self._cut_log(mode)
+            time.sleep(LOG_CHECK_SECONDS)
+
+    def _cut_log(self, mode: str) -> None:
+        """Cut in place: strfry holds the file open to append, so its next line lands at the new end."""
+        try:
+            with open(self._log_path(mode), 'r+b') as log:
+                if log.seek(0, os.SEEK_END) <= LOG_MAX_BYTES:
+                    return
+                log.seek(-LOG_KEEP_BYTES, os.SEEK_END)
+                log.readline()      # the rest of the line the cut lands in
+                kept = log.read()
+                log.seek(0)
+                log.write(kept)
+                log.truncate()
+        except OSError:
+            pass                    # no log yet, or one that cannot be written: the next look tries again
 
     @staticmethod
     def _can_bind_port(port: int) -> bool:
@@ -528,12 +574,11 @@ class LocalRelayManager:
         return latest.isoformat().replace('+00:00', 'Z')
 
     def _log_last_event_time(self, mode: str) -> datetime | None:
-        log_path = self._log_path(mode)
-        if not log_path.exists():
-            return None
         try:
-            lines = log_path.read_text(errors='ignore').splitlines()[-200:]
-        except Exception:
+            with open(self._log_path(mode), 'rb') as log:
+                log.seek(max(0, log.seek(0, os.SEEK_END) - LOG_TAIL_BYTES))
+                lines = log.read().decode(errors='ignore').splitlines()
+        except OSError:
             return None
         for line in reversed(lines):
             if 'Inserted event.' not in line and 'Deleting event (d-tag).' not in line:
@@ -557,113 +602,41 @@ class LocalRelayManager:
             self._render_strfry_conf(mode, relay_name, relay_description)
         )
         policy_path = self._policy_path(mode)
-        policy_path.write_text(
-            self._render_private_policy(self.startup.nostrPubkey, self.startup.ingestPubkey)
-            if mode == 'private' else self._render_public_policy())
+        if mode == 'private':
+            (self._mode_dir(mode) / BUNDLE_POLICY_COPY).write_text(BUNDLE_POLICY.read_text())
+            policy_path.write_text(self._render_private_policy(self.startup.nostrPubkey, self.startup.ingestPubkey))
+        else:
+            policy_path.write_text(BUNDLE_POLICY.read_text())
         os.chmod(policy_path, 0o755)
         logging.info(f'Relay: wrote embedded {mode} relay assets', color='blue')
 
     def _render_strfry_conf(self, mode: str, relay_name: str, relay_description: str) -> str:
-        return f'''##\n## Satori Lite managed embedded strfry configuration\n##\n\ndb = "{self._db_dir(mode)}/"\n\ndbParams {{\n    maxreaders = 256\n    mapsize = 10995116277760\n    noReadAhead = false\n}}\n\nevents {{\n    maxEventSize = 65536\n    rejectEventsNewerThanSeconds = 900\n    rejectEventsOlderThanSeconds = 94608000\n    rejectEphemeralEventsOlderThanSeconds = 60\n    ephemeralEventsLifetimeSeconds = 300\n    maxNumTags = 2000\n    maxTagValSize = 1024\n}}\n\nrelay {{\n    bind = "0.0.0.0"\n    port = {self._runtime_port(mode)}\n    nofiles = 0\n    realIpHeader = "x-real-ip"\n\n    info {{\n        name = "{relay_name}"\n        description = "{relay_description}"\n        pubkey = "{self.startup.nostrPubkey or ''}"\n        contact = ""\n        icon = ""\n        nips = ""\n    }}\n\n    maxWebsocketPayloadSize = 131072\n    maxReqFilterSize = 200\n    autoPingSeconds = 55\n    enableTcpKeepalive = false\n    queryTimesliceBudgetMicroseconds = 10000\n    maxFilterLimit = 500\n    maxSubsPerConnection = 20\n\n    writePolicy {{\n        plugin = "{self._policy_path(mode)}"\n    }}\n\n    compression {{\n        enabled = true\n        slidingWindow = true\n    }}\n\n    logging {{\n        dumpInAll = false\n        dumpInEvents = false\n        dumpInReqs = false\n        dbScanPerf = false\n        invalidEvents = true\n    }}\n\n    numThreads {{\n        ingester = 3\n        reqWorker = 3\n        reqMonitor = 3\n        negentropy = 2\n    }}\n\n    negentropy {{\n        enabled = true\n        maxSyncEvents = 1000000\n    }}\n}}\n'''
-
-    @staticmethod
-    def _render_policy(constants: str, helpers: str, decide: str) -> str:
-        """The write policy plugin strfry runs. Both modes read a request and answer it the same way; a mode gives
-        what it knows (`constants`, `helpers`) and how it judges an event that has an id (`decide`, the end of
-        handle_request)."""
-        return f'''#!/usr/bin/env python3
-
-import json
-import subprocess
-import sys
-from typing import Any
-
-
-{constants}def eprint(message: str) -> None:
-    print(message, file=sys.stderr, flush=True)
-
-
-def respond(event_id: str, action: str, msg: str | None = None) -> None:
-    payload = {{
-        "id": event_id,
-        "action": action,
-    }}
-    if msg:
-        payload["msg"] = msg
-    print(json.dumps(payload, separators=(",", ":")), file=sys.stdout, flush=True)
-
-
-{helpers}def accept(event_id: str, reason: str) -> None:
-    eprint(f"accept: {{reason}}")
-    respond(event_id, "accept")
-
-
-def reject(event_id: str, reason: str) -> None:
-    eprint(f"reject: {{reason}}")
-    respond(event_id, "reject", reason)
-
-
-def handle_request(request: dict[str, Any]) -> None:
-    request_type = request.get("type")
-
-    if request_type == "lookback":
-        return
-
-    if request_type != "new":
-        eprint(f"ignore: unexpected request type={{request_type!r}}")
-        return
-
-    event = request.get("event")
-    if not isinstance(event, dict):
-        eprint("reject: malformed request without event object")
-        return
-
-    event_id = event.get("id")
-    if not isinstance(event_id, str) or not event_id:
-        eprint("reject: missing event id")
-        return
-
-{decide}def main() -> None:
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-
-        try:
-            request = json.loads(line)
-        except json.JSONDecodeError as exc:
-            eprint(f"ignore: invalid json input: {{exc}}")
-            continue
-
-        if not isinstance(request, dict):
-            eprint("ignore: request is not a JSON object")
-            continue
-
-        try:
-            handle_request(request)
-        except Exception as exc:
-            event = request.get("event", {{}})
-            event_id = event.get("id") if isinstance(event, dict) else None
-            eprint(f"error: unexpected exception: {{exc}}")
-            if isinstance(event_id, str) and event_id:
-                reject(event_id, "blocked: internal write policy error")
-
-
-if __name__ == "__main__":
-    main()
-'''
+        return f'''##\n## Satori Lite managed embedded strfry configuration\n##\n\ndb = "{self._db_dir(mode)}/"\n\ndbParams {{\n    maxreaders = 256\n    mapsize = 8589934592\n    noReadAhead = false\n}}\n\nevents {{\n    maxEventSize = 65536\n    rejectEventsNewerThanSeconds = 900\n    rejectEventsOlderThanSeconds = 94608000\n    rejectEphemeralEventsOlderThanSeconds = 60\n    ephemeralEventsLifetimeSeconds = 300\n    maxNumTags = 2000\n    maxTagValSize = 1024\n}}\n\nrelay {{\n    bind = "0.0.0.0"\n    port = {self._runtime_port(mode)}\n    nofiles = {open_files()}\n    realIpHeader = "x-real-ip"\n\n    info {{\n        name = "{relay_name}"\n        description = "{relay_description}"\n        pubkey = "{self.startup.nostrPubkey or ''}"\n        contact = ""\n        icon = ""\n        nips = ""\n    }}\n\n    maxWebsocketPayloadSize = 131072\n    maxReqFilterSize = 200\n    autoPingSeconds = 55\n    enableTcpKeepalive = false\n    queryTimesliceBudgetMicroseconds = 10000\n    maxFilterLimit = 500\n    maxSubsPerConnection = 20\n\n    writePolicy {{\n        plugin = "{self._policy_path(mode)}"\n    }}\n\n    compression {{\n        enabled = true\n        slidingWindow = true\n    }}\n\n    logging {{\n        dumpInAll = false\n        dumpInEvents = false\n        dumpInReqs = false\n        dbScanPerf = false\n        invalidEvents = true\n    }}\n\n    numThreads {{\n        ingester = 3\n        reqWorker = 3\n        reqMonitor = 3\n        negentropy = 2\n    }}\n\n    negentropy {{\n        enabled = true\n        maxSyncEvents = 1000000\n    }}\n}}\n'''
 
     def _render_private_policy(self, pubkey: str, ingest_pubkey: str | None = None) -> str:
+        """The write policy plugin strfry runs for the private relay: it takes the owner's events, Ingest's
+        observations, relay lists, what another relay syncs in and predictions of the owner's streams. The relay
+        bundle's policy, the copy beside it, asks it about each event and takes none once the store is full."""
         # Ingest's key (central ingest/SPEC.md part 4): its observation kind
         # only, from nothing else of its events. Not known yet: no key.
         ingest_keys = f'{{"{ingest_pubkey.lower()}"}}' if ingest_pubkey else 'set()'
-        constants = f'''STRFRY_BIN = "{DEFAULT_STRFRY_BIN}"
+        return f'''#!/usr/bin/env python3
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+
+
+STRFRY_BIN = "{DEFAULT_STRFRY_BIN}"
 MY_PUBKEYS = {{
     "{pubkey.lower()}",
 }}
 
 INGEST_PUBKEYS = {ingest_keys}
 INGEST_KIND = 34601
+RELAY_LIST_KIND = 10002
 
 ALLOWED_SOURCE_TYPES = {{
     "Stream",
@@ -671,13 +644,8 @@ ALLOWED_SOURCE_TYPES = {{
     "Sync",
 }}
 
-ALLOWED_KINDS = {{
-    10002,
-}}
 
-
-'''
-        helpers = f'''def get_d_tag(event: dict[str, Any]) -> str | None:
+def get_d_tag(event):
     tags = event.get("tags")
     if not isinstance(tags, list):
         return None
@@ -687,152 +655,65 @@ ALLOWED_KINDS = {{
     return None
 
 
-def is_prediction_event(event: dict[str, Any]) -> bool:
-    d_tag = get_d_tag(event)
-    return bool(d_tag and d_tag.endswith("_pred"))
-
-
-def source_stream_from_prediction(d_tag: str | None) -> str | None:
-    if not d_tag or not d_tag.endswith("_pred"):
-        return None
-    return d_tag[:-5]
-
-
-def parse_kind(event: dict[str, Any]) -> int | None:
-    kind = event.get("kind")
+def relay_has_my_source_stream(source_stream):
+    # One event of the owner's that announces the stream or carries its value, found by strfry's indexes.
+    wanted = {{"authors": sorted(MY_PUBKEYS), "kinds": [34600, 34601], "#d": [source_stream], "limit": 1}}
     try:
-        return int(kind)
-    except (TypeError, ValueError):
-        return None
-
-
-def relay_has_my_source_stream(source_stream: str) -> bool:
-    try:
-        raw = subprocess.check_output(
-            [STRFRY_BIN, f"--config={self._conf_path('private')}", "export"],
+        found = subprocess.check_output(
+            [STRFRY_BIN, "--config={self._conf_path('private')}", "scan", json.dumps(wanted)],
             text=True,
             stderr=subprocess.DEVNULL,
         )
     except Exception as exc:
-        eprint(f"error: failed to query relay db: {{exc}}")
+        print(f"error: failed to query relay db: {{exc}}", file=sys.stderr, flush=True)
         return False
-
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line.startswith("{{"):
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-
-        event_pubkey = event.get("pubkey")
-        kind = parse_kind(event)
-        d_tag = get_d_tag(event)
-
-        if event_pubkey not in MY_PUBKEYS:
-            continue
-        if d_tag != source_stream:
-            continue
-        if kind not in {{34600, 34601}}:
-            continue
-
-        return True
-
-    return False
+    return bool(found.strip())
 
 
-'''
-        decide = f'''    event_pubkey = event.get("pubkey")
-    if not isinstance(event_pubkey, str) or not event_pubkey:
-        reject(event_id, "blocked: missing pubkey")
-        return
+def refusal(request):
+    # Why the request's event is not stored, or None when it is.
+    event = request["event"]
+    pubkey = event.get("pubkey")
+    if not isinstance(pubkey, str) or not pubkey:
+        return "blocked: missing pubkey"
 
-    kind = parse_kind(event)
+    kind = event.get("kind")
     d_tag = get_d_tag(event)
     source_type = request.get("sourceType")
     source_info = request.get("sourceInfo")
 
-    if event_pubkey in MY_PUBKEYS:
-        accept(event_id, f"own pubkey={{event_pubkey[:12]}}")
-        return
+    if pubkey in MY_PUBKEYS:
+        return None
 
-    if event_pubkey in INGEST_PUBKEYS:
+    if pubkey in INGEST_PUBKEYS:
         if kind == INGEST_KIND:
-            accept(event_id, f"Ingest observation pubkey={{event_pubkey[:12]}}")
-        else:
-            reject(event_id, f"blocked: Ingest may publish only kind {{INGEST_KIND}} (kind={{kind}})")
-        return
+            return None
+        return f"blocked: Ingest may publish only kind {{INGEST_KIND}} (kind={{kind}})"
 
-    if kind in ALLOWED_KINDS:
-        accept(event_id, f"allowed kind={{kind}}")
-        return
+    if kind == RELAY_LIST_KIND or source_type in ALLOWED_SOURCE_TYPES:
+        return None
 
-    if source_type in ALLOWED_SOURCE_TYPES:
-        accept(event_id, f"allowed sourceType={{source_type}}")
-        return
-
-    if is_prediction_event(event):
-        source_stream = source_stream_from_prediction(d_tag)
-        if source_stream and relay_has_my_source_stream(source_stream):
-            accept(
-                event_id,
-                f"foreign prediction for owned source stream pubkey={{event_pubkey[:12]}} source={{source_stream}}",
-            )
-            return
-
-        reject(
-            event_id,
-            (
-                "blocked: foreign prediction does not target an owned source stream "
-                f"(pubkey={{event_pubkey[:12]}}, d={{d_tag}}, source={{source_stream}}, "
-                f"sourceType={{source_type}}, sourceInfo={{source_info}})"
-            ),
-        )
-        return
-
-    reject(
-        event_id,
-        (
+    if not (d_tag and d_tag.endswith("_pred")):
+        return (
             "blocked: foreign pubkey may not publish non-prediction streams "
-            f"(pubkey={{event_pubkey[:12]}}, kind={{kind}}, d={{d_tag}}, "
+            f"(pubkey={{pubkey[:12]}}, kind={{kind}}, d={{d_tag}}, "
             f"sourceType={{source_type}}, sourceInfo={{source_info}})"
-        ),
+        )
+
+    source_stream = d_tag[:-5]
+    if source_stream and relay_has_my_source_stream(source_stream):
+        return None
+    return (
+        "blocked: foreign prediction does not target an owned source stream "
+        f"(pubkey={{pubkey[:12]}}, d={{d_tag}}, source={{source_stream}}, "
+        f"sourceType={{source_type}}, sourceInfo={{source_info}})"
     )
 
 
+if __name__ == "__main__":
+    spec = importlib.util.spec_from_file_location(
+        "bundle_policy", os.path.join(os.path.dirname(os.path.abspath(__file__)), "{BUNDLE_POLICY_COPY}"))
+    bundle_policy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bundle_policy)
+    bundle_policy.main(refusal)
 '''
-        return self._render_policy(constants, helpers, decide)
-
-    def _render_public_policy(self) -> str:
-        """The public relay takes anyone's events of the kinds Satori's programs write to a relay, and no other. By
-        kind alone: no kind here is one key's to sign."""
-        from satorilib.satori_nostr import models as satori
-        constants = f'''ALLOWED_KINDS = {{
-    10002,  # a neuron's relay list
-    {satori.KIND_DATASTREAM_ANNOUNCE},  # a stream's announcement
-    {satori.KIND_DATASTREAM_DATA},  # an observation or a prediction
-    {satori.KIND_SUBSCRIPTION_ANNOUNCE},  # a subscription
-    {satori.KIND_PAYMENT},  # a payment to a stream's publisher
-    {satori.KIND_ACCESS_REQUEST},  # a request for access to a stream
-    {satori.KIND_STREAM_HISTORY},  # a stream's history
-    {satori.KIND_SIGNAL},  # the setup of a direct link
-    # Satori GO's notes (its src/services/nostr/kinds.ts)
-    34620,  # a channel's payment
-    34621,  # a shared wallet
-    34622,  # a shared wallet's payment
-    34623,  # a signature on it
-    34624,  # a no to it
-}}
-
-
-'''
-        decide = '''    kind = event.get("kind")
-    if kind in ALLOWED_KINDS:
-        accept(event_id, f"allowed kind={kind}")
-    else:
-        reject(event_id, f"blocked: this relay stores only Satori Network events, not kind {kind}")
-
-
-'''
-        return self._render_policy(constants, '', decide)

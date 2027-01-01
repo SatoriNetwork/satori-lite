@@ -1,4 +1,4 @@
-# Satori Neuron - Quick Start
+# Satori Node - Quick Start
 
 ## Basic Usage
 ```bash
@@ -9,11 +9,11 @@
 | Command | Description |
 |---------|-------------|
 | `./satori` | Enter interactive CLI (starts container if needed) |
-| `./satori start` | Start the neuron in background |
+| `./satori start` | Start the node in background |
 | `./satori stop` | Stop the container (it is kept, `start` runs it again) |
-| `./satori restart` | Restart the neuron |
+| `./satori restart` | Restart the node |
 | `./satori logs` | View live logs |
-| `./satori status` | Check if neuron is running |
+| `./satori status` | Check if node is running |
 | `./satori --help` | Show help |
 
 ## Running Multiple Instances

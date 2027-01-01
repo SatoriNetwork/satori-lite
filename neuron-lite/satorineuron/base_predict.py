@@ -105,7 +105,7 @@ HUB_ABI = [
 LOCKED = ("This wallet predicted or unstaked this round, so it can stake from "
           "the next round (00:00 UTC).")
 DELEGATE_ACTIVE = ("The address this wallet stakes with predicted this round, so it "
-                   "can move its stake to this neuron from the next round (00:00 UTC).")
+                   "can move its stake to this node from the next round (00:00 UTC).")
 
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 
@@ -288,8 +288,8 @@ def no_power_reason(predictor, alias: str, wallet: Optional[str] = None) -> str:
     if int(delegate, 16) == 0:
         return f"wallet {wallet} is not staked; stake it on the Stake page"
     if delegate.lower() != alias.lower():
-        return (f"wallet {wallet} is staked with {delegate}, not this neuron; "
-                "stake it with this neuron on the Stake page")
+        return (f"wallet {wallet} is staked with {delegate}, not this node; "
+                "stake it with this node on the Stake page")
     return f"wallet {wallet} is staked but holds no SATORI on Base; send SATORI to the wallet"
 
 

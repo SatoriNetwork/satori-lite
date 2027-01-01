@@ -195,7 +195,7 @@ adapter on it.
   is unavailable or ineligible, the engine falls back to the current predictor.
 
 ### Blocker to resolve before shipping
-**numpy conflict**: TimesFM needs numpy >= 1.26; the neuron pins numpy 1.24 /
+**numpy conflict**: TimesFM needs numpy >= 1.26; the node pins numpy 1.24 /
 pandas 1.5 (pandas 1.5 breaks on numpy 2.x). Options:
 1. Bump the image to a numpy/pandas pair compatible with both (e.g. numpy 1.26 +
    pandas 1.5.3 or 2.x) and re-verify ETS/XGB, or

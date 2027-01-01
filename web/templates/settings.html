@@ -751,8 +751,8 @@
             <span class="set-hero-eyebrow">Network &amp; Relays</span>
             <h1 class="set-hero-h1">Network <span class="set-accent">Settings</span></h1>
             <p class="set-hero-sub">
-                Manage relays your neuron talks to, register your own Nostr relay, and run a local
-                public or private embedded relay directly from your neuron.
+                Manage relays your node talks to, register your own Nostr relay, and run a local
+                public or private embedded relay directly from your node.
             </p>
         </div>
         <div class="set-hero-meta">
@@ -830,9 +830,10 @@
                     <div class="set-help">
                         To run a relay on your own machine, set this as <code style="padding:0; background: none; color: var(--accent-primary);">NOSTR_PUBKEY</code>
                         in the relay's <code style="padding:0; background:none; color: var(--accent-primary);">.env</code>
-                        (any Nostr key you hold works). Relay rewards go to the Base address of that key, shown under
-                        Relay Reward Address below. There is nothing to register: add the relay's URL under
-                        External Relay Connections, and the Satori Service finds it from the relay list this neuron publishes.
+                        (any Nostr key you hold works). With this key, the relay's pay comes with your node's other rewards.
+                        With a key that is not a node's, it goes to that key's own Base address.
+                        There is nothing to register: add the relay's URL under
+                        External Relay Connections, and the Satori Service finds it from the relay list this node publishes.
                     </div>
                 </div>
             </div>
@@ -853,7 +854,7 @@
                         <option value="0"{% if wallet_lock_minutes == 0 %} selected{% endif %}>Never</option>
                     </select>
                     <div class="set-help">
-                        Locks this page's wallet when you leave it untouched; the neuron keeps running.
+                        Locks this page's wallet when you leave it untouched; the node keeps running.
                         A change applies from the next page you open.
                     </div>
                     <div class="set-help" id="walletLockStatus"></div>
@@ -879,7 +880,7 @@
                     <div class="set-alert set-alert-info mb-3">
                         <i class="material-icons">info</i>
                         <div>
-                            Start one managed relay mode directly from your neuron.
+                            Start one managed relay mode directly from your node.
                             Only one relay mode can be active at a time.
                         </div>
                     </div>
@@ -917,7 +918,7 @@
                             </div>
                             <ul>
                                 <li>No local relay process running</li>
-                                <li>Your neuron stays fully functional</li>
+                                <li>Your node stays fully functional</li>
                             </ul>
                         </div>
 
@@ -947,7 +948,7 @@
                             <div class="mode-field-group">
                                 <label class="form-label" for="relayPublicHostInput">Advertised host / domain</label>
                                 <input type="text" class="form-control" id="relayPublicHostInput" value="{{ relay_status.public_host or '' }}" placeholder="yourdomain.example" onclick="event.stopPropagation()">
-                                <div class="mode-port-help">The public IPv4 address or domain of this machine, without ws:// or a port: your relay is listed there. Left blank, this neuron does not list your relay by itself.</div>
+                                <div class="mode-port-help">The public IPv4 address or domain of this machine, without ws:// or a port: your relay is listed there. Left blank, this node does not list your relay by itself.</div>
                             </div>
                         </div>
 
@@ -1023,7 +1024,7 @@
                     <div class="set-alert set-alert-muted mb-0">
                         <i class="material-icons">article</i>
                         <div>
-                            Embedded relay lifecycle events are written into the standard neuron log
+                            Embedded relay lifecycle events are written into the standard node log
                             with the prefix <span class="font-mono-small" style="color: var(--accent-primary);">Relay:</span>
                             so you can verify start, stop, mode selection, and runtime issues from the normal Satori logs.
                         </div>
@@ -1044,7 +1045,7 @@
                 </div>
                 <div class="card-body">
                     <p class="text-muted mb-3">
-                        Add external Nostr relay URLs for this neuron to connect to.
+                        Add external Nostr relay URLs for this node to connect to.
                         Your relay list is published as a NIP-65 event so the network
                         can discover which relays carry Satori traffic.
                     </p>
@@ -1071,20 +1072,24 @@
             </div>
         </div>
 
-        <!-- Relay reward address (Base) -->
+        <!-- Relay pay, and the key's own address (Base) -->
         <div class="col-12">
             <div class="card">
                 <div class="card-header">
                     <h5 class="mb-0">
                         <i class="material-icons align-middle me-2">account_balance</i>
-                        Relay Reward Address (Base)
+                        Relay pay
                     </h5>
                 </div>
                 <div class="card-body">
                     <p class="text-muted mb-3">
-                        The Satori Service pays relay rewards to the Base address of your relay's
-                        Nostr public key (even-y, 0x02 convention). This is the address
-                        the Satori Service lists for your relay.
+                        Nothing to set up: your relay's pay comes with your node's other rewards, at the
+                        same address (your reward address if you set one, else your wallet).
+                    </p>
+                    <p class="text-muted mb-3">
+                        Relay pay used to go to the Base address of the relay's own Nostr key.
+                        What was credited there stays there, and you need that key to claim it.
+                        For this node's key, that address is below.
                     </p>
                     <div class="settings-grid mb-4">
                         <div class="settings-stat">
@@ -1092,7 +1097,7 @@
                             <div class="settings-stat-value font-mono-small" id="evrNostrPubkey">-</div>
                         </div>
                         <div class="settings-stat">
-                            <div class="settings-stat-label">Base Address</div>
+                            <div class="settings-stat-label">Earlier relay pay is at</div>
                             <div class="settings-stat-value font-mono-small" id="evrDerivedAddress">-</div>
                         </div>
                     </div>
@@ -1100,7 +1105,8 @@
 
                     <h6>Key Normalization Tool</h6>
                     <p class="text-muted mb-3">
-                        If you are a relay operator, enter your Nostr private key below
+                        To claim what is at a relay key's own address (earlier pay, or the pay of a relay whose key
+                        is not a node's), enter that Nostr private key below
                         to get the normalized version for importing into a Base wallet such as Satori GO or MetaMask.
                         About half of all keys need normalization so the wallet address
                         matches the one derived from the Nostr pubkey.
@@ -1231,7 +1237,7 @@
     // The pipe to this neuron's own relay: said while direct links are on and the relay runs (the route's `direct_links`).
     function relayDirectLine(status) {
         return status.direct_links === true
-            ? 'Apps and Lites linked directly to this neuron can also read what this relay holds of your own public streams, with no open port.'
+            ? 'Apps and Lites linked directly to this node can also read what this relay holds of your own public streams, with no open port.'
             : '';
     }
 
@@ -1264,7 +1270,7 @@
             warnings.push(status.last_error);
         }
         if (status.desired_mode === 'public' && !status.public_host) {
-            warnings.push('Advertised host / domain is blank, so this neuron does not list your relay by itself. The network may never find it, and a relay it never finds earns nothing. Enter the public IPv4 address or domain of this machine there, then press Apply relay mode.');
+            warnings.push('Advertised host / domain is blank, so this node does not list your relay by itself. The network may never find it, and a relay it never finds earns nothing. Enter the public IPv4 address or domain of this machine there, then press Apply relay mode.');
         }
         const conflicts = status.port_conflicts || {};
         ['public', 'private'].forEach((mode) => {
@@ -1430,14 +1436,13 @@
         loadCustomRelays();
     }
 
-    // ── Relay reward address (Base, from central) ──────────────
+    // ── This node's key's own Base address ──────────────
     async function loadEvrAddress() {
         try {
             const resp = await fetch('/api/nostr/relay-address');
             const data = await resp.json();
             document.getElementById('evrNostrPubkey').textContent = data.nostr_pubkey || '-';
-            document.getElementById('evrDerivedAddress').textContent =
-                data.address || (data.error ? 'Error' : 'Not listed by the Satori Service');
+            document.getElementById('evrDerivedAddress').textContent = data.address || 'Error';
         } catch (err) {
             document.getElementById('evrDerivedAddress').textContent = 'Error';
         }
@@ -1605,7 +1610,7 @@
         if (!direct) return '';
         if (!direct.on) {
             return {
-                'config': "Direct links are off in this neuron's config ('direct links').",
+                'config': "Direct links are off in this node's config ('direct links').",
                 'no-webrtc': 'This image has no WebRTC (aiortc), so direct links are off. The relays carry everything.',
                 'failed': 'Direct links could not start (the log says why).',
                 'starting': 'Direct links start with the network connection.',

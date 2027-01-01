@@ -33,7 +33,7 @@ Quick reference for Independent Predictors, Pool Operators, and Pool Stakers.
 **Setting up a pool:**
 1. Set the commission (0-100%, the share of the stakers' part you keep) on the Stake page, Pool Management. Above 0 the pool is open to new stakers
 2. Add each worker by its wallet address
-3. Pool stakers choose your pool from their own neuron
+3. Pool stakers choose your pool from their own node
 
 **How a pool's balance is used:**
 - Your own SATORI plus your stakers' is topped onto your workers, up to 250 each, in the order they joined
@@ -53,7 +53,7 @@ Quick reference for Independent Predictors, Pool Operators, and Pool Stakers.
 2. **Stake** - On the Stake page pick the pool and press "Stake with pool". You can stake with one pool at a time
 3. **Earn** - The pool tops its workers up with your stake and its other stake; the Satori Service pays you directly your share, by what you lent, of what that earned, less the commission
 
-While you stake, your neuron's own predictions earn nothing, and you cannot be a pool's worker or run a pool.
+While you stake, your node's own predictions earn nothing, and you cannot be a pool's worker or run a pool.
 
 ---
 
@@ -68,7 +68,7 @@ While you stake, your neuron's own predictions earn nothing, and you cannot be a
    - View balance, address, QR code
    - Send SATORI tokens
    - Your wallet holds your funds and is protected by your password; the
-     alias (the key the neuron signs with on its own) is shown here too, for
+     alias (the key the node signs with on its own) is shown here too, for
      its gas and its private key
 
 2. **Prediction Settings**
@@ -105,7 +105,7 @@ While you stake, your neuron's own predictions earn nothing, and you cannot be a
 ## Common Questions
 
 **Q: Why didn't my pool top me up?**
-A: Your Reward Address must be your pool's address, your neuron must be predicting, and the pool's stake is used in the order workers joined, so it can run out before it reaches you.
+A: Your Reward Address must be your pool's address, your node must be predicting, and the pool's stake is used in the order workers joined, so it can run out before it reaches you.
 
 **Q: How often are audits generated?**
 A: Once per day after scoring runs.

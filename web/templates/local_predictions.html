@@ -554,7 +554,7 @@
             <span class="lp-hero-eyebrow">AI Engine</span>
             <h1 class="lp-hero-h1">Local <span class="lp-accent">Predictions</span></h1>
             <p class="lp-hero-sub">
-                Track the accuracy of your neuron's locally generated predictions for each published data stream.
+                Track the accuracy of your node's locally generated predictions for each published data stream.
             </p>
         </div>
         <div class="lp-hero-meta">
@@ -654,7 +654,7 @@
                             </div>
                             <ul>
                                 <li>Sends each stream's last value, which is very hard to beat on prices</li>
-                                <li>Asks a compact model trained beforehand on many other streams (Chronos) first, on a machine that can hold it, and uses it where it beats the last value on that stream's own history. Once a day it also tries giving Chronos up to 3 other streams this neuron holds, the ones that seem to go with this one, and keeps them where that does better on the same history</li>
+                                <li>Asks a compact model trained beforehand on many other streams (Chronos) first, on a machine that can hold it, and uses it where it beats the last value on that stream's own history. Once a day it also tries giving Chronos up to 3 other streams this node holds, the ones that seem to go with this one, and keeps them where that does better on the same history</li>
                                 <li>Else learns a stream's daily pattern and uses it only where it has beaten the last value on that stream's own history</li>
                                 <li>Where the pattern has not, it tries in turn smoothing of this stream's own past values (ETS), the values of other streams as well as this one's (Related streams), and a model trained beforehand on many other streams (TimesFM, on a machine that can hold it), and uses the first that does</li>
                                 <li>A model in use is kept until it does no better than the last value or another one passes, so that a stream does not change models at every new value</li>
@@ -1400,26 +1400,28 @@ function renderRows(predictions, accuracy) {
     tbody.innerHTML = rows.join('');
 }
 
+// The export's text: each time as a date in UTC, each number without the float's noise (0.35300000000000153).
+function buildPredictionsCsv(tableRows) {
+    const tidy = (n) => (n === null || n === undefined ? '' : Number(n.toPrecision(10)));
+    const lines = ['prediction_time_utc,trend,predicted,matched_observation,observation_change,abs_error'];
+    tableRows.forEach((row) => {
+        lines.push([
+            csvTime(parseTimestamp(row.prediction_ts)) || `"${String(row.prediction_ts).replace(/"/g, '""')}"`,
+            row.trend,
+            tidy(row.predicted),
+            tidy(row.matched_observation),
+            tidy(row.obs_change),
+            tidy(row.abs_error),
+        ].join(','));
+    });
+    return lines.join('\n');
+}
+
 function exportCurrentTableToCsv() {
     if (!currentTableRows.length) {
         showToast('No prediction rows to export', true);
         return;
     }
-
-    const headers = ['prediction_time', 'trend', 'predicted', 'matched_observation', 'observation_change', 'abs_error'];
-    const csvRows = [headers.join(',')];
-
-    currentTableRows.forEach((row) => {
-        const fields = [
-            `"${String(row.prediction_ts).replace(/"/g, '""')}"`,
-            row.trend,
-            row.predicted ?? '',
-            row.matched_observation ?? '',
-            row.obs_change ?? '',
-            row.abs_error ?? '',
-        ];
-        csvRows.push(fields.join(','));
-    });
 
     const stream = allStreams.find((s) => s.stream_uuid === currentStream);
     const streamName = (getStreamDisplayName(stream) || 'stream').replace(/[^a-z0-9_\-]+/gi, '_').toLowerCase();
@@ -1427,7 +1429,7 @@ function exportCurrentTableToCsv() {
     const stamp = now.toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const fileName = `local_predictions_${streamName}_${currentRangeDays}d_${stamp}.csv`;
 
-    const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const blob = new Blob([buildPredictionsCsv(currentTableRows)], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;

@@ -120,13 +120,13 @@ def agent_token_required(view):
         scheme, _, token = request.headers.get('Authorization', '').partition(' ')
         if scheme.lower() != 'bearer' or not agent_token.verify(_config_folder(), token.strip()):
             response = jsonify({'error': 'An agent token is needed: send "Authorization: Bearer <token>". The person '
-                                         'makes one in the neuron\'s page, in the browser.'})
+                                         'makes one in the node\'s page, in the browser.'})
             response.status_code = 401
             response.headers['WWW-Authenticate'] = 'Bearer'
             return response
         startup = routes.get_startup()
         if startup is None:
-            return jsonify({'error': 'The neuron has not started yet; try again in a minute.'}), 503
+            return jsonify({'error': 'The node has not started yet; try again in a minute.'}), 503
         return view(startup, *args, **kwargs)
     return checked
 
@@ -374,7 +374,7 @@ def own_places(startup):
     stream = request.args.get('stream') or (phones[0] if len(phones) == 1 else None)
     if stream not in phones:
         raise _Refused(f'{len(phones)} phones send their location ({", ".join(phones)}): pass stream=<one of them>' if phones
-                       else 'no phone sends its location to this neuron yet: "Show my code" on the Pub/Sub page sets one up',
+                       else 'no phone sends its location to this node yet: "Show my code" on the Pub/Sub page sets one up',
                        400 if phones else 404)
     found = places.life(db, stream, key, int(_now()))
     visits = [v for v in reversed(found['visits']) if before is None or v['start'] < before]
@@ -407,7 +407,7 @@ def _logged_at(body):
     if not is_number(at) or at < 0:
         raise _Refused('at must be a number of seconds since 1970 (as time.time() gives), or left out for now')
     if at > now + LOG_AHEAD:
-        raise _Refused(f'at is in the future (more than {LOG_AHEAD} seconds ahead of the neuron\'s clock): '
+        raise _Refused(f'at is in the future (more than {LOG_AHEAD} seconds ahead of the node\'s clock): '
                        'is it in milliseconds? Seconds are wanted.')
     return int(at)
 
@@ -421,17 +421,17 @@ def _refused_stream(db, stream, pub):
                        'the person makes it again on the Pub/Sub page.')
     derived = db.get_derived(stream)
     if derived and derived['active']:
-        raise _Refused(f'{stream} is a derived stream: the neuron computes it from other streams. Log to a stream of '
+        raise _Refused(f'{stream} is a derived stream: the node computes it from other streams. Log to a stream of '
                        'your own.')
     if not is_private(pub):
         raise _Refused(f'{stream} is a public stream: a value logged would go to the network. Only a private stream '
                        'is logged to; use another name.')
     if pub.get('source_stream_name'):
-        raise _Refused(f'{stream} predicts another stream ({pub["source_stream_name"]}): the neuron makes its values. '
+        raise _Refused(f'{stream} predicts another stream ({pub["source_stream_name"]}): the node makes its values. '
                        'Log to a stream of your own.')
     source = db.get_data_source(stream)
     if source and source['active'] and (source.get('url') or '').strip():
-        raise _Refused(f'{stream} is a data source: the neuron fetches its values from an address. Log to a stream '
+        raise _Refused(f'{stream} is a data source: the node fetches its values from an address. Log to a stream '
                        'with no address, or to another name.')
 
 
@@ -454,7 +454,7 @@ def own_log(startup):
     if not stream:
         raise _Refused('stream is needed: the name of the stream to log to, any text; made on the first log.')
     if stream.endswith('_pred'):
-        raise _Refused('A name ending _pred is a prediction stream, which the neuron fills: pick another name.')
+        raise _Refused('A name ending _pred is a prediction stream, which the node fills: pick another name.')
     value = _logged_value(body)
     at = _logged_at(body)
 
@@ -463,14 +463,14 @@ def own_log(startup):
     if pub:
         _refused_stream(db, stream, pub)
     if any(s['stream_name'] == stream for s in db.get_active()):
-        raise _Refused(f'{stream} is a stream the neuron is subscribed to: it fills it. Log to a stream of your own.')
+        raise _Refused(f'{stream} is a stream the node is subscribed to: it fills it. Log to a stream of your own.')
     if not pub:
         refusal = foreign_prediction_refusal(db, stream, me) or stream_cap_refusal(db)
         if refusal:
             raise _Refused(refusal)
     loop = getattr(startup, '_networkLoop', None)
     if not me or loop is None or loop.is_closed() or not loop.is_running():
-        raise _Refused("The value was not saved: the neuron's network is not running (it is starting, or it was "
+        raise _Refused("The value was not saved: the node's network is not running (it is starting, or it was "
                        'started with no network). Try again in a minute.', 503)
 
     with _log_lock:
@@ -494,11 +494,11 @@ def own_log(startup):
     if saved:                                     # whatever the engine did after it
         return jsonify({'stream': stream, 'seq': seq, 'observed_at': at, 'created': created, 'private': True})
     if waiting:
-        return jsonify({'error': f'The value is not saved yet: the neuron is still at it (waited {LOG_WAIT} seconds) '
+        return jsonify({'error': f'The value is not saved yet: the node is still at it (waited {LOG_WAIT} seconds) '
                                  'and it may still land. Look at /api/own/history?stream=' + stream +
                                  ' before logging it again.'}), 504
-    return jsonify({'error': 'The value was not saved: the neuron could not. Try again; if it keeps failing, the '
-                             "person finds why in the neuron's log."}), 500
+    return jsonify({'error': 'The value was not saved: the node could not. Try again; if it keeps failing, the '
+                             "person finds why in the node's log."}), 500
 
 
 def _last_seq(db, stream):

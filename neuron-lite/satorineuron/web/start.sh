@@ -8,7 +8,7 @@ export SATORI_ENV="${SATORI_ENV:-${ENV:-prod}}"
 # Set UI port from environment variable
 export SATORI_UI_PORT="${SATORI_UI_PORT:-24601}"
 
-echo "Starting Satori Neuron..."
+echo "Starting Satori Node..."
 echo "Environment: $SATORI_ENV"
 echo "UI Port: $SATORI_UI_PORT"
 

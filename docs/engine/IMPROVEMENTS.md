@@ -285,4 +285,4 @@ Exercise each item via `engine-lite/testground/engine_testground.py` plus **synt
 5. Restart test: kill the engine mid-fit and confirm models load (B.8) and skip-if-unchanged (B.3) work on restart.
 6. Drift test: inject a regime change in a synthetic stream and confirm B.9 fires.
 
-End-to-end smoke: point a neuron at the playground sample plus a synthetic slow-stream fixture and watch predictions emit on `{stream}_pred` channels within each stream's cadence budget.
+End-to-end smoke: point a node at the playground sample plus a synthetic slow-stream fixture and watch predictions emit on `{stream}_pred` channels within each stream's cadence budget.

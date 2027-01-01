@@ -1,5 +1,5 @@
 """
-The words the neuron's pages show follow the Satori app's glossary, its docs/words.md.
+The words the node's pages show follow the Satori app's glossary, its docs/words.md.
 
 Each template's visible text (text nodes, and the placeholder, title, aria-label
 and alt attributes) is read without its scripts, styles, comments, Jinja tags or
@@ -26,8 +26,9 @@ NEVER = {
     'wallet pubkey': r'\bwallet pubkeys?\b',
     'Download Wallet': r'\bdownload wallet\b',
     'Import Wallet': r'\bimport wallet\b',
-    # This is the Satori Neuron; the browser is the Satori app. Nothing is "Satori Lite".
+    # This is the Satori node; the browser is the Satori app. Nothing is "Satori Lite" or a neuron.
     'Satori Lite': r'\bsatori lite\b',
+    'neuron': r'\bneurons?\b',
     'stake to': r'\b(stake[ds]?|staking)\s+to\b',
     'Pool Staking': r'\bpool staking\b',
     'stake / predict on Base': r'\b(stake[ds]?|staking|predicts?|predicting)\s+on\s+base\b',
@@ -43,7 +44,7 @@ ALLOW = [
     # The names of OwnTracks' own fields, which a person types the code into (the Pub/Sub page's 'Show my code').
     ('dashboard.html', 'OwnTracks password'),
     # Ingest, which reads a phone's points on their way in: who else can read what a relay keeps (My life's Wipe).
-    ('my_life.html', 'only this neuron and our server can read it'),
+    ('my_life.html', 'only this node and our server can read it'),
 ]
 
 

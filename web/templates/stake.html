@@ -720,8 +720,8 @@
             <span class="stk-hero-eyebrow">Stake &amp; Pools</span>
             <h1 class="stk-hero-h1">Stake <span class="stk-accent">Management</span></h1>
             <p class="stk-hero-sub">
-                Stake your SATORI on the Satori contract so this neuron predicts with it, stake with a pool,
-                or run your own pool and share rewards with worker neurons.
+                Stake your SATORI on the Satori contract so this node predicts with it, stake with a pool,
+                or run your own pool and share rewards with worker nodes.
             </p>
         </div>
         <div class="stk-hero-meta">
@@ -760,14 +760,14 @@
                 <div class="bst-actions" id="bstActions"></div>
             </div>
             <div class="bst-confirm" id="bstConfirm" hidden>
-                <span>This neuron stops predicting on the Satori contract.</span>
+                <span>This node stops predicting on the Satori contract.</span>
                 <button class="stk-btn stk-btn-danger stk-btn-sm" type="button" onclick="baseStake(false)">Unstake now</button>
                 <button class="stk-btn stk-btn-sm" type="button" onclick="bstConfirm(false)">Cancel</button>
             </div>
             <div class="bst-note" id="bstNote" hidden></div>
             <div class="bst-msg small" id="bstMsg" hidden></div>
             <p class="bst-explain">
-                Staking lets this neuron predict with your wallet's SATORI on the Satori contract once a day.
+                Staking lets this node predict with your wallet's SATORI on the Satori contract once a day.
                 Rewards go to your wallet.
             </p>
 
@@ -786,7 +786,7 @@
                     <div class="bst-gas-who">Alias</div>
                     <code class="bst-gas-addr" id="bstAliasAddr">…</code>
                     <div class="bst-gas-eth" id="bstAliasEth">… ETH</div>
-                    <div class="bst-gas-why">This neuron's signing address. Pays for the daily prediction on the contract</div>
+                    <div class="bst-gas-why">This node's signing address. Pays for the daily prediction on the contract</div>
                     <button class="stk-btn stk-btn-sm bst-copy" type="button" onclick="bstCopyAddr('alias', this)" title="Copy alias address" aria-label="Copy alias address">
                         <i class="material-icons">content_copy</i>
                     </button>
@@ -808,12 +808,12 @@
 
             <div class="bst-gas" id="onchainAliasBox">
                 <label class="stk-section-label">Alias for the Satori contract</label>
-                <p class="bst-explain mb-2" id="onchainAliasNote">This neuron's alias predicts for the Satori Service and on the Satori contract. You can give the Satori contract another alias, such as your Satori app's (its Backup shows the alias key).</p>
+                <p class="bst-explain mb-2" id="onchainAliasNote">This node's alias predicts for the Satori Service and on the Satori contract. You can give the Satori contract another alias, such as your Satori app's (its Backup shows the alias key).</p>
                 <form class="bst-key-form" id="onchainAliasForm" onsubmit="setOnchainAlias(event, false)">
                     <input type="password" class="form-control form-control-sm" id="onchainAliasKey" placeholder="Another alias's private key (0x…)" autocomplete="off" aria-label="Another alias's private key">
                     <input type="password" class="form-control form-control-sm" id="onchainAliasPassword" placeholder="Wallet passphrase" autocomplete="current-password" aria-label="Wallet passphrase">
                     <button class="stk-btn stk-btn-sm" type="submit">Use this alias</button>
-                    <button class="stk-btn stk-btn-sm" type="button" id="onchainAliasBack" hidden onclick="setOnchainAlias(event, true)">Use this neuron's alias</button>
+                    <button class="stk-btn stk-btn-sm" type="button" id="onchainAliasBack" hidden onclick="setOnchainAlias(event, true)">Use this node's alias</button>
                 </form>
                 <div class="small mt-2" id="onchainAliasMsg" hidden></div>
             </div>
@@ -840,7 +840,7 @@
 
                     <div class="stk-section">
                         <label class="stk-section-label">Current status</label>
-                        <div class="form-text text-muted mb-2">Staking lends your SATORI to a pool without moving it from your wallet: the Service pays you a share of what the pool earns, less its fee, instead of paying for this neuron's predictions, so the neuron need not be running. While you stake you cannot be a pool's worker.</div>
+                        <div class="form-text text-muted mb-2">Staking lends your SATORI to a pool without moving it from your wallet: the Service pays you a share of what the pool earns, less its fee, instead of paying for this node's predictions, so the node need not be running. While you stake you cannot be a pool's worker.</div>
                         <div class="stk-status" id="stkStatusBlock">
                             <span class="stk-status-dot" id="stkStatusDot"></span>
                             <div class="stk-status-body">
@@ -925,7 +925,7 @@
                         <div class="stk-notice pool-staking-notice" id="poolStakingNotice" style="display: none;">
                             <i class="material-icons">info</i>
                             <div>
-                                <strong>Note:</strong> staking with a pool disables this neuron from acting as a pool itself.
+                                <strong>Note:</strong> staking with a pool disables this node from acting as a pool itself.
                                 Unstake first to enable pool management.
                             </div>
                         </div>
@@ -989,9 +989,13 @@
                             Workers
                             <span id="workerCount" style="display:none; margin-left:0.4rem; font-size:0.6rem; font-weight:700; background:var(--accent-primary, #6c757d); color:#fff; border-radius:999px; padding:1px 7px; vertical-align:middle; letter-spacing:0.04em;"></span>
                         </label>
+                        <input type="search" id="workerListFilter" class="form-control form-control-sm mb-2" hidden
+                               placeholder="Find an address" aria-label="Find a worker by address"
+                               oninput="filterAddresses('workerList')">
                         <div id="workerList" class="stk-addr-list">
                             <div class="stk-empty">Loading...</div>
                         </div>
+                        <div id="workerListNone" class="stk-empty" hidden>No worker has that in its address</div>
                         <div class="mt-3">
                             <span class="d-inline-block w-100" id="addWorkerWrapper" data-bs-toggle="tooltip" data-bs-placement="top" title="">
                                 <div class="stk-combo">
@@ -1010,9 +1014,13 @@
                             <i class="material-icons">account_balance</i>
                             Pool stakers
                         </label>
+                        <input type="search" id="lenderListFilter" class="form-control form-control-sm mb-2" hidden
+                               placeholder="Find an address" aria-label="Find a staker by address"
+                               oninput="filterAddresses('lenderList')">
                         <div id="lenderList" class="stk-addr-list">
                             <div class="stk-empty">Loading...</div>
                         </div>
+                        <div id="lenderListNone" class="stk-empty" hidden>No staker has that in its address</div>
                     </div>
 
                     <div class="stk-section">
@@ -1331,7 +1339,7 @@
             says.push(`Your rewards go to ${other}, but ${other} has not added you, so it tops nothing up.`);
         }
         if (m.rewards_to_pool || m.paying) {
-            says.push('The Satori Service pays this neuron nothing while its rewards go to a pool; what the pool pays you back is up to it.');
+            says.push('The Satori Service pays this node nothing while its rewards go to a pool; what the pool pays you back is up to it.');
         }
         note.textContent = says.join(' ');
         note.hidden = !says.length;
@@ -1525,6 +1533,22 @@
         updateCommissionCursor();
     }
 
+    // The pool's worker and staker lists are five rows tall: a longer one gets a box that keeps the rows whose
+    // address holds what is typed. Called as it is typed and after the list is filled again.
+    function filterAddresses(listId) {
+        const box = document.getElementById(listId + 'Filter');
+        const rows = [...document.getElementById(listId).querySelectorAll('.stk-addr-row')];
+        box.hidden = rows.length <= 5;
+        const typed = box.hidden ? '' : box.value.trim().toLowerCase();
+        let kept = 0;
+        rows.forEach(row => {
+            const has = row.querySelector('.stk-addr-code').textContent.toLowerCase().includes(typed);
+            row.style.display = has ? '' : 'none';
+            if (has) kept++;
+        });
+        document.getElementById(listId + 'None').hidden = !rows.length || kept > 0;
+    }
+
     async function loadWorkers() {
         const workerListEl = document.getElementById('workerList');
         const result = await apiCall('/pool/workers');
@@ -1554,6 +1578,7 @@
             workerListEl.innerHTML = '<div class="stk-empty">No workers added yet</div>';
             workerCountEl.style.display = 'none';
         }
+        filterAddresses('workerList');
 
         updateMutualExclusionUI();
     }
@@ -1581,6 +1606,7 @@
         } else {
             lenderListEl.innerHTML = '<div class="stk-empty">No pool stakers yet</div>';
         }
+        filterAddresses('lenderList');
     }
 
     function getCentralApiUrl() {
@@ -1698,8 +1724,8 @@
             const other = r.onchain_alias && r.onchain_alias !== r.alias;
             document.getElementById('onchainAliasBack').hidden = !other;
             document.getElementById('onchainAliasNote').textContent = other
-                ? `The Satori contract uses another alias, ${bstShort(r.onchain_alias)}: your wallet stakes with it and it sends the daily prediction. This neuron's alias, ${bstShort(r.alias)}, still predicts for the Satori Service.`
-                : "This neuron's alias predicts for the Satori Service and on the Satori contract. You can give the Satori contract another alias, such as your Satori app's (its Backup shows the alias key).";
+                ? `The Satori contract uses another alias, ${bstShort(r.onchain_alias)}: your wallet stakes with it and it sends the daily prediction. This node's alias, ${bstShort(r.alias)}, still predicts for the Satori Service.`
+                : "This node's alias predicts for the Satori Service and on the Satori contract. You can give the Satori contract another alias, such as your Satori app's (its Backup shows the alias key).";
         } catch (e) { /* the wallet is not open yet */ }
     }
 
@@ -1717,7 +1743,7 @@
         document.getElementById('onchainAliasKey').value = '';
         document.getElementById('onchainAliasPassword').value = '';
         msg.textContent = data.onchain_alias === data.alias
-            ? "The Satori contract uses this neuron's alias again. Stake with it again below."
+            ? "The Satori contract uses this node's alias again. Stake with it again below."
             : `The Satori contract now uses ${bstShort(data.onchain_alias)}. Stake with it below, and send it a little Base ETH for its gas.`;
         await loadOnchainAlias();
         await loadBaseStake();
@@ -1791,7 +1817,7 @@
         bstNote('');
         if (!p) {
             bstSet('error', 'Could not read your contract stake',
-                'Check that your neuron is running, then refresh.', []);
+                'Check that your node is running, then refresh.', []);
             return;
         }
         const s = p.stake;
@@ -1813,7 +1839,7 @@
         if (toThis && !p.enabled) {
             // staked on-chain (say, an imported wallet) but this neuron's daily loop is off
             bstSet('idle', 'Staked, not predicting',
-                'Your wallet is staked with this neuron, but this neuron is not sending predictions yet.',
+                'Your wallet is staked with this node, but this node is not sending predictions yet.',
                 [['Start predicting', 'primary', () => baseStake(true)]]);
         } else if (toThis) {
             bstSet('staked', satori === 0 ? 'Staked, with no SATORI to predict with' : 'Staked and predicting',
@@ -1821,13 +1847,13 @@
                 [['Unstake', 'danger', () => bstConfirm(true), noGas]]);
         } else if (s.staked) {
             bstSet('elsewhere', 'Staked with another address',
-                'Your wallet is staked, but not with this neuron, so this neuron cannot predict with it.',
-                [['Stake with this neuron', 'primary', () => baseStake(true), noGas]]);
+                'Your wallet is staked, but not with this node, so this node cannot predict with it.',
+                [['Stake with this node', 'primary', () => baseStake(true), noGas]]);
         } else if (isStakingToPool) {
             bstSet('off', 'No contract stake', 'Your pool stake below stands. Staking on the contract is a second, separate one.',
                 [['Stake', 'primary', () => baseStake(true), noGas]]);
         } else {
-            bstSet('off', 'Not staked', 'Your tokens are free to move. This neuron is not predicting on the Satori contract.',
+            bstSet('off', 'Not staked', 'Your tokens are free to move. This node is not predicting on the Satori contract.',
                 [['Stake', 'primary', () => baseStake(true), noGas]]);
         }
 
@@ -1838,8 +1864,8 @@
             bstNote('The alias has no ETH, so the daily prediction cannot be sent. Send a little Base ETH to the alias address below.', true);
         } else if (satori === 0) {
             bstNote(toThis
-                ? 'Your wallet holds no SATORI on Base, so this neuron has nothing to predict with. Claim your rewards on the <a href="/dashboard">Dashboard</a>.'
-                : 'Your wallet holds no SATORI on Base yet, so staking gives this neuron nothing to predict with. Claim your rewards on the <a href="/dashboard">Dashboard</a> first.',
+                ? 'Your wallet holds no SATORI on Base, so this node has nothing to predict with. Claim your rewards on the <a href="/dashboard">Dashboard</a>.'
+                : 'Your wallet holds no SATORI on Base yet, so staking gives this node nothing to predict with. Claim your rewards on the <a href="/dashboard">Dashboard</a> first.',
                 true);
         }
     }
@@ -1888,7 +1914,7 @@
                 return;
             }
             bstMsg(enabled
-                ? 'Staked. This neuron predicts on the Satori contract once a day.'
+                ? 'Staked. This node predicts on the Satori contract once a day.'
                 : 'Unstaked.', 'success');
             bst.predict = Object.assign({}, bst.predict, { enabled: j.enabled, stake: j.stake });
             bstRenderState();

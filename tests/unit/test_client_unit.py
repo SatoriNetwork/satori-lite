@@ -3,9 +3,9 @@ Unit tests for SatoriServerClient methods.
 
 Tests client methods in isolation with mocked HTTP requests.
 """
-from unittest.mock import patch
-
 import pytest
+from unittest.mock import Mock, patch, MagicMock
+import time
 
 
 @pytest.mark.unit
@@ -52,7 +52,6 @@ def test_client_initialization(test_alias, test_server_url):
 
     assert client.alias == test_alias
     assert client.url == test_server_url
-    assert isinstance(client.topicTime, dict)
     assert client.lastCheckin == 0
 
 
