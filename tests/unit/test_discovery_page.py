@@ -44,9 +44,9 @@ def test_the_notice_names_the_relays_cut_and_goes_with_a_whole_list(marketplace)
     seen = fetches(marketplace, cut, {'streams': [], 'cut': []}, cut,
                    {'error': 'Startup not initialized'})
 
-    said = ('This list is not complete. There is more on a.example, '
-            'b.example:7777 than this neuron can read at once, so older '
-            'streams there are not shown.')
+    said = ('This list is not complete. This node could not read everything '
+            'on a.example, b.example:7777, so some streams there may be '
+            'missing.')
     assert seen == [[said, 'flex'], ['', 'none'], [said, 'flex'], ['', 'none']]
 
 

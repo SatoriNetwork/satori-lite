@@ -1243,8 +1243,8 @@
     function showCut(relays) {
         const names = relays.map(url => url.replace(/^wss?:\/\//, '')).join(', ');
         document.getElementById('mktCutText').textContent = names
-            ? 'This list is not complete. There is more on ' + names
-              + ' than this neuron can read at once, so older streams there are not shown.'
+            ? 'This list is not complete. This node could not read everything on ' + names
+              + ', so some streams there may be missing.'
             : '';
         document.getElementById('mktCut').style.display = names ? 'flex' : 'none';
     }
