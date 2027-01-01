@@ -138,41 +138,17 @@ Relay operators earn a share of each day's reward for keeping a relay up.
 The reward goes to the Base address of the relay's own Nostr public key, so
 you need no central account and no registration, only a Nostr keypair.
 
-1. **Run the relay** (any Linux VPS with Docker):
-   ```bash
-   git clone https://github.com/SatoriNetwork/satori-relay.git
-   cd satori-relay
-   cp .env.example .env    # set NOSTR_PUBKEY to your relay's public key
-   docker compose up -d
-   ```
-   It listens on port 7777 (`RELAY_PORT`). Plain `ws://your-ip:7777` works;
-   put Caddy or nginx in front for `wss://`. The URL must resolve to a public
-   address: central does not dial private ones.
+The simplest way is the node itself: it runs a relay for you, lists it so
+Satori finds it, and gives you its pay address and key. See
+[A public relay with one line](README.md#a-public-relay-with-one-line).
 
-2. **Get it discovered.** Central builds its relay list from the NIP-65 relay
-   lists (kind 10002) that registered nodes publish. On a node that
-   predicts, add your relay URL under **Settings > External Relay
-   Connections**: a predicting node stays connected to every relay it knows,
-   announces its prediction streams there, and lists them all in its relay list
-   (republished daily). Central picks the relay up at its next daily reload
-   (up to 100 relays, ranked by how many nodes list them).
+The relay alone is the relay bundle,
+[SatoriNetwork/satori-relay](https://github.com/SatoriNetwork/satori-relay).
+Its README says the setup, how a relay gets found, what is measured, how the
+pay is split and how to claim it.
 
-3. **What is measured.** Central keeps one connection to each relay. Time
-   counts only while the relay holds at least one Satori stream announcement
-   (kind 34600), and messages count only when written by registered nodes.
-
-4. **How pay is split.** Every relay connected 20 hours or more on a UTC day
-   shares that day's relay pool (0.1% of the daily off-chain reward pool)
-   equally. Message
-   counts are recorded in the public audit (`/api/v1/audit/relays/latest`) but
-   do not change the amount today. A relay the latest daily run paid is also
-   handed to nodes (central's relay plan) for as long as it stays healthy.
-
-5. **Claim.** The address is the Base address of `02 || your pubkey` (the
-   even-y convention). Use the **Key Normalization Tool** on the node
-   Settings page to turn your relay's Nostr private key into the matching key,
-   then import it into Satori GO, MetaMask or any Base wallet. Rewards are
-   added to the daily Merkle drop, claimable from that address.
+A relay the latest daily run paid is also handed to nodes (central's relay
+plan) for as long as it stays healthy.
 
 ## Features
 
