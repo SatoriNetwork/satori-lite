@@ -163,7 +163,7 @@ Nodes discover streams by connecting to relays and querying for kind 34600 (anno
 
 Streams with no cadence are always considered active.
 
-A relay with more announcements than one discovery may hold (satorilib's `DiscoveryCut`) lists only the newest of them: the Marketplace says the list is not complete and names the relay.
+A relay with more announcements than one discovery may hold (satorilib's `DiscoveryCut`) lists only the newest of them: the Marketplace says the list is not complete and names the relay. It says the same of a relay whose freshness check fails.
 
 ### Subscribing
 
@@ -266,7 +266,7 @@ Both are merged. The node connects to relays as needed for subscriptions and pub
 | GET | `/api/network/relays` | `relays`: all relays, merged server + local, each with its `source` (`server`, `local`, `both`). Apart from them (a link is not a relay), `direct`: `{on, off}`, whether direct links are on and, if not, why (`off`: `config`, `no-webrtc`, `failed`, `starting`), and `links`: a row for each direct link, `{peer, label, direction, state}` (`direction` `out` or `in`, `state` `open` or `connecting`) |
 | POST | `/api/network/relay` | Add a relay URL to local DB |
 | DELETE | `/api/network/relay` | Remove a local relay |
-| GET | `/api/network/streams/relay` | Discover streams on a specific relay; `cut`: the list is only a part |
+| GET | `/api/network/streams/relay` | Discover streams on a specific relay; `cut`: the list is not complete |
 
 ## UI
 

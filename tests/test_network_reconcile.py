@@ -1018,6 +1018,33 @@ class TestDiscoveryCutShort:
             neuron._networkDiscoverRelay(relay_url, mock_config_class()))
         assert ([s['stream_name'] for s in streams], short) == (names, cut)
 
+    @staticmethod
+    def unanswering(neuron, relay_url):
+        """The relay lists its streams and fails to answer for their latest
+        observations."""
+        client = asyncio.run(neuron._networkConnect(relay_url, None))
+        client.get_last_observation_events.side_effect = ConnectionError('gone')
+
+    @pytest.mark.parametrize('relay_url, cut', [
+        ('ws://whole', ['ws://whole', 'ws://part']),
+        ('ws://part', ['ws://part'])])
+    def test_a_run_names_once_a_relay_that_fails_the_freshness_check(
+            self, neuron, relay_url, cut):
+        self.unanswering(neuron, relay_url)
+        asyncio.run(neuron._networkDiscover(mock_config_class()))
+        assert [s['stream_name'] for s in neuron.networkStreams] == [
+            'gold', 'oil']
+        assert neuron.networkDiscoveryCut == cut
+
+    @pytest.mark.parametrize('relay_url, name', [
+        ('ws://whole', 'gold'), ('ws://part', 'oil')])
+    def test_one_relay_that_fails_the_freshness_check_is_said_not_complete(
+            self, neuron, relay_url, name):
+        self.unanswering(neuron, relay_url)
+        streams, short = asyncio.run(
+            neuron._networkDiscoverRelay(relay_url, mock_config_class()))
+        assert ([s['stream_name'] for s in streams], short) == ([name], True)
+
     def test_the_cut_is_in_the_log(self, neuron):
         with mock.patch.object(start.logging, 'warning') as warned:
             asyncio.run(neuron._networkDiscover(mock_config_class()))
