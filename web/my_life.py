@@ -14,7 +14,7 @@ from collections import Counter
 
 from flask import Blueprint, Response, jsonify, render_template, request
 
-from satorineuron import derived, ingest, places
+from satorineuron import derived, ingest, places, relay_ids
 from satorineuron.network_db import stored_value
 from satorineuron.places import holding
 from web import own, routes
@@ -170,6 +170,27 @@ MADE_WITH = {
     'TimesFmAdapter': 'a model trained beforehand on many other streams',
     'ChronosAdapter': 'a compact model trained beforehand on many other streams',
 }
+
+
+# The outside forecasts a model may take as an input (satorineuron/explore.py `sources`), by the first part of their name,
+# with the credit their licence asks for. One not here is shown by its name.
+SOURCES = {'ifs': "ECMWF's weather forecast (from ECMWF open data, CC BY 4.0)"}
+
+
+def sources_by_uuid(startup):
+    """{uuid in the engine: words} of the outside forecasts central lists for this neuron."""
+    from satorineuron import explore
+    plan = getattr(startup, '_networkPlan', None) or {}
+    return {relay_ids.relay_uuid(name, key): SOURCES.get(name.split('.')[0], name)
+            for name, (key, _) in explore.sources(plan.get('streams')).items()}
+
+
+def helped_by(model, sources):
+    """The words of the outside forecasts a model forecasts with now (`sources`: sources_by_uuid's), None for none."""
+    if not sources or own.forecasts_with(model) not in ('NeighboursAdapter', 'ChronosAdapter'):
+        return None
+    used = getattr(getattr(model, 'extra', None), 'neighbours', ())
+    return ' and '.join(dict.fromkeys(sources[uuid] for uuid in used if uuid in sources)) or None
 
 
 def made_with_words(adapter, values, numeric=True):

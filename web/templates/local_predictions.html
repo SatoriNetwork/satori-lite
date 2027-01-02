@@ -1050,6 +1050,7 @@ function updateStreamMeta(stream) {
                 ? ` <span class="text-muted">(forecasting with ${withLabel}, which has beaten the last value on this stream)</span>`
                 : ` <span class="text-muted">(forecasting with ${withLabel}: ${running} has not beaten the last value on this stream)</span>`;
         }
+        if (stream.helped_by) sends += ` <span class="text-muted">· also reads ${esc(stream.helped_by)}</span>`;
         engineLine = `<span>Engine <span class="mono">${running}</span>${sends}</span>`;
     }
     meta.innerHTML = `

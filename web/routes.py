@@ -2060,6 +2060,7 @@ def register_routes(app):
             from web import my_life
             stream_models = getattr(startup.aiengine, 'streamModels', {}) or {}
             storage = getattr(startup.aiengine, 'storage', None)
+            sources = my_life.sources_by_uuid(startup)
             streams = []
             known_prediction_ids = set()
             pred_to_obs_meta = _prediction_tables(startup, storage)
@@ -2107,6 +2108,8 @@ def register_routes(app):
                     # it (made once, my_life.made_with_words); None where the
                     # model cannot say.
                     'made_with': my_life.made_with_model(model),
+                    # The outside forecasts its model takes as an input.
+                    'helped_by': my_life.helped_by(model, sources),
                 })
 
             predictions_24h_total = 0

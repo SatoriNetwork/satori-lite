@@ -17,7 +17,12 @@ NeighboursAdapter), so the neuron gets to know the rest of central's list:
   back, with its stream list, the inputs neurons reported for a stream, each
   with a score: hints, which only decide what is read first. A score under 0
   (an input whose users did worse than the others, by central's own record)
-  puts a stream last in the reading; it is still read and still searched.
+  puts a stream last in the reading; it is still read and still searched;
+- a stream on the list may name `sources`: outside forecasts of it, each
+  published as a stream of its own under a key of its own. One of a stream
+  this neuron predicts is an input like the others, read before the hinted:
+  the engine's search says whether it is used. Not predicted, nor told to
+  central.
 
 Only the rules are here; start.py does the reading and the following.
 """
@@ -78,6 +83,20 @@ def nextLook(key: str, listed, predicted, explored: dict, now: float, hinted=(),
         return (explored.get(name) or {}).get('looked') or 0
     oldest = min(names, key=looked, default=None)
     return oldest if oldest is not None and now - looked(oldest) >= SOON else None
+
+
+def sources(streams) -> dict:
+    """{source: (the key that signs it, the stream it is of)} from central's
+    stream list. One that bears the name of a stream on the list is none."""
+    listed = {stream.get('name') for stream in streams or () if isinstance(stream, dict)}
+    found = {}
+    for stream in streams or ():
+        given = stream.get('sources') if isinstance(stream, dict) else None
+        for source in given if isinstance(given, list) else ():
+            name, key = (source.get('name'), source.get('key')) if isinstance(source, dict) else (None, None)
+            if isinstance(name, str) and isinstance(key, str) and name and key and name not in listed:
+                found.setdefault(name, (key, stream.get('name')))
+    return found
 
 
 def hints(streams, predicted) -> tuple:

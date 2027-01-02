@@ -20,6 +20,7 @@ NOW = 1_800_000_000.0
 HOUR, DAY, WEEK = 3600.0, 86400.0, 7 * 86400.0
 WIDTH = 500 * HOUR                  # the publisher's window of an hourly stream
 LISTED = ['btc', 'eth', 'gold', 'silver']
+SOURCE, SOURCE_KEY = 'ifs.btc.86400', 'source-pub'      # an outside forecast of btc, under a key of its own
 
 
 def uuid(name):
@@ -305,7 +306,7 @@ class Relays:
         return index
 
     def of(self, publisher, name, seen):
-        assert publisher == PUBLISHER
+        assert publisher == (SOURCE_KEY if name == SOURCE else PUBLISHER)
         if name in self.missing:
             self.asked.append((name, None))
             return None, {}
@@ -743,6 +744,91 @@ class TestAStreamsHistoryFromTheRelays:
 
     def test_no_network_yet(self):
         assert StartupDag._networkHistoryOf(types.SimpleNamespace(), PUBLISHER, 'gold', {}) == (None, {})
+
+
+class TestAnOutsideForecast:
+    """A stream of central's list may name sources: each an input like the others, signed by its own key."""
+
+    @pytest.fixture
+    def sourced(self, neuron):
+        neuron._networkPlan['streams'][0]['sources'] = [{'name': SOURCE, 'key': SOURCE_KEY}]
+        neuron.relays.rows[SOURCE] = [(NOW - h * HOUR, 1.0) for h in range(600)][::-1]
+        neuron._networkInputKey = lambda name: StartupDag._networkInputKey(neuron, name)
+        neuron.source = relay_stream_ids(SOURCE, SOURCE_KEY)[0].uuid
+        return neuron
+
+    def _uses(self, neuron, *names):
+        model = Model(name='ChronosAdapter', uses=names)
+        model.extra.neighbours.append(neuron.source)
+        model.extra.adds = lambda: 0.4
+        neuron.engine.streamModels[uuid('btc')] = model
+        return model
+
+    def test_it_is_read_right_after_the_stream_it_is_of_and_handed_to_the_engine(self, sourced):
+        sourced._networkPlan['streams'][0]['inputs'] = ['gold']
+        for _ in range(3):
+            sourced.step()
+        assert [name for name, _ in sourced.relays.asked] == ['btc', SOURCE, 'gold']
+        assert len(sourced.engine.inputs[sourced.source]) == 600 and sourced._networkInputs == set()
+
+    def test_one_of_a_stream_it_does_not_predict_is_left(self, sourced):
+        sourced._networkPlan['streams'][2]['sources'] = [{'name': 'ifs.gold.86400', 'key': SOURCE_KEY}]
+        for _ in range(8):
+            sourced.step()
+        assert 'ifs.gold.86400' not in [name for name, _ in sourced.relays.asked]
+
+    def test_one_a_model_uses_is_followed_by_its_own_key_and_not_told_to_central(self, sourced):
+        for _ in range(5):
+            sourced.step()
+        self._uses(sourced, 'gold')
+        assert sourced.step() is True and sourced._networkInputs == {SOURCE, 'gold'}
+        # Nor what the inputs add: with a source among them it is not gold's to claim.
+        assert sourced.server.told[-1] == {'btc': ['gold']} and not sourced.server.more[-1]
+        followed = asyncio.run(StartupDag._networkFollowed(types.SimpleNamespace(
+            networkDB=sourced.networkDB, _networkPlan=sourced._networkPlan, _networkInputs=sourced._networkInputs,
+            _networkInputKey=sourced._networkInputKey, _networkSecretHex=None)))
+        assert (SOURCE_KEY, SOURCE) in followed and (PUBLISHER, 'gold') in followed
+        assert (PUBLISHER, SOURCE) not in followed
+
+    def test_one_central_takes_off_the_list_is_off_the_engines_hands_at_the_next_step(self, sourced):
+        for _ in range(5):
+            sourced.step()
+        self._uses(sourced)
+        sourced.step()
+        assert sourced.source in sourced.engine.inputs
+        del sourced._networkPlan['streams'][0]['sources']
+        assert sourced.step() is True
+        assert sourced.source not in sourced.engine.inputs and sourced._networkInputs == set()
+        assert uuid('gold') in sourced.engine.inputs
+
+    def test_one_the_user_subscribes_to_is_that_streams_models(self, sourced):
+        active = sourced.networkDB.get_active() + [{'stream_name': SOURCE, 'provider_pubkey': SOURCE_KEY}]
+        sourced.networkDB.get_active = lambda: active
+        for _ in range(6):
+            sourced.step()
+        assert SOURCE not in [name for name, _ in sourced.relays.asked] and sourced.source not in sourced.engine.inputs
+
+    @pytest.mark.parametrize('said', [None, 'x', [None], [{'name': SOURCE}], [{'name': 7, 'key': SOURCE_KEY}],
+                                      [{'name': 'gold', 'key': SOURCE_KEY}]])
+    def test_what_is_no_source_is_passed_over(self, said):
+        assert explore.sources([{'name': 'btc', 'sources': said}, {'name': 'gold'}, 'x']) == {}
+        assert explore.sources(None) == {}
+
+    @pytest.mark.parametrize('name, key, taken', [
+        (SOURCE, SOURCE_KEY, True), (SOURCE, PUBLISHER, False), (SOURCE, 'a stranger', False),
+        ('gold', PUBLISHER, True), ('gold', SOURCE_KEY, False), ('ifs.other.86400', SOURCE_KEY, False)])
+    def test_a_value_is_taken_only_from_the_key_central_names(self, sourced, name, key, taken):
+        got = []
+
+        class Client:
+            async def observations(self):
+                yield types.SimpleNamespace(stream_name=name, nostr_pubkey=key, observation=types.SimpleNamespace(
+                    value='7.5', timestamp=NOW, seq_num=1))
+        sourced._networkInputs = {SOURCE, 'gold'}
+        sourced.networkDB.is_subscribed = lambda *a: False
+        sourced._networkTakeInput = got.append
+        asyncio.run(StartupDag._networkListen(sourced, 'ws://r', Client()))
+        assert bool(got) is taken
 
 
 class TestAValueOfAnInput:

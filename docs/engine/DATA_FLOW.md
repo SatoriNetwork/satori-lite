@@ -570,6 +570,21 @@ as an input is followed on the relays as an input alone (`_networkInputs`,
 cap, and for a week after a model last used it. Only a node on central's
 relay plan with the engine on "Automatic" explores.
 
+**Outside forecasts** (`explore.sources`). A stream on central's list may carry
+`sources`, each `{name, key}`: an outside forecast of that stream, published as
+an ordinary stream under a key of its own (central-lite `source_publisher/`;
+`ifs.temp_london.86400` is what ECMWF's weather model says `temp_london` will
+be 86,400 s after the number's hour). For a stream the node predicts, its
+sources are inputs like the others: read right after the streams it predicts
+and the inputs in use, held for the engine's search, followed while a model
+uses them. Only the key central names is believed (`_networkInputKey`). A node
+does not predict a source, nor tell central of it, and with one among a
+model's inputs it leaves `error` out, as the gain is not the others' to claim.
+The engine has no rule of its own for them: one that does not help on the
+stream's past is not used, one that stops coming is stale after 3 hours, and
+one central takes off its list is off the engine's hands at the next step
+after the node's hourly pass.
+
 **What nodes tell each other through central** (`_networkReportInputs`,
 `explore.inUse`, `explore.toReport`). A node tells central which inputs the
 models of the streams it predicts forecast with (`POST /api/v1/inputs/report`,

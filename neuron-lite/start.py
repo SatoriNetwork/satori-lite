@@ -1222,10 +1222,9 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             streams |= {
                 (key, ingest.label(self._networkSecretHex, key, s['stream_name']))
                 for s in subs if s['provider_pubkey'] == key}
-        # And central's streams a model takes as an input (_networkExploreOnce).
-        publisher = (self._networkPlan or {}).get('publisher')
-        if publisher:
-            streams |= {(publisher, name) for name in self._networkInputs}
+        # And the streams a model takes as an input (_networkExploreOnce).
+        if (self._networkPlan or {}).get('publisher'):
+            streams |= {(self._networkInputKey(name), name) for name in self._networkInputs}
         return sorted(streams)
 
     async def _networkRefreshFollowed(self) -> None:
@@ -1722,9 +1721,15 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         if engine is None:
             return False
         listed = [s['name'] for s in plan['streams'] if isinstance(s, dict) and s.get('name')]
-        uuids = {name: relay_stream_ids(name, publisher)[0].uuid for name in listed}
-        predicted = {s['stream_name'] for s in self.networkDB.get_active()
-                     if s['provider_pubkey'] == publisher}
+        active = {(s['provider_pubkey'], s['stream_name']) for s in self.networkDB.get_active()}
+        predicted = {name for key, name in active if key == publisher}
+        # The outside forecasts of the streams it predicts are inputs too, each signed by its own key.
+        # One the user subscribes to has a model of its own, and the engine holds its values there.
+        sources = {name: key for name, (key, of) in explore.sources(plan['streams']).items()
+                   if of in predicted and (key, name) not in active}
+        centrals = {relay_stream_ids(name, publisher)[0].uuid: name for name in listed}
+        listed += sources
+        uuids = {name: relay_stream_ids(name, sources.get(name, publisher))[0].uuid for name in listed}
         if self._networkExplored is None:
             try:
                 self._networkExplored = json.loads(self.networkDB.get_meta(self.EXPLORE_META_KEY) or '{}')
@@ -1742,7 +1747,8 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             if (model.forecastsWith() in (engines.NeighboursAdapter.__name__, 'ChronosAdapter')
                     or getattr(model, '_extraRaised', False)):
                 taken = [names[uuid] for uuid in getattr(model.extra, 'neighbours', ()) if uuid in names]
-                adds = getattr(model.extra, 'adds', lambda: None)()
+                # With a source among them, what they add is not the other inputs' to claim.
+                adds = None if sources.keys() & set(taken) else getattr(model.extra, 'adds', lambda: None)()
                 for name in taken:
                     entry = explored.setdefault(name, {})
                     if name not in predicted and now - (entry.get('used') or 0) >= explore.KEEP_FOLLOWING:
@@ -1750,22 +1756,25 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                     entry['used'] = now
             mine = names.get(streamUuid)
             if mine in predicted:
-                known[mine] = sorted(set(taken) - {mine})
+                known[mine] = sorted(set(taken) - {mine} - sources.keys())      # central knows its own streams only
                 said = {}
                 if known[mine] and adds is not None:
                     # The check's error with the inputs over its error without them.
                     said['error'] = round(max(0.0, 1.0 - adds), 6)
                 profile = [
-                    {'input': names[e['uuid']], 'score': round(float(e['score']), 6),
+                    {'input': centrals[e['uuid']], 'score': round(float(e['score']), 6),
                      'strength': round(float(e['strength']), 6), 'lead': int(e['lead']), 'sign': int(e['sign']),
                      'steady': int(e['steady']), 'tries': int(e['tries']), 'rows': int(e['rows'])}
                     for e in getattr(model, 'inputsProfile', ())
-                    if e['score'] > 0 and names.get(e['uuid'], mine) != mine][:explore.PROFILE_TOLD]
+                    if e['score'] > 0 and centrals.get(e['uuid'], mine) != mine][:explore.PROFILE_TOLD]
                 if profile:
                     said['profile'] = profile
                 if said:
                     more[mine] = said
         self._networkReportInputs(known, predicted, now, more)
+        # A stream or source central no longer lists is off the engine's hands: the models go on without it.
+        for uuid in set(list(engine.inputs)) - names.keys():
+            engine.dropInput(uuid)
         for name in listed:
             entry = explored.get(name) or {}
             # A stream whose values are gone from the store is read afresh.
@@ -1777,10 +1786,11 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
             elif (entry.get('seen') or entry.get('used')) and uuids[name] not in engine.inputs:
                 engine.holdInput(uuids[name])
         name = explore.nextLook(self.nostrPubkey or '', listed, predicted, explored, now,
-                                explore.hints(plan['streams'], predicted),
+                                (sources, *explore.hints(plan['streams'], predicted)),
                                 explore.scores(plan['streams'], predicted))
         if name is not None:
-            self._networkExploreLook(engine, publisher, name, uuids[name], name in predicted, explored, now)
+            self._networkExploreLook(engine, sources.get(name, publisher), name, uuids[name],
+                                     name in predicted, explored, now)
         # An input a model starts to use is looked at once more at the next
         # step, when it is followed: the values between its last look and
         # the first one that comes over a relay.
@@ -1824,6 +1834,14 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
         logging.info(
             f'Network: inputs in use told to central ({said})' if taken
             else 'Network: central did not take the inputs in use, told again in a day', color='green')
+
+    def _networkInputKey(self, name: str) -> str:
+        """The key that must sign a stream followed as an input: the one
+        central names for an outside forecast, else its stream publisher's."""
+        from satorineuron import explore
+
+        plan = self._networkPlan or {}
+        return explore.sources(plan.get('streams')).get(name, (plan.get('publisher'), None))[0]
 
     def _networkSetInputs(self, names: set) -> bool:
         changed = names != self._networkInputs
@@ -1953,7 +1971,7 @@ class StartupDag(StartupDagStruct, metaclass=SingletonMeta):
                     if not subscribed:
                         if (obs.observation is not None
                                 and obs.stream_name in self._networkInputs
-                                and obs.nostr_pubkey == self._networkPlan.get('publisher')):
+                                and obs.nostr_pubkey == self._networkInputKey(obs.stream_name)):
                             await asyncio.to_thread(self._networkTakeInput, obs)
                         continue
                     if (obs.observation is not None
